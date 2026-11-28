@@ -233,12 +233,14 @@ export const db = {
   },
 
   // 1v1 Challenges
-  createChallenge(challengerId, opponentId, versesJson) {
+  createChallenge(challengerId, opponentId, challengerUsername, opponentUsername, versesJson) {
     const data = readDb();
     const newChallenge = {
       id: data.challenges.length > 0 ? Math.max(...data.challenges.map(c => c.id)) + 1 : 1,
       challenger_id: challengerId,
       opponent_id: opponentId,
+      challenger_username: challengerUsername,
+      opponent_username: opponentUsername,
       challenger_score: null,
       opponent_score: null,
       status: 'pending',
@@ -250,17 +252,32 @@ export const db = {
     return newChallenge;
   },
 
-  getUserChallenges(userId) {
+  getUserChallenges(username, userId) {
     const data = readDb();
+    const uLower = (username || '').toLowerCase().trim();
     return data.challenges
-      .filter(c => c.challenger_id === userId || c.opponent_id === userId)
+      .filter(c => {
+        const matchUser = uLower && (
+          (c.opponent_username && c.opponent_username.toLowerCase() === uLower) ||
+          (c.challenger_username && c.challenger_username.toLowerCase() === uLower)
+        );
+        const matchId = userId && (c.challenger_id === userId || c.opponent_id === userId);
+        return matchUser || matchId;
+      })
       .map(c => {
         const challenger = data.users.find(u => u.id === c.challenger_id);
         const opponent = data.users.find(u => u.id === c.opponent_id);
+        let verses = [];
+        try {
+          verses = typeof c.verses_json === 'string' ? JSON.parse(c.verses_json) : (c.verses_json || []);
+        } catch {
+          verses = [];
+        }
         return {
           ...c,
-          challenger_username: challenger ? challenger.username : 'Unknown',
-          opponent_username: opponent ? opponent.username : 'Unknown'
+          challenger_username: c.challenger_username || (challenger ? challenger.username : 'Unknown'),
+          opponent_username: c.opponent_username || (opponent ? opponent.username : 'Unknown'),
+          verses
         };
       })
       .reverse();

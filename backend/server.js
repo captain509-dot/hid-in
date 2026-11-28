@@ -365,20 +365,17 @@ app.get('/api/friends', authenticateToken, (req, res) => {
 
 // Create 1v1 Challenge
 app.post('/api/challenges/create', optionalAuth, (req, res) => {
-  const { opponentUsername } = req.body;
-  if (!opponentUsername) {
+  const { opponentUsername, challengerUsername } = req.body;
+  const oppName = (opponentUsername || '').trim();
+  if (!oppName) {
     return res.status(400).json({ error: 'Opponent username is required' });
   }
 
-  const opponent = db.findUserByUsername(opponentUsername.trim());
-  if (!opponent) {
-    return res.status(404).json({ error: 'Opponent not found' });
-  }
+  const opponent = db.findUserByUsername(oppName);
+  const currentUserId = req.user ? req.user.id : null;
+  const cUsername = (challengerUsername || (req.user ? req.user.username : 'Challenger')).trim();
 
-  const currentUserId = req.user ? req.user.id : 1;
-  const currentUsername = req.user ? req.user.username : 'Challenger';
-
-  if (opponent.id === currentUserId) {
+  if (cUsername.toLowerCase() === oppName.toLowerCase()) {
     return res.status(400).json({ error: 'You cannot challenge yourself' });
   }
 
@@ -386,13 +383,20 @@ app.post('/api/challenges/create', optionalAuth, (req, res) => {
   const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random());
   const selectedVerses = shuffled.slice(0, 2);
 
-  const challenge = db.createChallenge(currentUserId, opponent.id, JSON.stringify(selectedVerses));
+  const challenge = db.createChallenge(
+    currentUserId,
+    opponent ? opponent.id : null,
+    cUsername,
+    opponent ? opponent.username : oppName,
+    JSON.stringify(selectedVerses)
+  );
+
   res.status(201).json({
-    message: `Challenge sent to ${opponent.username}! Waiting for them to accept.`,
+    message: `Challenge sent to ${oppName}! Waiting for them to accept.`,
     challenge: {
       ...challenge,
-      challenger_username: currentUsername,
-      opponent_username: opponent.username,
+      challenger_username: cUsername,
+      opponent_username: opponent ? opponent.username : oppName,
       verses: selectedVerses
     }
   });
@@ -400,17 +404,10 @@ app.post('/api/challenges/create', optionalAuth, (req, res) => {
 
 // Get user challenges (Pull Notifications)
 app.get('/api/challenges', optionalAuth, (req, res) => {
+  const username = (req.query.username || (req.user ? req.user.username : '')).trim();
   const userId = req.user ? req.user.id : null;
-  if (!userId) return res.json([]);
-  const challenges = db.getUserChallenges(userId).map(c => {
-    let verses = [];
-    try {
-      verses = typeof c.verses_json === 'string' ? JSON.parse(c.verses_json) : (c.verses_json || []);
-    } catch {
-      verses = [];
-    }
-    return { ...c, verses };
-  });
+  if (!username && !userId) return res.json([]);
+  const challenges = db.getUserChallenges(username, userId);
   res.json(challenges);
 });
 

@@ -44,13 +44,13 @@ export default function App() {
     setIsInitialized(true);
   }, []);
 
-  // Pull Notifications Engine: Poll for incoming 1v1 challenges every 15s
+  // Pull Notifications Engine: Poll for incoming 1v1 challenges every 5s
   useEffect(() => {
-    if (!user) return;
+    if (!user || !user.username) return;
 
     const pullNotifications = async () => {
       try {
-        const allChallenges = await api.getChallenges();
+        const allChallenges = await api.getChallenges(user.username);
         const pending = allChallenges.filter(
           c => c.status === 'pending' && c.opponent_username?.toLowerCase() === user.username?.toLowerCase()
         );
@@ -75,7 +75,7 @@ export default function App() {
     };
 
     pullNotifications();
-    const timer = setInterval(pullNotifications, 15000); // 15s pull interval
+    const timer = setInterval(pullNotifications, 5000); // 5s pull interval
     return () => clearInterval(timer);
   }, [user]);
 

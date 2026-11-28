@@ -598,19 +598,25 @@ export const api = {
     return { message: `Added ${friendUsername} as a friend!`, friend: newFriend };
   },
 
-  async getChallenges() {
+  async getChallenges(username = null) {
+    const uname = username || (this.getUser() ? this.getUser().username : '');
     try {
-      const res = await this.request('/challenges');
+      const endpoint = uname ? `/challenges?username=${encodeURIComponent(uname)}` : '/challenges';
+      const res = await this.request(endpoint);
       if (res && Array.isArray(res)) return res;
     } catch {}
     return getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
   },
 
   async createChallenge(opponentUsername) {
+    const currUser = this.getUser();
     try {
       const res = await this.request('/challenges/create', {
         method: 'POST',
-        body: JSON.stringify({ opponentUsername })
+        body: JSON.stringify({ 
+          opponentUsername, 
+          challengerUsername: currUser ? currUser.username : 'Challenger' 
+        })
       });
       if (res) return res;
     } catch {}
