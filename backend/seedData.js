@@ -1,1 +1,1 @@
-export { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES } from '../frontend/src/data/seedCurriculum.js';
+export { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES, ALL_JOURNEYS, SOULWINNING_JOURNEY, ALL_CORE_VERSES } from '../frontend/src/data/seedCurriculum.js';

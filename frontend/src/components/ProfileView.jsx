@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { User, Flame, Gem, Zap, Shield, Trophy, Award, LogOut, Search, CheckCircle, Swords, UserPlus } from 'lucide-react';
+import { User, Flame, Gem, Zap, Shield, Trophy, Award, LogOut, Search, CheckCircle, Swords, UserPlus, X } from 'lucide-react';
 import { api } from '../api';
 
 export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLesson }) {
@@ -9,6 +9,9 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
   const [searchQuery, setSearchQuery] = useState('');
   const [searchError, setSearchError] = useState(null);
   const [profileActionMsg, setProfileActionMsg] = useState(null);
+  const [challengeTargetUser, setChallengeTargetUser] = useState(null);
+  const [selectedCategory, setSelectedCategory] = useState('soulwinning');
+  const [journeys, setJourneys] = useState([]);
 
   useEffect(() => {
     if (user) {
@@ -16,6 +19,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     } else {
       setLoading(false);
     }
+    api.getJourneys().then(j => setJourneys(j || []));
   }, [user]);
 
   const loadProfile = async (uname) => {
@@ -42,10 +46,17 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     }
   };
 
-  const handleDuelFromProfile = async (targetUsername) => {
+  const handleDuelFromProfile = (targetUsername) => {
+    setChallengeTargetUser(targetUsername);
+    setSelectedCategory('soulwinning');
+  };
+
+  const handleConfirmProfileChallenge = async () => {
+    if (!challengeTargetUser) return;
     try {
-      const res = await api.createChallenge(targetUsername);
-      setProfileActionMsg(`⚔️ Challenge sent to ${targetUsername}! They will receive an in-app notification to accept.`);
+      const res = await api.createChallenge(challengeTargetUser, selectedCategory);
+      setProfileActionMsg(res.message || `⚔️ Challenge sent to ${challengeTargetUser}!`);
+      setChallengeTargetUser(null);
       setTimeout(() => setProfileActionMsg(null), 5000);
     } catch (err) {
       alert(err.message || 'Unable to send 1v1 challenge');
@@ -89,7 +100,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
         <form onSubmit={handleSearchProfile} className="flex gap-2">
           <input
             type="text"
-            placeholder="Inspect another user's stats..."
+            placeholder="Find believer by username..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="flex-1 px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-baptist-600"
@@ -98,7 +109,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
             type="submit"
             className="px-3 py-1.5 bg-slate-800 text-white rounded-xl text-xs font-bold"
           >
-            Inspect
+            Find
           </button>
           {searchedUser && (
             <button
@@ -132,9 +143,6 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
             <h2 className="text-xl font-black text-slate-900 leading-tight">
               {activeDisplay.username}
             </h2>
-            <p className="text-xs text-blue-700 font-semibold uppercase tracking-wider mt-0.5">
-              Scripture Memory Disciple
-            </p>
 
             {/* Duolingo style 4-stat grid */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-5 text-center">
@@ -226,6 +234,84 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
             </button>
           )}
         </>
+      )}
+
+      {/* Category Selection Modal for Duel from Profile */}
+      {challengeTargetUser && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-white w-full max-w-md rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
+                  <Swords className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 leading-tight">
+                    Challenge @{challengeTargetUser}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-medium">
+                    Pick the Scripture Book or Category
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setChallengeTargetUser(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 font-medium">
+              Choose the category of scripture memory drills for this head-to-head challenge:
+            </p>
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {journeys.map((j) => {
+                const isSelected = selectedCategory === j.id;
+                return (
+                  <div
+                    key={j.id}
+                    onClick={() => setSelectedCategory(j.id)}
+                    className={`p-3 rounded-2xl border cursor-pointer transition flex items-center justify-between ${
+                      isSelected
+                        ? 'bg-blue-50/90 border-blue-600 shadow-sm ring-1 ring-blue-500'
+                        : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-base">{j.category?.includes('Soul') ? '✝' : '📜'}</span>
+                      <div>
+                        <span className="text-xs font-black text-slate-900 block leading-tight">{j.title}</span>
+                        <span className="text-[10px] text-slate-500 font-medium">{j.category}</span>
+                      </div>
+                    </div>
+                    {isSelected && (
+                      <div className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center text-xs font-bold">
+                        ✓
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 flex gap-2">
+              <button
+                onClick={handleConfirmProfileChallenge}
+                className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-xs uppercase tracking-wider btn-3d shadow-md flex items-center justify-center gap-2"
+              >
+                <Swords className="w-4 h-4 text-yellow-300" /> Send Challenge
+              </button>
+              <button
+                onClick={() => setChallengeTargetUser(null)}
+                className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-bold text-xs"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

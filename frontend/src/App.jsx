@@ -7,7 +7,6 @@ import ReviewDeckView from './components/ReviewDeckView';
 import HeadToHeadView from './components/HeadToHeadView';
 import ProfileView from './components/ProfileView';
 import LessonEngine from './components/LessonEngine';
-import PocketWitnessModal from './components/PocketWitnessModal';
 import AuthModal from './components/AuthModal';
 import NotificationsModal from './components/NotificationsModal';
 import { Swords } from 'lucide-react';
@@ -20,7 +19,6 @@ export default function App() {
 
   const [activeLesson, setActiveLesson] = useState(null);
   const [activeDuelId, setActiveDuelId] = useState(null);
-  const [isPocketWitnessOpen, setIsPocketWitnessOpen] = useState(false);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [incomingChallenges, setIncomingChallenges] = useState([]);
@@ -238,7 +236,6 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onOpenAuth={() => setIsAuthOpen(true)}
-        onOpenPocketWitness={() => setIsPocketWitnessOpen(true)}
         onOpenNotifications={() => setIsNotificationsOpen(true)}
         pendingNotificationCount={incomingChallenges.length}
       />
@@ -336,12 +333,6 @@ export default function App() {
           onFinish={handleFinishLesson}
         />
       )}
-
-      {/* Soulwinner's Pocket Witness Modal */}
-      <PocketWitnessModal
-        isOpen={isPocketWitnessOpen}
-        onClose={() => setIsPocketWitnessOpen(false)}
-      />
 
       {/* Notifications Modal */}
       <NotificationsModal

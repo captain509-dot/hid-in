@@ -233,7 +233,7 @@ export const db = {
   },
 
   // 1v1 Challenges
-  createChallenge(challengerId, opponentId, challengerUsername, opponentUsername, versesJson) {
+  createChallenge(challengerId, opponentId, challengerUsername, opponentUsername, versesJson, categoryTitle = 'Soul Winning') {
     const data = readDb();
     const newChallenge = {
       id: data.challenges.length > 0 ? Math.max(...data.challenges.map(c => c.id)) + 1 : 1,
@@ -241,6 +241,7 @@ export const db = {
       opponent_id: opponentId,
       challenger_username: challengerUsername,
       opponent_username: opponentUsername,
+      category_title: categoryTitle,
       challenger_score: null,
       challenger_time: null,
       opponent_score: null,

@@ -4,7 +4,6 @@ import { Flame, Gem, Zap, BookOpen, User, BookCheck, Bell } from 'lucide-react';
 export default function Navbar({ 
   user, 
   onOpenAuth, 
-  onOpenPocketWitness, 
   onOpenNotifications,
   pendingNotificationCount = 0,
   onSelectTab, 
@@ -22,12 +21,9 @@ export default function Navbar({
             <span className="text-yellow-400">✝</span>
           </div>
           <div>
-            <h1 className="font-extrabold text-slate-800 text-sm leading-tight tracking-tight">
+            <h1 className="font-extrabold text-slate-800 text-base leading-tight tracking-tight">
               Hid In
             </h1>
-            <p className="text-[10px] font-semibold text-blue-600 uppercase tracking-wider">
-              KJV Scripture Memory
-            </p>
           </div>
         </div>
 
@@ -59,15 +55,6 @@ export default function Navbar({
             <Zap className="w-4 h-4 fill-emerald-500 text-emerald-500" />
             <span>{user ? user.xp : 0}</span>
           </div>
-
-          {/* Quick Soulwinner's Pocket Witness Button */}
-          <button
-            onClick={onOpenPocketWitness}
-            title="Soulwinner's Pocket Witness Tool"
-            className="p-1.5 rounded-lg bg-blue-100 text-blue-800 hover:bg-blue-200 transition-colors"
-          >
-            <BookOpen className="w-4 h-4" />
-          </button>
 
           {/* Pull Notifications Bell */}
           <button

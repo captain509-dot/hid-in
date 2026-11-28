@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { db } from './db.js';
-import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES } from './seedData.js';
+import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES, ALL_JOURNEYS, SOULWINNING_JOURNEY, ALL_CORE_VERSES } from './seedData.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -365,7 +365,7 @@ app.get('/api/friends', authenticateToken, (req, res) => {
 
 // Create 1v1 Challenge
 app.post('/api/challenges/create', optionalAuth, (req, res) => {
-  const { opponentUsername, challengerUsername } = req.body;
+  const { opponentUsername, challengerUsername, category } = req.body;
   const oppName = (opponentUsername || '').trim();
   if (!oppName) {
     return res.status(400).json({ error: 'Opponent username is required' });
@@ -379,8 +379,28 @@ app.post('/api/challenges/create', optionalAuth, (req, res) => {
     return res.status(400).json({ error: 'You cannot challenge yourself' });
   }
 
-  // Pick 2 random verses so challenge is identical length to a standard lesson (6 exercises)
-  const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random());
+  // Find candidate verses from the selected category / journey
+  const categoryId = (category || 'soulwinning').trim();
+  const selectedJourney = ALL_JOURNEYS.find(j => j.id === categoryId) || SOULWINNING_JOURNEY;
+
+  let candidateVerses = [];
+  if (selectedJourney.id === 'soulwinning') {
+    candidateVerses = ALL_CORE_VERSES;
+  } else {
+    candidateVerses = selectedJourney.units.flatMap(u => (u.lessons || []).flatMap(l => l.verses || []));
+  }
+
+  // Deduplicate candidates
+  const uniquePool = [];
+  const seenIds = new Set();
+  for (const v of candidateVerses) {
+    if (v && v.id && !seenIds.has(v.id)) {
+      seenIds.add(v.id);
+      uniquePool.push(v);
+    }
+  }
+
+  const shuffled = [...(uniquePool.length >= 2 ? uniquePool : ALL_VERSES)].sort(() => 0.5 - Math.random());
   const selectedVerses = shuffled.slice(0, 2);
 
   const challenge = db.createChallenge(
@@ -388,15 +408,17 @@ app.post('/api/challenges/create', optionalAuth, (req, res) => {
     opponent ? opponent.id : null,
     cUsername,
     opponent ? opponent.username : oppName,
-    JSON.stringify(selectedVerses)
+    JSON.stringify(selectedVerses),
+    selectedJourney.shortName || selectedJourney.title
   );
 
   res.status(201).json({
-    message: `Challenge sent to ${oppName}! Waiting for them to accept.`,
+    message: `Challenge sent to ${oppName} in ${selectedJourney.shortName || selectedJourney.title}! Waiting for them to accept.`,
     challenge: {
       ...challenge,
       challenger_username: cUsername,
       opponent_username: opponent ? opponent.username : oppName,
+      category_title: selectedJourney.shortName || selectedJourney.title,
       verses: selectedVerses
     }
   });
@@ -449,8 +471,26 @@ app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
 
 // ------------------- CURRICULUM, LESSONS, & PROGRESS -------------------
 
-// Get full curriculum with completion status
+// List all available whole-book and doctrinal journeys
+app.get('/api/journeys', optionalAuth, (req, res) => {
+  const journeysList = ALL_JOURNEYS.map(j => ({
+    id: j.id,
+    title: j.title,
+    shortName: j.shortName,
+    category: j.category,
+    description: j.description,
+    icon: j.icon,
+    totalUnits: j.totalUnits || (j.units ? j.units.length : 0)
+  }));
+  res.json(journeysList);
+});
+
+// Get curriculum with completion status (supports ?journeyId=...)
 app.get('/api/curriculum', optionalAuth, (req, res) => {
+  const journeyId = (req.query.journeyId || 'soulwinning').trim();
+  const journey = ALL_JOURNEYS.find(j => j.id === journeyId) || SOULWINNING_JOURNEY;
+  const targetUnits = journey.units || [];
+
   let completedLessonIds = [];
   let userProgress = [];
 
@@ -460,14 +500,14 @@ app.get('/api/curriculum', optionalAuth, (req, res) => {
     userProgress = db.getUserProgress(req.user.id);
   }
 
-  const curriculumWithStatus = CURRICULUM.map(unit => ({
+  const curriculumWithStatus = targetUnits.map(unit => ({
     ...unit,
-    lessons: unit.lessons.map(lesson => {
+    lessons: (unit.lessons || []).map(lesson => {
       const isCompleted = completedLessonIds.includes(lesson.id);
       return {
         ...lesson,
         isCompleted,
-        verses: lesson.verses.map(verse => {
+        verses: (lesson.verses || []).map(verse => {
           const p = userProgress.find(item => item.verse_id === verse.id);
           return {
             ...verse,
@@ -481,7 +521,17 @@ app.get('/api/curriculum', optionalAuth, (req, res) => {
     })
   }));
 
-  res.json({ units: curriculumWithStatus });
+  res.json({
+    journey: {
+      id: journey.id,
+      title: journey.title,
+      shortName: journey.shortName,
+      category: journey.category,
+      description: journey.description,
+      icon: journey.icon
+    },
+    units: curriculumWithStatus
+  });
 });
 
 // Record completed lesson

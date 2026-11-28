@@ -46,7 +46,24 @@
     }
   ],
   "friends": [],
-  "challenges": [],
+  "challenges": [
+    {
+      "id": 1,
+      "challenger_id": null,
+      "opponent_id": null,
+      "challenger_username": "PaulTheApostle",
+      "opponent_username": "BrotherTimothy",
+      "category_title": "1st John",
+      "challenger_score": null,
+      "challenger_time": null,
+      "opponent_score": null,
+      "opponent_time": null,
+      "winner_username": null,
+      "status": "pending",
+      "verses_json": "[{\"id\":\"1-john-3-9\",\"reference\":\"1 John 3:9\",\"text\":\"Whosoever is born of God doth not commit sin; for his seed remaineth in him: and he cannot sin, because he is born of God.\",\"topic\":\"1 John Chapter 3\",\"chapter\":3,\"verseNumber\":9,\"book\":\"1 John\"},{\"id\":\"1-john-1-8\",\"reference\":\"1 John 1:8\",\"text\":\"If we say that we have no sin, we deceive ourselves, and the truth is not in us.\",\"topic\":\"1 John Chapter 1\",\"chapter\":1,\"verseNumber\":8,\"book\":\"1 John\"}]",
+      "created_at": "2026-11-28T13:58:55.101Z"
+    }
+  ],
   "submitted_responses": [
     {
       "id": 1,

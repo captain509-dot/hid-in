@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Swords, UserPlus, Search, Trophy, Check, Clock, User, Flame, Play } from 'lucide-react';
+import { Swords, UserPlus, Search, Trophy, Check, Clock, User, Flame, Play, X } from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
 
@@ -12,6 +12,9 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
   const [hasSearched, setHasSearched] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState(null);
+  const [challengeTargetUser, setChallengeTargetUser] = useState(null);
+  const [selectedCategory, setSelectedCategory] = useState('soulwinning');
+  const [journeys, setJourneys] = useState([]);
 
   useEffect(() => {
     if (user) {
@@ -23,12 +26,14 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
   const loadData = async () => {
     try {
-      const [friendsData, challengesData] = await Promise.all([
+      const [friendsData, challengesData, journeysData] = await Promise.all([
         api.getFriends(),
-        api.getChallenges()
+        api.getChallenges(),
+        api.getJourneys()
       ]);
       setFriends(friendsData);
       setChallenges(challengesData);
+      setJourneys(journeysData || []);
     } catch (err) {
       console.error('Error loading friends/challenges:', err);
     } finally {
@@ -55,21 +60,36 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
   const handleAddFriend = async (username) => {
     try {
-      await api.addFriend(username);
+      const res = await api.addFriend(username);
+      if (res && res.friend) {
+        setFriends(prev => {
+          if (prev.some(f => f.username.toLowerCase() === username.toLowerCase())) return prev;
+          return [...prev, res.friend];
+        });
+      }
       setActionMsg(`Added ${username} as a friend!`);
-      loadData();
+      await loadData();
       setTimeout(() => setActionMsg(null), 3000);
     } catch (err) {
-      alert(err.message);
+      alert(err.message || 'Unable to add friend');
     }
   };
 
-  const handleChallenge = async (opponentUsername) => {
+  const handleOpenChallengeModal = (opponentUsername) => {
+    sound.tap();
+    setChallengeTargetUser(opponentUsername);
+    setSelectedCategory('soulwinning');
+  };
+
+  const handleConfirmSendChallenge = async () => {
+    if (!challengeTargetUser) return;
+    sound.tap();
     try {
-      const res = await api.createChallenge(opponentUsername);
-      setActionMsg(`⚔️ Challenge sent to ${opponentUsername}! Waiting for them to accept.`);
+      const res = await api.createChallenge(challengeTargetUser, selectedCategory);
+      setActionMsg(res.message || `⚔️ Challenge sent to ${challengeTargetUser}! Waiting for them to accept.`);
+      setChallengeTargetUser(null);
       loadData();
-      setTimeout(() => setActionMsg(null), 4000);
+      setTimeout(() => setActionMsg(null), 5000);
     } catch (err) {
       alert(err.message || 'Unable to send challenge');
     }
@@ -152,6 +172,38 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
         </div>
       )}
 
+      {/* Challenge a Friend Option in 1v1 Duel Menu */}
+      {friends.length > 0 && (
+        <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white rounded-3xl p-4 shadow-md flex flex-col sm:flex-row items-center justify-between gap-3 border border-blue-800">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-yellow-400/20 text-yellow-400 flex items-center justify-center font-black">
+              <Swords className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-black text-white">Challenge a Friend</h3>
+              <p className="text-[11px] text-blue-200">Start an instant 1v1 duel against any friend on your list</p>
+            </div>
+          </div>
+          <select
+            defaultValue=""
+            onChange={(e) => {
+              if (e.target.value) {
+                handleOpenChallengeModal(e.target.value);
+                e.target.value = '';
+              }
+            }}
+            className="bg-white text-slate-900 font-extrabold text-xs px-3.5 py-2.5 rounded-2xl border border-blue-300 focus:outline-none w-full sm:w-auto shadow-sm cursor-pointer"
+          >
+            <option value="" disabled>Choose Friend to Challenge...</option>
+            {friends.map((f) => (
+              <option key={f.id} value={f.username}>
+                ⚔️ {f.username} ({f.streak}d streak)
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       {/* Search and Add Friend by Username */}
       <div className="bg-white rounded-3xl p-4 border border-slate-200 shadow-sm space-y-3">
         <span className="text-xs font-bold uppercase tracking-wider text-slate-600 block">
@@ -214,7 +266,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                     )}
 
                     <button
-                      onClick={() => handleChallenge(result.username)}
+                      onClick={() => handleOpenChallengeModal(result.username)}
                       className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl flex items-center gap-1 shadow-sm transition active:scale-95"
                     >
                       <Swords className="w-3 h-3 text-yellow-300" /> Send Challenge
@@ -230,7 +282,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
       {/* Friends List */}
       <div className="space-y-3">
         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-          Your Soulwinning Friends ({friends.length})
+          Friend(s) ({friends.length})
         </span>
 
         {friends.length === 0 ? (
@@ -261,7 +313,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                 </div>
 
                 <button
-                  onClick={() => handleChallenge(friend.username)}
+                  onClick={() => handleOpenChallengeModal(friend.username)}
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold flex items-center gap-1 shadow-sm btn-3d"
                 >
                   <Swords className="w-3.5 h-3.5 text-yellow-300" /> Send Challenge
@@ -305,11 +357,16 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
               return (
                 <div key={c.id} className="p-4 bg-white border border-slate-200 rounded-2xl shadow-sm text-xs space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Swords className="w-4 h-4 text-blue-600" />
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Swords className="w-4 h-4 text-blue-600 shrink-0" />
                       <span className="font-black text-slate-900 text-sm">
                         vs {opponentName}
                       </span>
+                      {c.category_title && (
+                        <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 text-[10px] font-bold border border-blue-200">
+                          {c.category_title}
+                        </span>
+                      )}
                     </div>
                     <span className={`px-2.5 py-0.5 rounded-full font-bold uppercase text-[9px] ${
                       c.status === 'completed'
@@ -409,6 +466,84 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
           </div>
         )}
       </div>
+
+      {/* Category Selection Modal for 1v1 Challenge */}
+      {challengeTargetUser && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-white w-full max-w-md rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
+                  <Swords className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 leading-tight">
+                    Challenge @{challengeTargetUser}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-medium">
+                    Pick the Scripture Book or Doctrinal Category
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setChallengeTargetUser(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 font-medium">
+              Choose the category of scripture memory drills for this head-to-head challenge:
+            </p>
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {journeys.map((j) => {
+                const isSelected = selectedCategory === j.id;
+                return (
+                  <div
+                    key={j.id}
+                    onClick={() => setSelectedCategory(j.id)}
+                    className={`p-3 rounded-2xl border cursor-pointer transition flex items-center justify-between ${
+                      isSelected
+                        ? 'bg-blue-50/90 border-blue-600 shadow-sm ring-1 ring-blue-500'
+                        : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-base">{j.category?.includes('Soul') ? '✝' : '📜'}</span>
+                      <div>
+                        <span className="text-xs font-black text-slate-900 block leading-tight">{j.title}</span>
+                        <span className="text-[10px] text-slate-500 font-medium">{j.category}</span>
+                      </div>
+                    </div>
+                    {isSelected && (
+                      <div className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center text-xs font-bold">
+                        ✓
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 flex gap-2">
+              <button
+                onClick={handleConfirmSendChallenge}
+                className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-xs uppercase tracking-wider btn-3d shadow-md flex items-center justify-center gap-2"
+              >
+                <Swords className="w-4 h-4 text-yellow-300" /> Send Challenge
+              </button>
+              <button
+                onClick={() => setChallengeTargetUser(null)}
+                className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-bold text-xs"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

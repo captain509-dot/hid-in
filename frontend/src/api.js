@@ -1,4 +1,4 @@
-import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES } from './data/seedCurriculum';
+import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES, ALL_JOURNEYS, SOULWINNING_JOURNEY } from './data/seedCurriculum';
 
 // Detect Capacitor Native environment vs Web
 const IS_CAPACITOR = !!(
@@ -22,7 +22,8 @@ const STORAGE_KEYS = {
   OFFLINE_COMPLETED: 'kjv_offline_completed_db',
   OFFLINE_SUBMISSIONS: 'kjv_offline_submissions_db',
   OFFLINE_FRIENDS: 'kjv_offline_friends_db',
-  OFFLINE_CHALLENGES: 'kjv_offline_challenges_db'
+  OFFLINE_CHALLENGES: 'kjv_offline_challenges_db',
+  ACTIVE_JOURNEY: 'kjv_active_journey_v1'
 };
 
 function getLocalData(key, fallback = []) {
@@ -282,19 +283,56 @@ export const api = {
     return this.getUser();
   },
 
-  // ---------------- CURRICULUM & LESSONS (Instant Local Access) ----------------
+  // ---------------- CURRICULUM, JOURNEYS & LESSONS (Instant Local Access) ----------------
 
-  async getCurriculum() {
-    let units = null;
+  getActiveJourneyId() {
+    return localStorage.getItem(STORAGE_KEYS.ACTIVE_JOURNEY) || 'soulwinning';
+  },
+
+  setActiveJourneyId(id) {
+    if (id) localStorage.setItem(STORAGE_KEYS.ACTIVE_JOURNEY, id);
+  },
+
+  async getJourneys() {
     try {
-      const res = await this.request('/curriculum');
-      if (res && res.units) {
+      const res = await this.request('/journeys');
+      if (res && Array.isArray(res) && res.length > 0) return res;
+    } catch {}
+    return ALL_JOURNEYS.map(j => ({
+      id: j.id,
+      title: j.title,
+      shortName: j.shortName,
+      category: j.category,
+      description: j.description,
+      icon: j.icon,
+      totalUnits: j.totalUnits || (j.units ? j.units.length : 0)
+    }));
+  },
+
+  async getCurriculum(journeyId = null) {
+    const targetId = journeyId || this.getActiveJourneyId();
+    let units = null;
+    let journeyMeta = null;
+
+    try {
+      const res = await this.request(`/curriculum?journeyId=${encodeURIComponent(targetId)}`);
+      if (res && res.units && res.journey && res.journey.id === targetId) {
         units = res.units;
+        journeyMeta = res.journey;
       }
     } catch {}
 
     if (!units) {
-      units = CURRICULUM;
+      const found = ALL_JOURNEYS.find(j => j.id === targetId) || SOULWINNING_JOURNEY;
+      units = found.units || CURRICULUM;
+      journeyMeta = {
+        id: found.id,
+        title: found.title,
+        shortName: found.shortName,
+        category: found.category,
+        description: found.description,
+        icon: found.icon
+      };
     }
 
     // Always merge offline/local progress so completed lessons never reset or lag
@@ -309,12 +347,17 @@ export const api = {
 
     const mergedUnits = units.map(unit => ({
       ...unit,
-      lessons: unit.lessons.map(lesson => {
-        const isLocallyCompleted = userCompletedIds.includes(lesson.id);
+      lessons: (unit.lessons || []).map(lesson => {
+        const completedRecord = currentUser
+          ? completed.find(c => (!c.user_id || c.user_id === currentUser.id || c.user_id === currentUser.username) && c.lesson_id === lesson.id)
+          : completed.find(c => c.lesson_id === lesson.id);
+        const isLocallyCompleted = !!completedRecord;
         const isCompleted = lesson.isCompleted || isLocallyCompleted;
+        const score = completedRecord ? completedRecord.score : (lesson.score ?? null);
         return {
           ...lesson,
           isCompleted,
+          score,
           verses: (lesson.verses || []).map(verse => {
             const p = currentUser ? progress.find(item => item.verse_id === verse.id) : null;
             return {
@@ -329,7 +372,7 @@ export const api = {
       })
     }));
 
-    return { units: mergedUnits };
+    return { journey: journeyMeta, units: mergedUnits };
   },
 
   async completeLesson(lessonId, score, verseResults) {
@@ -505,34 +548,60 @@ export const api = {
   // ---------------- USER PROFILES & SEARCH ----------------
 
   async getProfile(username) {
+    const trimmed = (username || '').trim();
+    if (!trimmed) throw new Error('Username is required');
+
     try {
-      const res = await this.request(`/users/profile/${encodeURIComponent(username)}`);
+      const res = await this.request(`/users/profile/${encodeURIComponent(trimmed)}`);
       if (res && res.username) return res;
-    } catch {}
+    } catch (e) {
+      // If server specifically responded with 404, propagate not found unless exists locally
+      if (e.message && e.message.includes('404')) {
+        // Fall through to offline check
+      }
+    }
 
-    // Offline Failover
-    const user = this.getUser();
-    const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
-    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
+    // Offline / Local lookup: only return if this user actually exists!
+    const currUser = this.getUser();
+    if (currUser && currUser.username && currUser.username.toLowerCase() === trimmed.toLowerCase()) {
+      const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
+      const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
+      const userProg = progress.filter(p => p.user_id === currUser.id || !p.user_id);
+      const userComp = completed.filter(c => c.user_id === currUser.id || !c.user_id);
 
-    const userProg = user ? progress.filter(p => p.user_id === user.id) : [];
-    const userComp = user ? completed.filter(c => c.user_id === user.id) : [];
+      return {
+        id: currUser.id,
+        username: currUser.username,
+        streak: currUser.streak || 1,
+        xp: currUser.xp || 20,
+        gems: currUser.gems || 100,
+        totalVersesPracticed: userProg.length,
+        masteredVerses: userProg.filter(p => p.times_correct >= 3 && !p.needs_review).length,
+        badges: [
+          { id: 'first-verse', name: 'Scripture Seed', icon: 'Seedling', earned: userProg.length >= 1, desc: 'Memorized first Bible verse' },
+          { id: 'streak-3', name: 'Faithful Witness', icon: 'Flame', earned: (currUser.streak || 1) >= 3, desc: '3-Day Daily Memory Streak' },
+          { id: 'romans-road', name: 'Soulwinner', icon: 'Cross', earned: userComp.some(c => c.lesson_id.startsWith('lesson-1')), desc: 'Completed the Romans Road' },
+          { id: 'deity-master', name: 'Defender of the Deity', icon: 'Shield', earned: userComp.some(c => c.lesson_id.startsWith('lesson-3')), desc: 'Completed Deity of Christ' }
+        ]
+      };
+    }
 
-    return {
-      id: user ? user.id : 1,
-      username: username || (user ? user.username : 'Brother Timothy'),
-      streak: user ? user.streak : 1,
-      xp: user ? user.xp : 20,
-      gems: user ? user.gems : 100,
-      totalVersesPracticed: userProg.length,
-      masteredVerses: userProg.filter(p => p.times_correct >= 3 && !p.needs_review).length,
-      badges: [
-        { id: 'first-verse', name: 'Scripture Seed', icon: 'Seedling', earned: userProg.length >= 1, desc: 'Memorized first Bible verse' },
-        { id: 'streak-3', name: 'Faithful Witness', icon: 'Flame', earned: (user ? user.streak : 1) >= 3, desc: '3-Day Daily Memory Streak' },
-        { id: 'romans-road', name: 'Soulwinner', icon: 'Cross', earned: userComp.some(c => c.lesson_id.startsWith('lesson-1')), desc: 'Completed the Romans Road' },
-        { id: 'deity-master', name: 'Defender of the Deity', icon: 'Shield', earned: userComp.some(c => c.lesson_id.startsWith('lesson-3')), desc: 'Completed Deity of Christ' }
-      ]
-    };
+    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+    const match = offlineUsers.find(u => u.username && u.username.toLowerCase() === trimmed.toLowerCase());
+    if (match) {
+      return {
+        id: match.id,
+        username: match.username,
+        streak: match.streak || 1,
+        xp: match.xp || 20,
+        gems: match.gems || 100,
+        totalVersesPracticed: 0,
+        masteredVerses: 0,
+        badges: []
+      };
+    }
+
+    throw new Error('User not found');
   },
 
   async searchUsers(q) {
@@ -544,58 +613,78 @@ export const api = {
       if (res && Array.isArray(res) && res.length > 0) return res;
     } catch {}
 
-    // Direct profile lookup fallback: if fuzzy search misses, try exact profile match
-    try {
-      const profile = await this.getProfile(trimmed);
-      const curr = this.getUser();
-      if (profile && profile.username && (!curr || profile.username.toLowerCase() !== curr.username.toLowerCase())) {
-        return [{
-          id: profile.id || Date.now(),
-          username: profile.username,
-          streak: profile.streak || 0,
-          xp: profile.xp || 0,
-          gems: profile.gems || 0
-        }];
-      }
-    } catch {}
-
     const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
     const curr = this.getUser();
     return offlineUsers
       .filter(u => (!curr || u.username.toLowerCase() !== curr.username.toLowerCase()) && u.username.toLowerCase().includes(trimmed.toLowerCase()))
-      .map(u => ({ id: u.id, username: u.username, streak: u.streak, xp: u.xp, gems: u.gems }));
+      .map(u => ({ id: u.id, username: u.username, streak: u.streak || 0, xp: u.xp || 0, gems: u.gems || 0 }));
   },
 
   // ---------------- FRIENDS & 1v1 CHALLENGES ----------------
 
   async getFriends() {
+    let serverFriends = [];
     try {
       const res = await this.request('/friends');
-      if (res && Array.isArray(res)) return res;
+      if (res && Array.isArray(res)) {
+        serverFriends = res;
+      }
     } catch {}
-    return getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+
+    const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+    
+    // Merge server and local friends without duplicates
+    const combined = [...serverFriends];
+    for (const lf of localFriends) {
+      if (!combined.some(f => 
+        (f.id && lf.id && f.id === lf.id) || 
+        (f.username && lf.username && f.username.toLowerCase() === lf.username.toLowerCase())
+      )) {
+        combined.push(lf);
+      }
+    }
+    return combined;
   },
 
   async addFriend(friendUsername) {
+    const trimmed = (friendUsername || '').trim();
+    if (!trimmed) throw new Error('Username is required');
+
+    // 1. Immediately store in local friends so it persists reliably
+    const friends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+    let existing = friends.find(f => f.username && f.username.toLowerCase() === trimmed.toLowerCase());
+    
+    if (!existing) {
+      existing = {
+        id: Date.now(),
+        username: trimmed,
+        streak: 1,
+        xp: 25,
+        gems: 100
+      };
+      friends.push(existing);
+      setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
+    }
+
+    // 2. Attempt server sync
     try {
       const res = await this.request('/friends/add', {
         method: 'POST',
-        body: JSON.stringify({ friendUsername })
+        body: JSON.stringify({ friendUsername: trimmed })
       });
-      if (res) return res;
-    } catch {}
+      if (res && res.friend) {
+        existing.id = res.friend.id || existing.id;
+        existing.streak = res.friend.streak || existing.streak;
+        existing.xp = res.friend.xp || existing.xp;
+        existing.gems = res.friend.gems || existing.gems;
+        setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
+        return res;
+      }
+    } catch (err) {
+      console.log('Server friend add error, local friend preserved:', err);
+    }
 
-    const friends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
-    const newFriend = {
-      id: Date.now(),
-      username: friendUsername,
-      streak: 1,
-      xp: 25,
-      gems: 100
-    };
-    friends.push(newFriend);
-    setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
-    return { message: `Added ${friendUsername} as a friend!`, friend: newFriend };
+    return { message: `Added ${trimmed} as a friend!`, friend: existing };
   },
 
   async getChallenges(username = null) {
@@ -608,28 +697,39 @@ export const api = {
     return getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
   },
 
-  async createChallenge(opponentUsername) {
+  async createChallenge(opponentUsername, category = 'soulwinning') {
     const currUser = this.getUser();
     try {
       const res = await this.request('/challenges/create', {
         method: 'POST',
         body: JSON.stringify({ 
           opponentUsername, 
-          challengerUsername: currUser ? currUser.username : 'Challenger' 
+          challengerUsername: currUser ? currUser.username : 'Challenger',
+          category
         })
       });
       if (res) return res;
     } catch {}
 
-    // 2 verses matches the exact length of a standard lesson (6 exercises)
-    const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random()).slice(0, 2);
+    const journey = ALL_JOURNEYS.find(j => j.id === category) || SOULWINNING_JOURNEY;
+    let pool = [];
+    if (journey.id === 'soulwinning') {
+      pool = ALL_VERSES.slice(0, 20);
+    } else {
+      pool = journey.units.flatMap(u => (u.lessons || []).flatMap(l => l.verses || []));
+    }
+    const shuffled = [...(pool.length >= 2 ? pool : ALL_VERSES)].sort(() => 0.5 - Math.random()).slice(0, 2);
+
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
     const newChallenge = {
       id: Date.now(),
       challenger_username: this.getUser() ? this.getUser().username : 'You',
       opponent_username: opponentUsername,
+      category_title: journey.shortName || journey.title,
       challenger_score: null,
+      challenger_time: null,
       opponent_score: null,
+      opponent_time: null,
       status: 'pending',
       verses: shuffled
     };
@@ -637,7 +737,7 @@ export const api = {
     setLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, challenges);
 
     return {
-      message: `Challenge sent to ${opponentUsername}! Waiting for them to accept.`,
+      message: `Challenge sent to ${opponentUsername} in ${journey.shortName}! Waiting for them to accept.`,
       challenge: newChallenge
     };
   },
