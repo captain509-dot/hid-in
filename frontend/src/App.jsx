@@ -22,6 +22,9 @@ export default function App() {
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [incomingChallenges, setIncomingChallenges] = useState([]);
+  const [readyChallenges, setReadyChallenges] = useState([]);
+  const [declinedNotices, setDeclinedNotices] = useState([]);
+  const [completedNotices, setCompletedNotices] = useState([]);
   const [inviteToast, setInviteToast] = useState(null);
   const [weakCount, setWeakCount] = useState(0);
   const [curriculumVersion, setCurriculumVersion] = useState(0);
@@ -42,30 +45,91 @@ export default function App() {
     setIsInitialized(true);
   }, []);
 
-  // Pull Notifications Engine: Poll for incoming 1v1 challenges every 5s
+  // Pull Notifications Engine: Poll for incoming 1v1 challenges and duel status updates every 5s
   useEffect(() => {
     if (!user || !user.username) return;
 
     const pullNotifications = async () => {
       try {
         const allChallenges = await api.getChallenges(user.username);
+        const uname = user.username?.toLowerCase();
+
+        // 1. Incoming invites waiting for this user to accept/decline
         const pending = allChallenges.filter(
-          c => c.status === 'pending' && c.opponent_username?.toLowerCase() === user.username?.toLowerCase()
+          c => (c.status === 'pending_acceptance' || c.status === 'pending') &&
+               c.opponent_username?.toLowerCase() === uname
         );
 
-        // Check if there's a new challenge we haven't toasted yet
+        // 2. Ready duels where user can play their turn
+        const ready = allChallenges.filter(c => {
+          if (c.status !== 'ready') return false;
+          const isChallenger = c.challenger_username?.toLowerCase() === uname;
+          const isOpponent = c.opponent_username?.toLowerCase() === uname;
+          if (isChallenger && (c.challenger_score === null || c.challenger_score === undefined)) return true;
+          if (isOpponent && (c.opponent_score === null || c.opponent_score === undefined)) return true;
+          return false;
+        });
+
+        // 3. Declined notices for challenger
+        const declined = allChallenges.filter(
+          c => c.status === 'declined' && c.challenger_username?.toLowerCase() === uname
+        );
+
+        // 4. Completed notices
+        const completed = allChallenges.filter(
+          c => c.status === 'completed' &&
+               (c.challenger_username?.toLowerCase() === uname || c.opponent_username?.toLowerCase() === uname)
+        );
+
+        setIncomingChallenges(pending);
+        setReadyChallenges(ready);
+        setDeclinedNotices(declined);
+        setCompletedNotices(completed);
+
+        // Toast new alerts only once per challenge state (using sessionStorage)
         if (pending.length > 0) {
           const newest = pending[0];
-          setIncomingChallenges(prev => {
-            const hasNew = !prev.some(p => p.id === newest.id);
-            if (hasNew) {
-              setInviteToast(newest);
-              setTimeout(() => setInviteToast(null), 8000);
-            }
-            return pending;
-          });
-        } else {
-          setIncomingChallenges([]);
+          const key = `seen_toast_invite_${newest.id}`;
+          if (!sessionStorage.getItem(key)) {
+            sessionStorage.setItem(key, 'true');
+            setInviteToast({
+              id: newest.id,
+              type: 'invite',
+              title: `${newest.challenger_username} challenged you!`,
+              message: '1v1 Scripture Memory Duel',
+              challenge: newest
+            });
+            setTimeout(() => setInviteToast(null), 8000);
+          }
+        } else if (ready.length > 0) {
+          const newest = ready[0];
+          const key = `seen_toast_ready_${newest.id}`;
+          if (!sessionStorage.getItem(key)) {
+            sessionStorage.setItem(key, 'true');
+            const oppName = newest.challenger_username?.toLowerCase() === uname ? newest.opponent_username : newest.challenger_username;
+            setInviteToast({
+              id: newest.id,
+              type: 'ready',
+              title: `Ready! Your turn vs ${oppName}`,
+              message: 'Opponent finished their round — play now to see who won!',
+              challenge: newest
+            });
+            setTimeout(() => setInviteToast(null), 8000);
+          }
+        } else if (declined.length > 0) {
+          const newest = declined[0];
+          const key = `seen_toast_declined_${newest.id}`;
+          if (!sessionStorage.getItem(key)) {
+            sessionStorage.setItem(key, 'true');
+            setInviteToast({
+              id: newest.id,
+              type: 'declined',
+              title: `${newest.opponent_username} declined your duel`,
+              message: 'You can challenge another friend or try again!',
+              challenge: newest
+            });
+            setTimeout(() => setInviteToast(null), 8000);
+          }
         }
       } catch (e) {
         console.warn('Pull notification error:', e);
@@ -126,6 +190,24 @@ export default function App() {
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const handlePlayReadyDuel = (challenge) => {
+    setIsNotificationsOpen(false);
+    setInviteToast(null);
+    const isChallenger = challenge.challenger_username?.toLowerCase() === user?.username?.toLowerCase();
+    const opponentName = isChallenger ? challenge.opponent_username : challenge.challenger_username;
+    handleStartDuelLesson({
+      id: `challenge-${challenge.id}`,
+      title: `1v1 Duel vs ${opponentName}`,
+      verses: challenge.verses && challenge.verses.length > 0 ? challenge.verses : null
+    }, challenge.id);
+  };
+
+  const handleOpenDuelTab = () => {
+    setIsNotificationsOpen(false);
+    setInviteToast(null);
+    setActiveTab('duel');
   };
 
   const handleFinishLesson = async (duelResult) => {
@@ -237,31 +319,67 @@ export default function App() {
         onSelectTab={setActiveTab}
         onOpenAuth={() => setIsAuthOpen(true)}
         onOpenNotifications={() => setIsNotificationsOpen(true)}
-        pendingNotificationCount={incomingChallenges.length}
+        pendingNotificationCount={incomingChallenges.length + readyChallenges.length + declinedNotices.length}
       />
 
-      {/* Floating Incoming Challenge Pull Notification Toast */}
+      {/* Floating Incoming Challenge / Ready / Declined Pull Notification Toast */}
       {inviteToast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-11/12 max-w-md bg-slate-900 text-white p-3 rounded-2xl shadow-2xl border-2 border-yellow-400 flex items-center justify-between gap-3 animate-in slide-in-from-top-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-yellow-400 text-slate-950 font-black flex items-center justify-center text-xs">
-              ⚔️
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-11/12 max-w-md bg-slate-900 text-white p-3.5 rounded-2xl shadow-2xl border-2 border-yellow-400 flex items-center justify-between gap-3 animate-in slide-in-from-top-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className={`w-9 h-9 rounded-xl flex items-center justify-center text-sm font-black shrink-0 ${
+              inviteToast.type === 'ready' 
+                ? 'bg-emerald-400 text-slate-950 animate-pulse' 
+                : inviteToast.type === 'declined'
+                ? 'bg-rose-500 text-white'
+                : 'bg-yellow-400 text-slate-950'
+            }`}>
+              {inviteToast.type === 'ready' ? '⚡' : inviteToast.type === 'declined' ? '✕' : '⚔️'}
             </div>
-            <div>
-              <p className="text-xs font-black leading-tight">{inviteToast.challenger_username} challenged you!</p>
-              <p className="text-[10px] text-slate-300">1v1 Scripture Memory Duel</p>
+            <div className="min-w-0">
+              <p className="text-xs font-black leading-tight truncate">{inviteToast.title}</p>
+              <p className="text-[10px] text-slate-300 truncate">{inviteToast.message}</p>
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => handleAcceptInvite(inviteToast)}
-              className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-sm"
-            >
-              Accept
-            </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {inviteToast.type === 'invite' && (
+              <>
+                <button
+                  onClick={() => handleAcceptInvite(inviteToast.challenge)}
+                  className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-sm transition active:scale-95"
+                >
+                  Accept
+                </button>
+                <button
+                  onClick={() => handleDeclineInvite(inviteToast.id)}
+                  className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl"
+                >
+                  Decline
+                </button>
+              </>
+            )}
+
+            {inviteToast.type === 'ready' && (
+              <button
+                onClick={() => handlePlayReadyDuel(inviteToast.challenge)}
+                className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-sm transition active:scale-95 flex items-center gap-1"
+              >
+                Play Now
+              </button>
+            )}
+
+            {inviteToast.type === 'declined' && (
+              <button
+                onClick={handleOpenDuelTab}
+                className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-slate-950 font-black text-xs rounded-xl shadow-sm"
+              >
+                Duel Tab
+              </button>
+            )}
+
             <button
               onClick={() => setInviteToast(null)}
-              className="p-1 text-slate-400 hover:text-white text-xs"
+              className="p-1.5 text-slate-400 hover:text-white text-xs"
             >
               ✕
             </button>
@@ -339,8 +457,13 @@ export default function App() {
         isOpen={isNotificationsOpen}
         onClose={() => setIsNotificationsOpen(false)}
         pendingInvites={incomingChallenges}
+        readyDuels={readyChallenges}
+        declinedNotices={declinedNotices}
+        completedNotices={completedNotices}
         onAccept={handleAcceptInvite}
         onDecline={handleDeclineInvite}
+        onPlayReady={handlePlayReadyDuel}
+        onOpenDuelTab={handleOpenDuelTab}
       />
 
       {/* Login & Register Modal */}

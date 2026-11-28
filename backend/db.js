@@ -247,7 +247,7 @@ export const db = {
       opponent_score: null,
       opponent_time: null,
       winner_username: null,
-      status: 'pending',
+      status: 'pending_acceptance', // Initial status: "Pending Acception" for challenger
       verses_json: versesJson,
       created_at: new Date().toISOString()
     };
@@ -317,7 +317,14 @@ export const db = {
       }
     }
 
-    // Both players have submitted: compute winner
+    // Lifecycle state transitions:
+    // If only one player has submitted, the duel is "ready" for the other player to respond!
+    if ((ch.challenger_score !== null && ch.opponent_score === null) ||
+        (ch.opponent_score !== null && ch.challenger_score === null)) {
+      ch.status = 'ready';
+    }
+
+    // Both players have submitted: compute winner and mark completed
     if (ch.challenger_score !== null && ch.opponent_score !== null) {
       ch.status = 'completed';
 
@@ -369,14 +376,14 @@ export const db = {
     const ch = data.challenges.find(c => c.id === challengeId);
     if (!ch) return null;
 
-    if (userId && ch.opponent_id !== userId) {
+    if (userId && ch.opponent_id && ch.opponent_id !== userId) {
       return { error: 'Only the challenged opponent can accept or decline' };
     }
 
     if (action === 'accept') {
-      ch.status = 'accepted';
+      ch.status = 'accepted'; // Accepted -> receiver immediately starts challenge; sender sees "Pending"
     } else if (action === 'decline') {
-      ch.status = 'declined';
+      ch.status = 'declined'; // Declined -> sender notified, can challenge again
     }
 
     writeDb(data);

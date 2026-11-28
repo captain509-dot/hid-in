@@ -337,14 +337,61 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
         ) : (
           <div className="space-y-2.5">
             {challenges.map((c) => {
-              const isChallenger = c.challenger_id === user.id || c.challenger_username === user.username;
+              const isChallenger = c.challenger_id === user.id || c.challenger_username?.toLowerCase() === user.username?.toLowerCase();
               const opponentName = isChallenger ? c.opponent_username : c.challenger_username;
               const myScore = isChallenger ? c.challenger_score : c.opponent_score;
               const myTime = isChallenger ? c.challenger_time : c.opponent_time;
               const theirScore = isChallenger ? c.opponent_score : c.challenger_score;
               const theirTime = isChallenger ? c.opponent_time : c.challenger_time;
-              const isNeedsMyResponse = !isChallenger && c.status === 'pending';
-              const isWaitingForThem = isChallenger && c.status === 'pending';
+
+              const isPendingAcceptance = c.status === 'pending_acceptance' || c.status === 'pending';
+              const isNeedsMyResponse = !isChallenger && isPendingAcceptance;
+
+              let statusLabel = '';
+              let badgeColor = '';
+              let canPlay = false;
+              let playPrompt = '';
+
+              if (isChallenger) {
+                if (isPendingAcceptance) {
+                  statusLabel = 'Pending Acception';
+                  badgeColor = 'bg-amber-100 text-amber-900 border border-amber-300';
+                } else if (c.status === 'accepted') {
+                  statusLabel = 'Pending';
+                  badgeColor = 'bg-blue-100 text-blue-900 border border-blue-300';
+                } else if (c.status === 'ready') {
+                  statusLabel = 'Ready';
+                  badgeColor = 'bg-emerald-500 text-white font-black animate-pulse shadow-sm';
+                  canPlay = myScore === null;
+                  playPrompt = `${opponentName} completed their turn! Play now in response to their results.`;
+                } else if (c.status === 'completed') {
+                  statusLabel = 'Completed';
+                  badgeColor = 'bg-emerald-100 text-emerald-800 border border-emerald-300';
+                } else if (c.status === 'declined') {
+                  statusLabel = 'Declined';
+                  badgeColor = 'bg-rose-100 text-rose-800 border border-rose-300';
+                }
+              } else {
+                // Opponent
+                if (isPendingAcceptance) {
+                  statusLabel = 'Invite Received';
+                  badgeColor = 'bg-blue-100 text-blue-900 border border-blue-300';
+                } else if (c.status === 'accepted') {
+                  statusLabel = 'Your Turn';
+                  badgeColor = 'bg-blue-600 text-white font-bold animate-pulse shadow-sm';
+                  canPlay = myScore === null;
+                  playPrompt = `Challenge accepted! Complete your round to set the benchmark.`;
+                } else if (c.status === 'ready') {
+                  statusLabel = `Waiting for ${opponentName}`;
+                  badgeColor = 'bg-amber-100 text-amber-900 border border-amber-300';
+                } else if (c.status === 'completed') {
+                  statusLabel = 'Completed';
+                  badgeColor = 'bg-emerald-100 text-emerald-800 border border-emerald-300';
+                } else if (c.status === 'declined') {
+                  statusLabel = 'Declined';
+                  badgeColor = 'bg-rose-100 text-rose-800 border border-rose-300';
+                }
+              }
 
               const isCompleted = c.status === 'completed';
               const isIWon = isCompleted && c.winner_username && (
@@ -368,20 +415,12 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                         </span>
                       )}
                     </div>
-                    <span className={`px-2.5 py-0.5 rounded-full font-bold uppercase text-[9px] ${
-                      c.status === 'completed'
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : c.status === 'accepted'
-                          ? 'bg-blue-100 text-blue-800'
-                          : c.status === 'declined'
-                            ? 'bg-rose-100 text-rose-800'
-                            : 'bg-amber-100 text-amber-800'
-                    }`}>
-                      {c.status === 'pending' ? (isWaitingForThem ? 'Waiting for Accept' : 'Invite Received') : c.status}
+                    <span className={`px-2.5 py-0.5 rounded-full font-bold uppercase text-[9px] ${badgeColor}`}>
+                      {statusLabel || c.status}
                     </span>
                   </div>
 
-                  {/* Completed Winner Banner */}
+                  {/* Completed Winner Comparison Banner */}
                   {isCompleted && (
                     <div className="pt-1">
                       {isIWon ? (
@@ -390,7 +429,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                             <Trophy className="w-4 h-4 text-yellow-500 fill-yellow-400" /> Victory! You won +25 Gems
                           </span>
                           <span className="text-[10px] text-emerald-700 font-bold">
-                            {myScore === theirScore ? 'Won by faster time!' : 'Won by accuracy!'}
+                            {myScore === theirScore ? 'Won by faster time!' : 'Won by higher accuracy!'}
                           </span>
                         </div>
                       ) : isTie ? (
@@ -421,11 +460,11 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                           onClick={() => handleAcceptChallenge(c)}
                           className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg shadow-sm"
                         >
-                          Accept
+                          Accept & Duel
                         </button>
                         <button
                           onClick={() => handleDeclineChallenge(c.id)}
-                          className="px-2 py-1 bg-slate-200 text-slate-700 font-bold text-xs rounded-lg"
+                          className="px-2 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-xs rounded-lg"
                         >
                           Decline
                         </button>
@@ -433,21 +472,60 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                     </div>
                   )}
 
-                  {/* Play my round if accepted or if challenger wants to set their score */}
-                  {c.status !== 'declined' && myScore === null && !isNeedsMyResponse && (
-                    <div className="space-y-1 pt-1">
-                      <button
-                        onClick={() => handlePlayMyRound(c)}
-                        className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" /> Play Your Turn ({c.verses?.length ? c.verses.length * 3 : 6} drills)
-                      </button>
-                      <p className="text-[10px] text-slate-400 text-center font-medium">
-                        Play now or later. Whichever player goes first sets their accuracy & speed!
-                      </p>
+                  {/* If Challenge was Declined: Allow sending another challenge */}
+                  {c.status === 'declined' && (
+                    <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-rose-800 font-semibold">
+                        {isChallenger ? `${opponentName} declined your challenge.` : 'You declined this challenge.'}
+                      </span>
+                      {isChallenger && (
+                        <button
+                          onClick={() => handleOpenChallengeModal(opponentName)}
+                          className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg flex items-center gap-1 shadow-sm transition active:scale-95"
+                        >
+                          <Swords className="w-3 h-3 text-yellow-300" /> Send Another
+                        </button>
+                      )}
                     </div>
                   )}
 
+                  {/* Play my round if it's my turn to play */}
+                  {canPlay && (
+                    <div className="space-y-1 pt-1">
+                      <button
+                        onClick={() => handlePlayMyRound(c)}
+                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" /> Play Your Turn ({c.verses?.length ? c.verses.length * 3 : 6} drills)
+                      </button>
+                      {playPrompt && (
+                        <p className="text-[10px] text-slate-500 text-center font-medium">
+                          {playPrompt}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Subtitle status notes */}
+                  {isChallenger && isPendingAcceptance && (
+                    <p className="text-[11px] text-amber-700 bg-amber-50 p-2 rounded-xl border border-amber-200 font-medium">
+                      ⏳ Challenge sent! Waiting for {opponentName} to accept.
+                    </p>
+                  )}
+
+                  {isChallenger && c.status === 'accepted' && myScore === null && (
+                    <p className="text-[11px] text-blue-700 bg-blue-50 p-2 rounded-xl border border-blue-200 font-medium">
+                      🎯 {opponentName} accepted! Waiting for them to complete their round first.
+                    </p>
+                  )}
+
+                  {!isChallenger && c.status === 'ready' && myScore !== null && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 p-2 rounded-xl border border-amber-200 font-medium">
+                      ⏱️ You scored {myScore}% in {myTime}s. Waiting for {c.challenger_username} to play in response.
+                    </p>
+                  )}
+
+                  {/* Score breakdown footer */}
                   <div className="flex items-center justify-between text-slate-500 text-[11px] pt-1.5 border-t border-slate-100">
                     <span>
                       Your Score: <strong className="text-slate-800">

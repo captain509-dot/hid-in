@@ -730,7 +730,7 @@ export const api = {
       challenger_time: null,
       opponent_score: null,
       opponent_time: null,
-      status: 'pending',
+      status: 'pending_acceptance', // Initial status: "Pending Acception"
       verses: shuffled
     };
     challenges.push(newChallenge);
@@ -782,6 +782,12 @@ export const api = {
         ch.opponent_score = score;
         ch.opponent_time = timeSeconds;
       }
+
+      if ((ch.challenger_score !== null && ch.opponent_score === null) ||
+          (ch.opponent_score !== null && ch.challenger_score === null)) {
+        ch.status = 'ready';
+      }
+
       if (ch.challenger_score !== null && ch.opponent_score !== null) {
         ch.status = 'completed';
         if (ch.challenger_score > ch.opponent_score) {
