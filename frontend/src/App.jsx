@@ -130,12 +130,14 @@ export default function App() {
     }
   };
 
-  const handleFinishLesson = async () => {
+  const handleFinishLesson = async (duelResult) => {
     if (activeDuelId) {
       try {
-        await api.completeChallenge(activeDuelId, 100);
+        const score = typeof duelResult?.accuracy === 'number' ? duelResult.accuracy : (duelResult?.score ?? 100);
+        const timeSeconds = typeof duelResult?.timeSeconds === 'number' ? duelResult.timeSeconds : 30;
+        await api.completeChallenge(activeDuelId, score, timeSeconds);
       } catch (err) {
-        console.error(err);
+        console.error('Error completing challenge:', err);
       }
       setActiveDuelId(null);
     }
@@ -326,7 +328,11 @@ export default function App() {
       {activeLesson && (
         <LessonEngine
           lesson={activeLesson}
-          onClose={() => setActiveLesson(null)}
+          mode={activeDuelId ? 'duel' : 'lesson'}
+          onClose={() => {
+            setActiveLesson(null);
+            setActiveDuelId(null);
+          }}
           onFinish={handleFinishLesson}
         />
       )}

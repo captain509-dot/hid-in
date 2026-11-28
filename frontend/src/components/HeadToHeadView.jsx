@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Swords, UserPlus, Search, Trophy, Check, Clock, User, Flame } from 'lucide-react';
+import { Swords, UserPlus, Search, Trophy, Check, Clock, User, Flame, Play } from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
 
@@ -288,12 +288,22 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
               const isChallenger = c.challenger_id === user.id || c.challenger_username === user.username;
               const opponentName = isChallenger ? c.opponent_username : c.challenger_username;
               const myScore = isChallenger ? c.challenger_score : c.opponent_score;
+              const myTime = isChallenger ? c.challenger_time : c.opponent_time;
               const theirScore = isChallenger ? c.opponent_score : c.challenger_score;
+              const theirTime = isChallenger ? c.opponent_time : c.challenger_time;
               const isNeedsMyResponse = !isChallenger && c.status === 'pending';
               const isWaitingForThem = isChallenger && c.status === 'pending';
 
+              const isCompleted = c.status === 'completed';
+              const isIWon = isCompleted && c.winner_username && (
+                c.winner_username.toLowerCase() === user.username.toLowerCase() ||
+                (isChallenger && c.winner_username === c.challenger_username) ||
+                (!isChallenger && c.winner_username === c.opponent_username)
+              );
+              const isTie = isCompleted && c.winner_username === 'Tie';
+
               return (
-                <div key={c.id} className="p-4 bg-white border border-slate-200 rounded-2xl shadow-sm text-xs space-y-2">
+                <div key={c.id} className="p-4 bg-white border border-slate-200 rounded-2xl shadow-sm text-xs space-y-2.5">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Swords className="w-4 h-4 text-blue-600" />
@@ -313,6 +323,35 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                       {c.status === 'pending' ? (isWaitingForThem ? 'Waiting for Accept' : 'Invite Received') : c.status}
                     </span>
                   </div>
+
+                  {/* Completed Winner Banner */}
+                  {isCompleted && (
+                    <div className="pt-1">
+                      {isIWon ? (
+                        <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between">
+                          <span className="font-black text-emerald-900 text-xs flex items-center gap-1.5">
+                            <Trophy className="w-4 h-4 text-yellow-500 fill-yellow-400" /> Victory! You won +25 Gems
+                          </span>
+                          <span className="text-[10px] text-emerald-700 font-bold">
+                            {myScore === theirScore ? 'Won by faster time!' : 'Won by accuracy!'}
+                          </span>
+                        </div>
+                      ) : isTie ? (
+                        <div className="p-2 bg-slate-100 border border-slate-200 rounded-xl text-center text-xs font-bold text-slate-700">
+                          🤝 True Draw! Identical Accuracy and Speed.
+                        </div>
+                      ) : (
+                        <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between">
+                          <span className="font-bold text-rose-800 text-xs">
+                            ⚔️ {opponentName} won this duel!
+                          </span>
+                          <span className="text-[10px] text-rose-600 font-semibold">
+                            {myScore === theirScore ? `${opponentName} had faster speed` : 'Higher accuracy'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* If this challenge was sent to ME and is waiting for acceptance */}
                   {isNeedsMyResponse && (
@@ -339,19 +378,30 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
                   {/* Play my round if accepted or if challenger wants to set their score */}
                   {c.status !== 'declined' && myScore === null && !isNeedsMyResponse && (
-                    <div className="pt-1">
+                    <div className="space-y-1 pt-1">
                       <button
                         onClick={() => handlePlayMyRound(c)}
-                        className="w-full py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm"
+                        className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition"
                       >
-                        <Swords className="w-3.5 h-3.5" /> Play Your Round (6 exercises)
+                        <Play className="w-3.5 h-3.5 fill-current" /> Play Your Turn ({c.verses?.length ? c.verses.length * 3 : 6} drills)
                       </button>
+                      <p className="text-[10px] text-slate-400 text-center font-medium">
+                        Play now or later. Whichever player goes first sets their accuracy & speed!
+                      </p>
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between text-slate-500 text-[11px] pt-1 border-t border-slate-100">
-                    <span>Your Score: <strong className="text-slate-800">{myScore !== null ? `${myScore}%` : 'Pending'}</strong></span>
-                    <span>Their Score: <strong className="text-slate-800">{theirScore !== null ? `${theirScore}%` : 'Pending'}</strong></span>
+                  <div className="flex items-center justify-between text-slate-500 text-[11px] pt-1.5 border-t border-slate-100">
+                    <span>
+                      Your Score: <strong className="text-slate-800">
+                        {myScore !== null ? `${myScore}% (${myTime || 0}s)` : 'Not Played'}
+                      </strong>
+                    </span>
+                    <span>
+                      Their Score: <strong className="text-slate-800">
+                        {theirScore !== null ? `${theirScore}% (${theirTime || 0}s)` : 'Pending'}
+                      </strong>
+                    </span>
                   </div>
                 </div>
               );

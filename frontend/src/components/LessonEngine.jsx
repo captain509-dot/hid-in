@@ -18,6 +18,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   const [isAnswerChecked, setIsAnswerChecked] = useState(false);
   const [isCorrect, setIsCorrect] = useState(false);
   const [resultsLog, setResultsLog] = useState([]);
+  const [startTime, setStartTime] = useState(null);
+  const [finalDuelStats, setFinalDuelStats] = useState(null);
 
   const rawVerses = customVerses || (lesson ? lesson.verses : []);
   const chunkMode = lesson ? lesson.chunkMode || 'full' : 'full';
@@ -222,8 +224,9 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       { verseId: currentQ.verse.id, isCorrect: correct }
     ]);
 
-    // If incorrect: No penalty, loop back to end of session
-    if (!correct) {
+    // If incorrect: No penalty in lesson mode, loop back to end of session.
+    // In duel mode: wrong answers STAY wrong! Mistakes are not retried.
+    if (!correct && mode !== 'duel') {
       setQuestions(prev => [...prev, currentQ]);
     }
   };
@@ -243,7 +246,19 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         origin: { y: 0.6 }
       });
 
-      if (lesson) {
+      if (mode === 'duel') {
+        const totalQ = questions.length;
+        const correctQ = resultsLog.filter(r => r.isCorrect).length;
+        const accuracy = Math.round((correctQ / Math.max(1, totalQ)) * 100);
+        const elapsed = startTime ? Math.max(1, Math.round((Date.now() - startTime) / 1000)) : 25;
+        const duelStats = {
+          accuracy,
+          timeSeconds: elapsed,
+          correctCount: correctQ,
+          totalQuestions: totalQ
+        };
+        setFinalDuelStats(duelStats);
+      } else if (lesson) {
         try {
           await api.completeLesson(lesson.id, 100, resultsLog);
         } catch (err) {
@@ -320,6 +335,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             onClick={() => {
               sound.tap();
               setStage('quiz');
+              setStartTime(Date.now());
             }}
             className="w-full py-4 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black rounded-2xl text-sm uppercase tracking-wider btn-3d shadow-lg flex items-center justify-center gap-2"
           >
@@ -332,6 +348,60 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
 
   // ---------------- STAGE 3: COMPLETED CELEBRATION ----------------
   if (stage === 'completed') {
+    if (mode === 'duel') {
+      const accuracy = finalDuelStats?.accuracy ?? 100;
+      const elapsed = finalDuelStats?.timeSeconds ?? 25;
+      const correctCount = finalDuelStats?.correctCount ?? 0;
+      const totalQ = finalDuelStats?.totalQuestions ?? questions.length;
+
+      return (
+        <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 pt-11 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95">
+          <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4">
+            <div className="w-24 h-24 rounded-full bg-blue-100 border-4 border-blue-500 flex items-center justify-center shadow-lg text-4xl animate-bounce">
+              ⚔️
+            </div>
+            <h2 className="text-2xl font-black text-slate-800">
+              Duel Round Completed!
+            </h2>
+            <p className="text-xs text-slate-600 max-w-xs font-semibold">
+              Accuracy is primary — fastest completion time breaks any tie!
+            </p>
+
+            <div className="grid grid-cols-2 gap-3 w-full max-w-xs pt-4">
+              <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-3 flex flex-col items-center">
+                <span className="text-[11px] uppercase font-extrabold text-emerald-700 flex items-center gap-1">
+                  <Check className="w-4 h-4 stroke-[3]" /> Accuracy
+                </span>
+                <span className="text-2xl font-black text-emerald-800">{accuracy}%</span>
+                <span className="text-[10px] text-emerald-600 font-bold">{correctCount}/{totalQ} Correct</span>
+              </div>
+
+              <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-3 flex flex-col items-center">
+                <span className="text-[11px] uppercase font-extrabold text-amber-700 flex items-center gap-1">
+                  ⏱️ Speed
+                </span>
+                <span className="text-2xl font-black text-amber-800">{elapsed}s</span>
+                <span className="text-[10px] text-amber-600 font-bold">Tie-Breaker Time</span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-blue-50 border border-blue-200 rounded-2xl text-[11px] text-blue-900 font-medium max-w-xs">
+              Your accuracy and time have been submitted. Once both players complete their round, the victor is crowned and wins 25 Gems!
+            </div>
+          </div>
+
+          <div className="pt-2">
+            <button
+              onClick={() => onFinish && onFinish(finalDuelStats || { accuracy, timeSeconds: elapsed })}
+              className="w-full py-3.5 bg-blue-700 hover:bg-blue-800 text-white font-extrabold rounded-2xl text-base btn-3d shadow-lg"
+            >
+              Submit Score & Continue
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 pt-11 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95">
         <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4">
@@ -377,7 +447,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           </button>
 
           <button
-            onClick={onFinish}
+            onClick={() => onFinish && onFinish()}
             className="w-full py-3.5 bg-blue-700 hover:bg-blue-800 text-white font-extrabold rounded-2xl text-base btn-3d shadow-lg"
           >
             Continue

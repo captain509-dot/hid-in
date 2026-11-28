@@ -660,11 +660,13 @@ export const api = {
     return { message: `Challenge ${action}ed!`, challenge: ch };
   },
 
-  async completeChallenge(challengeId, score) {
+  async completeChallenge(challengeId, score, timeSeconds = 30) {
+    const user = this.getUser();
+    const username = user ? user.username : '';
     try {
       const res = await this.request(`/challenges/${challengeId}/complete`, {
         method: 'POST',
-        body: JSON.stringify({ score })
+        body: JSON.stringify({ score, timeSeconds, username })
       });
       if (res) return res;
     } catch {}
@@ -672,9 +674,26 @@ export const api = {
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
     const ch = challenges.find(c => c.id === challengeId);
     if (ch) {
-      ch.challenger_score = score;
-      ch.opponent_score = Math.floor(70 + Math.random() * 30);
-      ch.status = 'completed';
+      const isChallenger = ch.challenger_username === username;
+      if (isChallenger) {
+        ch.challenger_score = score;
+        ch.challenger_time = timeSeconds;
+      } else {
+        ch.opponent_score = score;
+        ch.opponent_time = timeSeconds;
+      }
+      if (ch.challenger_score !== null && ch.opponent_score !== null) {
+        ch.status = 'completed';
+        if (ch.challenger_score > ch.opponent_score) {
+          ch.winner_username = ch.challenger_username;
+        } else if (ch.opponent_score > ch.challenger_score) {
+          ch.winner_username = ch.opponent_username;
+        } else {
+          ch.winner_username = (ch.challenger_time || 999) <= (ch.opponent_time || 999) 
+            ? ch.challenger_username 
+            : ch.opponent_username;
+        }
+      }
       setLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, challenges);
     }
     return { message: 'Challenge completed!', challenge: ch };

@@ -242,7 +242,10 @@ export const db = {
       challenger_username: challengerUsername,
       opponent_username: opponentUsername,
       challenger_score: null,
+      challenger_time: null,
       opponent_score: null,
+      opponent_time: null,
+      winner_username: null,
       status: 'pending',
       verses_json: versesJson,
       created_at: new Date().toISOString()
@@ -283,28 +286,79 @@ export const db = {
       .reverse();
   },
 
-  updateChallengeScore(challengeId, userId, score) {
+  updateChallengeScore(challengeId, userId, username, score, timeSeconds) {
     const data = readDb();
     const ch = data.challenges.find(c => c.id === challengeId);
     if (!ch) return null;
 
-    if (ch.challenger_id === userId) {
+    const uLower = (username || '').toLowerCase().trim();
+    const isChallenger = (userId && ch.challenger_id === userId) ||
+      (uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower);
+    const isOpponent = (userId && ch.opponent_id === userId) ||
+      (uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower);
+
+    const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? timeSeconds : 30;
+
+    if (isChallenger) {
       ch.challenger_score = score;
-    } else if (ch.opponent_id === userId) {
+      ch.challenger_time = safeTime;
+    } else if (isOpponent) {
       ch.opponent_score = score;
+      ch.opponent_time = safeTime;
+    } else {
+      // Fallback: fill first open slot
+      if (ch.opponent_score === null && ch.challenger_score !== null) {
+        ch.opponent_score = score;
+        ch.opponent_time = safeTime;
+      } else {
+        ch.challenger_score = score;
+        ch.challenger_time = safeTime;
+      }
     }
 
+    // Both players have submitted: compute winner
     if (ch.challenger_score !== null && ch.opponent_score !== null) {
       ch.status = 'completed';
-      // Award winner gems
+
+      // 1. Accuracy is primary (% correct)
+      // 2. If tied in accuracy, tie-breaker is elapsed time (lower seconds wins)
+      let winnerUsername = null;
+      let winnerId = null;
+
       if (ch.challenger_score > ch.opponent_score) {
-        const winner = data.users.find(u => u.id === ch.challenger_id);
-        if (winner) winner.gems = (winner.gems || 0) + 25;
+        winnerUsername = ch.challenger_username;
+        winnerId = ch.challenger_id;
       } else if (ch.opponent_score > ch.challenger_score) {
-        const winner = data.users.find(u => u.id === ch.opponent_id);
+        winnerUsername = ch.opponent_username;
+        winnerId = ch.opponent_id;
+      } else {
+        // Accuracy tie: check completion time
+        const cTime = typeof ch.challenger_time === 'number' ? ch.challenger_time : 999;
+        const oTime = typeof ch.opponent_time === 'number' ? ch.opponent_time : 999;
+
+        if (cTime < oTime) {
+          winnerUsername = ch.challenger_username;
+          winnerId = ch.challenger_id;
+        } else if (oTime < cTime) {
+          winnerUsername = ch.opponent_username;
+          winnerId = ch.opponent_id;
+        } else {
+          winnerUsername = 'Tie';
+        }
+      }
+
+      ch.winner_username = winnerUsername;
+
+      // Award Gems to the victor
+      if (winnerId) {
+        const winner = data.users.find(u => u.id === winnerId);
+        if (winner) winner.gems = (winner.gems || 0) + 25;
+      } else if (winnerUsername && winnerUsername !== 'Tie') {
+        const winner = data.users.find(u => u.username.toLowerCase() === winnerUsername.toLowerCase());
         if (winner) winner.gems = (winner.gems || 0) + 25;
       }
     }
+
     writeDb(data);
     return ch;
   },

@@ -431,14 +431,15 @@ app.post('/api/challenges/:id/respond', optionalAuth, (req, res) => {
 // Submit challenge score
 app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
   const challengeId = parseInt(req.params.id);
-  const { score } = req.body;
+  const { score, timeSeconds, username } = req.body;
 
   if (typeof score !== 'number') {
     return res.status(400).json({ error: 'Numeric score is required' });
   }
 
-  const userId = req.user ? req.user.id : 1;
-  const updated = db.updateChallengeScore(challengeId, userId, score);
+  const userId = req.user ? req.user.id : null;
+  const uname = username || (req.user ? req.user.username : '');
+  const updated = db.updateChallengeScore(challengeId, userId, uname, score, timeSeconds);
   if (!updated) {
     return res.status(404).json({ error: 'Challenge not found' });
   }
