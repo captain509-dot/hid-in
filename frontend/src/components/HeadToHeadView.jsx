@@ -8,6 +8,8 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
   const [challenges, setChallenges] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState(null);
 
@@ -36,12 +38,18 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
   const handleSearch = async (e) => {
     e.preventDefault();
-    if (!searchQuery.trim()) return;
+    const query = searchQuery.trim();
+    if (!query) return;
+    setIsSearching(true);
+    setHasSearched(true);
     try {
-      const results = await api.searchUsers(searchQuery);
+      const results = await api.searchUsers(query);
       setSearchResults(results);
     } catch (err) {
       console.error(err);
+      setSearchResults([]);
+    } finally {
+      setIsSearching(false);
     }
   };
 
@@ -125,29 +133,37 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
             <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
             <input
               type="text"
-              placeholder="Search username (e.g. Timothy)..."
+              placeholder="Search exact or partial username..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:ring-2 focus:ring-baptist-600"
+              className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:ring-2 focus:ring-blue-600 focus:outline-none"
             />
           </div>
           <button
             type="submit"
-            className="px-4 py-2 bg-baptist-700 text-white rounded-xl text-xs font-bold hover:bg-baptist-800"
+            disabled={isSearching}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition disabled:opacity-50"
           >
-            Search
+            {isSearching ? 'Searching...' : 'Search'}
           </button>
         </form>
+
+        {/* Empty Search Feedback */}
+        {hasSearched && !isSearching && searchResults.length === 0 && (
+          <div className="p-3 bg-slate-50 border border-slate-200 text-slate-500 text-xs rounded-xl text-center">
+            No believers found matching "{searchQuery}". Check the exact username!
+          </div>
+        )}
 
         {/* Search Results */}
         {searchResults.length > 0 && (
           <div className="space-y-2 pt-2 border-t border-slate-100">
             {searchResults.map((result) => {
-              const isAlreadyFriend = friends.some(f => f.id === result.id);
+              const isAlreadyFriend = friends.some(f => f.id === result.id || f.username.toLowerCase() === result.username.toLowerCase());
               return (
                 <div key={result.id} className="flex items-center justify-between p-2.5 bg-slate-50 rounded-xl">
                   <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-full bg-baptist-100 text-baptist-800 font-bold flex items-center justify-center text-xs uppercase">
+                    <div className="w-8 h-8 rounded-full bg-blue-100 text-blue-800 font-black flex items-center justify-center text-xs uppercase">
                       {result.username.charAt(0)}
                     </div>
                     <div>
@@ -160,7 +176,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                     {!isAlreadyFriend ? (
                       <button
                         onClick={() => handleAddFriend(result.username)}
-                        className="px-2.5 py-1 bg-emerald-600 text-white font-bold text-xs rounded-lg hover:bg-emerald-700"
+                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition"
                       >
                         Add Friend
                       </button>
@@ -170,9 +186,9 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
                     <button
                       onClick={() => handleChallenge(result.username)}
-                      className="px-2.5 py-1 bg-baptist-700 text-white font-bold text-xs rounded-lg hover:bg-baptist-800 flex items-center gap-1"
+                      className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl flex items-center gap-1 shadow-sm transition active:scale-95"
                     >
-                      <Swords className="w-3 h-3" /> Challenge
+                      <Swords className="w-3 h-3 text-yellow-300" /> Challenge
                     </button>
                   </div>
                 </div>

@@ -1,13 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { User, Flame, Gem, Zap, Shield, Trophy, Award, LogOut, Search, CheckCircle } from 'lucide-react';
+import { User, Flame, Gem, Zap, Shield, Trophy, Award, LogOut, Search, CheckCircle, Swords, UserPlus } from 'lucide-react';
 import { api } from '../api';
 
-export default function ProfileView({ user, onLogout, onOpenAuth }) {
+export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLesson }) {
   const [profileData, setProfileData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [searchedUser, setSearchedUser] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchError, setSearchError] = useState(null);
+  const [profileActionMsg, setProfileActionMsg] = useState(null);
 
   useEffect(() => {
     if (user) {
@@ -38,6 +39,31 @@ export default function ProfileView({ user, onLogout, onOpenAuth }) {
     } catch (err) {
       setSearchError('User not found');
       setSearchedUser(null);
+    }
+  };
+
+  const handleDuelFromProfile = async (targetUsername) => {
+    try {
+      const res = await api.createChallenge(targetUsername);
+      if (onStartDuelLesson && res.challenge && res.challenge.verses) {
+        onStartDuelLesson({
+          id: `challenge-${res.challenge.id}`,
+          title: `1v1 Duel vs ${targetUsername}`,
+          verses: res.challenge.verses
+        }, res.challenge.id);
+      }
+    } catch (err) {
+      alert(err.message || 'Unable to start 1v1 duel');
+    }
+  };
+
+  const handleAddFriendFromProfile = async (targetUsername) => {
+    try {
+      await api.addFriend(targetUsername);
+      setProfileActionMsg(`Added ${targetUsername} as a friend!`);
+      setTimeout(() => setProfileActionMsg(null), 3000);
+    } catch (err) {
+      alert(err.message || 'Unable to add friend');
     }
   };
 
@@ -94,6 +120,12 @@ export default function ProfileView({ user, onLogout, onOpenAuth }) {
         )}
       </div>
 
+      {profileActionMsg && (
+        <div className="p-3 bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs rounded-xl font-bold text-center">
+          {profileActionMsg}
+        </div>
+      )}
+
       {activeDisplay && (
         <>
           {/* Profile Header Box */}
@@ -135,6 +167,24 @@ export default function ProfileView({ user, onLogout, onOpenAuth }) {
                 <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700">Verses</span>
               </div>
             </div>
+
+            {/* Duel & Friend Action Buttons when inspecting another believer */}
+            {searchedUser && user && searchedUser.username.toLowerCase() !== user.username.toLowerCase() && (
+              <div className="mt-5 pt-4 border-t border-slate-100 flex flex-col sm:flex-row gap-2.5">
+                <button
+                  onClick={() => handleDuelFromProfile(searchedUser.username)}
+                  className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-xs uppercase tracking-wider shadow flex items-center justify-center gap-2 transition active:scale-95 btn-3d"
+                >
+                  <Swords className="w-4 h-4 text-yellow-300" /> Challenge to 1v1 Duel
+                </button>
+                <button
+                  onClick={() => handleAddFriendFromProfile(searchedUser.username)}
+                  className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+                >
+                  <UserPlus className="w-4 h-4" /> Add Friend
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Badges / Trophies Showcase */}

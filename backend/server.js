@@ -278,10 +278,11 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
 // ------------------- USER PROFILE & SEARCH -------------------
 
 // Search users by username (to add friends or challenge)
-app.get('/api/users/search', authenticateToken, (req, res) => {
+app.get('/api/users/search', optionalAuth, (req, res) => {
   const query = req.query.q || '';
   if (!query) return res.json([]);
-  const results = db.searchUsers(query, req.user.id);
+  const excludeId = req.user ? req.user.id : null;
+  const results = db.searchUsers(query, excludeId);
   res.json(results);
 });
 

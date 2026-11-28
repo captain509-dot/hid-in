@@ -536,15 +536,33 @@ export const api = {
   },
 
   async searchUsers(q) {
+    const trimmed = (q || '').trim();
+    if (!trimmed) return [];
+
     try {
-      const res = await this.request(`/users/search?q=${encodeURIComponent(q)}`);
-      if (res && Array.isArray(res)) return res;
+      const res = await this.request(`/users/search?q=${encodeURIComponent(trimmed)}`);
+      if (res && Array.isArray(res) && res.length > 0) return res;
+    } catch {}
+
+    // Direct profile lookup fallback: if fuzzy search misses, try exact profile match
+    try {
+      const profile = await this.getProfile(trimmed);
+      const curr = this.getUser();
+      if (profile && profile.username && (!curr || profile.username.toLowerCase() !== curr.username.toLowerCase())) {
+        return [{
+          id: profile.id || Date.now(),
+          username: profile.username,
+          streak: profile.streak || 0,
+          xp: profile.xp || 0,
+          gems: profile.gems || 0
+        }];
+      }
     } catch {}
 
     const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
     const curr = this.getUser();
     return offlineUsers
-      .filter(u => (!curr || u.id !== curr.id) && u.username.toLowerCase().includes(q.toLowerCase()))
+      .filter(u => (!curr || u.username.toLowerCase() !== curr.username.toLowerCase()) && u.username.toLowerCase().includes(trimmed.toLowerCase()))
       .map(u => ({ id: u.id, username: u.username, streak: u.streak, xp: u.xp, gems: u.gems }));
   },
 

@@ -211,6 +211,7 @@ export default function App() {
             user={user}
             onLogout={handleLogout}
             onOpenAuth={() => setIsAuthOpen(true)}
+            onStartDuelLesson={handleStartDuelLesson}
           />
         )}
       </main>
