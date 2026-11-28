@@ -8,9 +8,9 @@ const IS_CAPACITOR = !!(
   (window.location.hostname === 'localhost' && (!window.location.port || window.location.port === '80' || window.location.port === '443'))
 );
 
-// If on web browser (dev or prod), use origin/api. If in native container without backend, offline engine takes over.
+// If on web browser (dev or prod), use origin/api. If in native container, connect to cloud production backend
 const API_BASE = IS_CAPACITOR
-  ? 'http://192.168.0.207:4000/api'
+  ? 'https://hid-in.onrender.com/api'
   : (window.location.origin.includes('localhost:5173') ? 'http://localhost:4000/api' : '/api');
 
 // Storage keys for permanent persistence across app updates
