@@ -1,0 +1,18 @@
+{
+  "short_name": "Hid In",
+  "name": "Hid In - KJV Scripture Memory",
+  "description": "KJV Bible Memory based on Psalm 119:11: Thy word have I hid in mine heart",
+  "icons": [
+    {
+      "src": "/sword-icon.svg",
+      "type": "image/svg+xml",
+      "sizes": "192x192 512x512",
+      "purpose": "any maskable"
+    }
+  ],
+  "start_url": "/",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "display": "standalone",
+  "orientation": "portrait"
+}

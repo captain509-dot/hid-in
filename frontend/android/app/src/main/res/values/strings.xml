@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Hid In</string>
+    <string name="title_activity_main">Hid In</string>
+    <string name="package_name">com.hidin.scripture</string>
+    <string name="custom_url_scheme">com.hidin.scripture</string>
+</resources>

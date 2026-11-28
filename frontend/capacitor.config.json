@@ -1,0 +1,9 @@
+{
+  "appId": "com.hidin.scripture",
+  "appName": "Hid In",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "cleartext": true
+  }
+}

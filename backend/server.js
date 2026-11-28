@@ -1,0 +1,585 @@
+import express from 'express';
+import cors from 'cors';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { db } from './db.js';
+import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES } from './seedData.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = process.env.PORT || 4000;
+const JWT_SECRET = process.env.JWT_SECRET || 'sword-of-the-spirit-kjv-2026-secret-key';
+
+app.use(cors());
+app.use(express.json());
+
+// Serve static frontend build if present
+const frontendDist = path.join(__dirname, '../frontend/dist');
+app.use(express.static(frontendDist));
+
+// Auth Middleware
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+
+  if (!token) {
+    return res.status(401).json({ error: 'Access token required' });
+  }
+
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.status(403).json({ error: 'Invalid or expired token' });
+    req.user = user;
+    next();
+  });
+}
+
+// Optional Auth (for public routes that can personalize if logged in)
+function optionalAuth(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (token) {
+    jwt.verify(token, JWT_SECRET, (err, user) => {
+      if (!err) req.user = user;
+      next();
+    });
+  } else {
+    next();
+  }
+}
+
+// ------------------- AUTH ROUTES -------------------
+
+// Register: username, contact (email or SMS), password
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { username, contact, password } = req.body;
+
+    if (!username || !contact || !password) {
+      return res.status(400).json({ error: 'Username, contact (email/SMS), and password are required' });
+    }
+
+    const trimmedUsername = username.trim();
+    const trimmedContact = contact.trim();
+
+    if (trimmedUsername.length < 3) {
+      return res.status(400).json({ error: 'Username must be at least 3 characters long' });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long' });
+    }
+
+    // Check if username already exists (case-insensitive)
+    const existingUser = db.findUserByUsername(trimmedUsername);
+    if (existingUser) {
+      return res.status(409).json({ error: 'That username is already taken. Please choose another.' });
+    }
+
+    // Hash password
+    const salt = await bcrypt.genSalt(10);
+    const password_hash = await bcrypt.hash(password, salt);
+
+    const newUser = db.createUser({
+      username: trimmedUsername,
+      contact: trimmedContact,
+      password_hash
+    });
+
+    const token = jwt.sign(
+      { id: newUser.id, username: newUser.username },
+      JWT_SECRET,
+      { expiresIn: '365d' } // Long-lived token so user doesn't need to sign in every day
+    );
+
+    res.status(201).json({
+      message: 'Account created successfully',
+      token,
+      user: {
+        id: newUser.id,
+        username: newUser.username,
+        contact: newUser.contact,
+        streak: newUser.streak,
+        gems: newUser.gems,
+        xp: newUser.xp
+      }
+    });
+  } catch (err) {
+    console.error('Registration error:', err);
+    res.status(500).json({ error: 'Internal server error during registration' });
+  }
+});
+
+// Login: username, password
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password are required' });
+    }
+
+    const user = db.findUserByUsername(username.trim());
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+
+    const validPassword = await bcrypt.compare(password, user.password_hash);
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+
+    // Check streak continuation
+    const today = new Date().toISOString().split('T')[0];
+    if (user.last_active_date !== today) {
+      const lastActive = user.last_active_date ? new Date(user.last_active_date) : null;
+      const now = new Date(today);
+      if (lastActive) {
+        const diffDays = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
+        if (diffDays === 1) {
+          user.streak = (user.streak || 0) + 1;
+        } else if (diffDays > 1) {
+          user.streak = 1; // Streak reset if missed more than 1 day
+        }
+      } else {
+        user.streak = 1;
+      }
+      user.last_active_date = today;
+      db.updateUser(user.id, { streak: user.streak, last_active_date: today });
+    }
+
+    const token = jwt.sign(
+      { id: user.id, username: user.username },
+      JWT_SECRET,
+      { expiresIn: '365d' }
+    );
+
+    res.json({
+      message: 'Login successful',
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        contact: user.contact,
+        streak: user.streak,
+        gems: user.gems,
+        xp: user.xp
+      }
+    });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Internal server error during login' });
+  }
+});
+
+// Forgot Password: enter email or SMS phone number
+app.post('/api/auth/forgot-password', (req, res) => {
+  try {
+    const { contact } = req.body;
+    if (!contact) {
+      return res.status(400).json({ error: 'Email or phone number is required' });
+    }
+
+    const user = db.findUserByContact(contact.trim());
+    if (!user) {
+      return res.status(404).json({ error: 'No account found with that email or phone number' });
+    }
+
+    // Generate a 6-digit numeric reset code
+    const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
+    db.createResetToken(contact.trim(), resetCode);
+
+    // In a live production environment with Twilio/Sendgrid, this sends the SMS/Email.
+    // For this deployment, we return the resetCode in the response for convenience/testing.
+    res.json({
+      message: `Password reset instructions dispatched to ${contact}`,
+      resetCode: resetCode, // Included so user can test and reset immediately
+      note: 'Enter this 6-digit reset code along with your new password.'
+    });
+  } catch (err) {
+    console.error('Forgot password error:', err);
+    res.status(500).json({ error: 'Error generating reset code' });
+  }
+});
+
+// Reset Password
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const { contact, resetCode, newPassword } = req.body;
+    if (!contact || !resetCode || !newPassword) {
+      return res.status(400).json({ error: 'Contact, reset code, and new password are required' });
+    }
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long' });
+    }
+
+    const isValid = db.verifyResetToken(contact.trim(), resetCode.trim());
+    if (!isValid) {
+      return res.status(400).json({ error: 'Invalid or expired reset code' });
+    }
+
+    const user = db.findUserByContact(contact.trim());
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const password_hash = await bcrypt.hash(newPassword, salt);
+    db.updateUser(user.id, { password_hash });
+    db.clearResetToken(contact.trim());
+
+    res.json({ message: 'Password has been successfully updated. You may now log in.' });
+  } catch (err) {
+    console.error('Reset password error:', err);
+    res.status(500).json({ error: 'Error resetting password' });
+  }
+});
+
+// Current User Me (Persistent login verify)
+app.get('/api/auth/me', authenticateToken, (req, res) => {
+  const user = db.findUserById(req.user.id);
+  if (!user) {
+    return res.status(404).json({ error: 'User not found' });
+  }
+
+  // Update streak if needed
+  const today = new Date().toISOString().split('T')[0];
+  if (user.last_active_date !== today) {
+    const lastActive = user.last_active_date ? new Date(user.last_active_date) : null;
+    const now = new Date(today);
+    if (lastActive) {
+      const diffDays = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
+      if (diffDays === 1) {
+        user.streak = (user.streak || 0) + 1;
+      } else if (diffDays > 1) {
+        user.streak = 1;
+      }
+    } else {
+      user.streak = 1;
+    }
+    user.last_active_date = today;
+    db.updateUser(user.id, { streak: user.streak, last_active_date: today });
+  }
+
+  res.json({
+    id: user.id,
+    username: user.username,
+    contact: user.contact,
+    streak: user.streak,
+    gems: user.gems,
+    xp: user.xp
+  });
+});
+
+// ------------------- USER PROFILE & SEARCH -------------------
+
+// Search users by username (to add friends or challenge)
+app.get('/api/users/search', authenticateToken, (req, res) => {
+  const query = req.query.q || '';
+  if (!query) return res.json([]);
+  const results = db.searchUsers(query, req.user.id);
+  res.json(results);
+});
+
+// Public Profile by Username (Duolingo style stats)
+app.get('/api/users/profile/:username', optionalAuth, (req, res) => {
+  const { username } = req.params;
+  const user = db.findUserByUsername(username);
+  if (!user) {
+    return res.status(404).json({ error: 'User not found' });
+  }
+
+  const progress = db.getUserProgress(user.id);
+  const completedLessons = db.getUserCompletedLessons(user.id);
+  const totalVersesPracticed = progress.length;
+  const masteredVerses = progress.filter(p => p.times_correct >= 3 && p.needs_review === 0).length;
+  const weakVersesCount = progress.filter(p => p.needs_review === 1).length;
+
+  let isFriend = false;
+  if (req.user) {
+    const friends = db.getFriends(req.user.id);
+    isFriend = friends.some(f => f.id === user.id);
+  }
+
+  // Calculate Badges
+  const badges = [
+    { id: 'first-verse', name: 'Scripture Seed', icon: 'Seedling', earned: totalVersesPracticed >= 1, desc: 'Memorized first Bible verse' },
+    { id: 'streak-3', name: 'Faithful Witness', icon: 'Flame', earned: user.streak >= 3, desc: '3-Day Daily Memory Streak' },
+    { id: 'streak-7', name: 'Unwavering Heart', icon: 'Zap', earned: user.streak >= 7, desc: '7-Day Daily Memory Streak' },
+    { id: 'romans-road', name: 'Soulwinner', icon: 'Cross', earned: completedLessons.some(c => c.lesson_id.startsWith('lesson-1')), desc: 'Completed the Romans Road' },
+    { id: 'deity-master', name: 'Defender of the Deity', icon: 'Shield', earned: completedLessons.some(c => c.lesson_id.startsWith('lesson-3')), desc: 'Completed Deity of Christ' },
+    { id: 'verse-10', name: 'Sword Drill Novice', icon: 'Sword', earned: totalVersesPracticed >= 10, desc: 'Learned 10 or more KJV verses' }
+  ];
+
+  res.json({
+    id: user.id,
+    username: user.username,
+    streak: user.streak || 0,
+    xp: user.xp || 0,
+    gems: user.gems || 0,
+    memberSince: user.created_at,
+    totalVersesPracticed,
+    masteredVerses,
+    weakVersesCount,
+    badges,
+    isFriend
+  });
+});
+
+// ------------------- FRIENDS & HEAD-TO-HEAD -------------------
+
+// Add friend
+app.post('/api/friends/add', authenticateToken, (req, res) => {
+  const { friendUsername } = req.body;
+  if (!friendUsername) {
+    return res.status(400).json({ error: 'Username is required' });
+  }
+
+  const targetUser = db.findUserByUsername(friendUsername.trim());
+  if (!targetUser) {
+    return res.status(404).json({ error: 'User does not exist' });
+  }
+
+  if (targetUser.id === req.user.id) {
+    return res.status(400).json({ error: 'You cannot add yourself as a friend' });
+  }
+
+  const added = db.addFriend(req.user.id, targetUser.id);
+  if (!added) {
+    return res.status(400).json({ error: 'Friend already added or error adding friend' });
+  }
+
+  res.json({ message: `Successfully added ${targetUser.username} as a friend!`, friend: targetUser });
+});
+
+// List friends
+app.get('/api/friends', authenticateToken, (req, res) => {
+  const friends = db.getFriends(req.user.id);
+  res.json(friends);
+});
+
+// Create 1v1 Challenge
+app.post('/api/challenges/create', authenticateToken, (req, res) => {
+  const { opponentUsername } = req.body;
+  if (!opponentUsername) {
+    return res.status(400).json({ error: 'Opponent username is required' });
+  }
+
+  const opponent = db.findUserByUsername(opponentUsername.trim());
+  if (!opponent) {
+    return res.status(404).json({ error: 'Opponent not found' });
+  }
+
+  if (opponent.id === req.user.id) {
+    return res.status(400).json({ error: 'You cannot challenge yourself' });
+  }
+
+  // Pick 5 random verses from the curriculum
+  const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random());
+  const selectedVerses = shuffled.slice(0, 5);
+
+  const challenge = db.createChallenge(req.user.id, opponent.id, JSON.stringify(selectedVerses));
+  res.status(201).json({
+    message: `Challenge sent to ${opponent.username}!`,
+    challenge: {
+      ...challenge,
+      challenger_username: req.user.username,
+      opponent_username: opponent.username,
+      verses: selectedVerses
+    }
+  });
+});
+
+// Get user challenges
+app.get('/api/challenges', authenticateToken, (req, res) => {
+  const challenges = db.getUserChallenges(req.user.id);
+  res.json(challenges);
+});
+
+// Submit challenge score
+app.post('/api/challenges/:id/complete', authenticateToken, (req, res) => {
+  const challengeId = parseInt(req.params.id);
+  const { score } = req.body;
+
+  if (typeof score !== 'number') {
+    return res.status(400).json({ error: 'Numeric score is required' });
+  }
+
+  const updated = db.updateChallengeScore(challengeId, req.user.id, score);
+  if (!updated) {
+    return res.status(404).json({ error: 'Challenge not found' });
+  }
+
+  res.json({ message: 'Score recorded!', challenge: updated });
+});
+
+// ------------------- CURRICULUM, LESSONS, & PROGRESS -------------------
+
+// Get full curriculum with completion status
+app.get('/api/curriculum', optionalAuth, (req, res) => {
+  let completedLessonIds = [];
+  let userProgress = [];
+
+  if (req.user) {
+    const completed = db.getUserCompletedLessons(req.user.id);
+    completedLessonIds = completed.map(c => c.lesson_id);
+    userProgress = db.getUserProgress(req.user.id);
+  }
+
+  const curriculumWithStatus = CURRICULUM.map(unit => ({
+    ...unit,
+    lessons: unit.lessons.map(lesson => {
+      const isCompleted = completedLessonIds.includes(lesson.id);
+      return {
+        ...lesson,
+        isCompleted,
+        verses: lesson.verses.map(verse => {
+          const p = userProgress.find(item => item.verse_id === verse.id);
+          return {
+            ...verse,
+            daysLearned: p ? p.days_learned : 0,
+            timesCorrect: p ? p.times_correct : 0,
+            timesIncorrect: p ? p.times_incorrect : 0,
+            needsReview: p ? p.needs_review === 1 : false
+          };
+        })
+      };
+    })
+  }));
+
+  res.json({ units: curriculumWithStatus });
+});
+
+// Record completed lesson
+app.post('/api/lessons/complete', authenticateToken, (req, res) => {
+  const { lessonId, score, verseResults } = req.body;
+
+  if (!lessonId || typeof score !== 'number') {
+    return res.status(400).json({ error: 'Lesson ID and score are required' });
+  }
+
+  const result = db.recordCompletedLesson(req.user.id, lessonId, score);
+
+  // Record individual verse results if provided
+  if (Array.isArray(verseResults)) {
+    for (const vr of verseResults) {
+      if (vr.verseId) {
+        db.recordVerseResult(req.user.id, vr.verseId, !!vr.isCorrect);
+      }
+    }
+  }
+
+  res.json({
+    message: 'Lesson completed successfully! XP and Gems awarded.',
+    user: {
+      streak: result.user.streak,
+      xp: result.user.xp,
+      gems: result.user.gems
+    }
+  });
+});
+
+// Record individual verse practice result (for review deck or quick practice)
+app.post('/api/progress/verse-result', authenticateToken, (req, res) => {
+  const { verseId, isCorrect } = req.body;
+  if (!verseId) {
+    return res.status(400).json({ error: 'Verse ID is required' });
+  }
+
+  const record = db.recordVerseResult(req.user.id, verseId, isCorrect);
+  res.json({ message: 'Verse progress updated', record });
+});
+
+// Get user's custom review deck (Weak verses & Spaced Repetition pool)
+app.get('/api/progress/review-deck', authenticateToken, (req, res) => {
+  const progress = db.getUserProgress(req.user.id);
+  const weakVerseIds = progress.filter(p => p.needs_review === 1).map(p => p.verse_id);
+
+  const weakVerses = ALL_VERSES.filter(v => weakVerseIds.includes(v.id)).map(v => {
+    const p = progress.find(item => item.verse_id === v.id);
+    return {
+      ...v,
+      timesCorrect: p ? p.times_correct : 0,
+      timesIncorrect: p ? p.times_incorrect : 0,
+      daysLearned: p ? p.days_learned : 1
+    };
+  });
+
+  res.json({
+    weakVerses,
+    totalCount: weakVerses.length
+  });
+});
+
+// ------------------- "WHAT'S YOUR RESPONSE?" & COMMUNITY VERSES -------------------
+
+// Get questions for "What's Your Response?"
+app.get('/api/responses/questions', (req, res) => {
+  // Combine official options with community submissions
+  const questions = RESPONSE_QUESTIONS.map(q => {
+    const communitySubs = db.getSubmittedResponses(q.id);
+    return {
+      ...q,
+      communitySubmissions: communitySubs
+    };
+  });
+  res.json(questions);
+});
+
+// Submit a new verse recommendation for a response question
+app.post('/api/responses/submit', authenticateToken, (req, res) => {
+  const { questionId, verseReference, verseText, explanation } = req.body;
+
+  if (!questionId || !verseReference || !verseText) {
+    return res.status(400).json({ error: 'Question ID, verse reference, and verse text are required' });
+  }
+
+  const submission = db.submitResponse(
+    req.user.id,
+    questionId,
+    verseReference.trim(),
+    verseText.trim(),
+    explanation ? explanation.trim() : ''
+  );
+
+  res.status(201).json({
+    message: 'Scripture response submitted successfully! 15 Gems & 30 XP awarded!',
+    submission
+  });
+});
+
+// ------------------- POCKET WITNESS (QUICK REFERENCE) -------------------
+app.get('/api/pocket-witness', (req, res) => {
+  // Group verses by soulwinning topic
+  const categories = {};
+  for (const v of ALL_VERSES) {
+    if (!categories[v.topic]) {
+      categories[v.topic] = [];
+    }
+    categories[v.topic].push(v);
+  }
+
+  const structured = Object.entries(categories).map(([topic, verses]) => ({
+    topic,
+    verses
+  }));
+
+  res.json(structured);
+});
+
+// Fallback to frontend index.html for Single Page App routing
+app.get('*', (req, res) => {
+  res.sendFile(path.join(frontendDist, 'index.html'));
+});
+
+// Start Server
+app.listen(PORT, () => {
+  console.log(`=======================================================`);
+  console.log(`  KJV Bible Memory & Soul Winning API Running on port ${PORT}`);
+  console.log(`  Fundamental Independent Bible Believing Baptist Heritage`);
+  console.log(`=======================================================`);
+});

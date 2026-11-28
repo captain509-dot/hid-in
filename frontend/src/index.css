@@ -1,0 +1,79 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-slate-50 text-slate-900 font-sans antialiased select-none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Ensure inputs are ALWAYS crisp dark text on light backgrounds regardless of OS Dark Mode */
+  input, textarea, select {
+    color: #0f172a !important; /* slate-900 */
+    background-color: #ffffff;
+  }
+  input::placeholder, textarea::placeholder {
+    color: #94a3b8 !important; /* slate-400 */
+  }
+}
+
+/* Duolingo-style 3D tactile push buttons */
+.btn-3d {
+  transition: all 0.1s ease-in-out;
+  box-shadow: 0 4px 0 0 rgba(0, 0, 0, 0.15);
+}
+
+.btn-3d:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.15);
+}
+
+.btn-3d-green {
+  background-color: #58cc02;
+  box-shadow: 0 4px 0 0 #46a302;
+}
+.btn-3d-green:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 0 #46a302;
+}
+
+.btn-3d-blue {
+  background-color: #1cb0f6;
+  box-shadow: 0 4px 0 0 #1899d6;
+}
+.btn-3d-blue:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 0 #1899d6;
+}
+
+.btn-3d-gold {
+  background-color: #ffc800;
+  box-shadow: 0 4px 0 0 #e5b400;
+}
+.btn-3d-gold:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 0 #e5b400;
+}
+
+.btn-3d-white {
+  background-color: #ffffff;
+  box-shadow: 0 4px 0 0 #e2e8f0;
+}
+.btn-3d-white:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 0 #e2e8f0;
+}
+
+/* Custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}

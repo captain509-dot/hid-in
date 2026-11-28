@@ -1,0 +1,361 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DATA_DIR = path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'database.json');
+
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const defaultData = {
+  users: [],
+  user_progress: [],
+  completed_lessons: [],
+  friends: [],
+  challenges: [],
+  submitted_responses: [],
+  reset_tokens: []
+};
+
+function readDb() {
+  try {
+    if (!fs.existsSync(DB_FILE)) {
+      fs.writeFileSync(DB_FILE, JSON.stringify(defaultData, null, 2), 'utf-8');
+      return defaultData;
+    }
+    const raw = fs.readFileSync(DB_FILE, 'utf-8');
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error('Error reading database file, resetting to default:', err);
+    return defaultData;
+  }
+}
+
+function writeDb(data) {
+  try {
+    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Error writing database file:', err);
+  }
+}
+
+export const db = {
+  get: readDb,
+  save: writeDb,
+
+  // User queries
+  findUserByUsername(username) {
+    const data = readDb();
+    return data.users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  },
+
+  findUserById(id) {
+    const data = readDb();
+    return data.users.find(u => u.id === id);
+  },
+
+  findUserByContact(contact) {
+    const data = readDb();
+    return data.users.find(u => u.contact.toLowerCase() === contact.toLowerCase());
+  },
+
+  createUser(user) {
+    const data = readDb();
+    const newUser = {
+      id: data.users.length > 0 ? Math.max(...data.users.map(u => u.id)) + 1 : 1,
+      streak: 1,
+      last_active_date: new Date().toISOString().split('T')[0],
+      gems: 100,
+      xp: 0,
+      created_at: new Date().toISOString(),
+      ...user
+    };
+    data.users.push(newUser);
+    writeDb(data);
+    return newUser;
+  },
+
+  updateUser(id, updates) {
+    const data = readDb();
+    const idx = data.users.findIndex(u => u.id === id);
+    if (idx !== -1) {
+      data.users[idx] = { ...data.users[idx], ...updates };
+      writeDb(data);
+      return data.users[idx];
+    }
+    return null;
+  },
+
+  searchUsers(query, excludeUserId) {
+    const data = readDb();
+    const q = query.toLowerCase();
+    return data.users
+      .filter(u => u.id !== excludeUserId && u.username.toLowerCase().includes(q))
+      .map(u => ({
+        id: u.id,
+        username: u.username,
+        streak: u.streak,
+        xp: u.xp,
+        gems: u.gems
+      }));
+  },
+
+  // User Progress
+  getUserProgress(userId) {
+    const data = readDb();
+    return data.user_progress.filter(p => p.user_id === userId);
+  },
+
+  recordVerseResult(userId, verseId, isCorrect) {
+    const data = readDb();
+    const today = new Date().toISOString().split('T')[0];
+    let record = data.user_progress.find(p => p.user_id === userId && p.verse_id === verseId);
+
+    if (!record) {
+      record = {
+        id: data.user_progress.length > 0 ? Math.max(...data.user_progress.map(p => p.id)) + 1 : 1,
+        user_id: userId,
+        verse_id: verseId,
+        first_learned_date: today,
+        last_reviewed_date: today,
+        times_correct: isCorrect ? 1 : 0,
+        times_incorrect: isCorrect ? 0 : 1,
+        needs_review: isCorrect ? 0 : 1,
+        days_learned: 1
+      };
+      data.user_progress.push(record);
+    } else {
+      record.last_reviewed_date = today;
+      if (isCorrect) {
+        record.times_correct += 1;
+        // If they get it right multiple times, mark as not needing review
+        if (record.times_correct >= 3 && record.times_correct > record.times_incorrect * 2) {
+          record.needs_review = 0;
+        }
+      } else {
+        record.times_incorrect += 1;
+        record.needs_review = 1; // Mark as weak verse
+      }
+
+      // Calculate days difference
+      const d1 = new Date(record.first_learned_date);
+      const d2 = new Date(today);
+      const diffDays = Math.max(1, Math.floor((d2 - d1) / (1000 * 60 * 60 * 24)) + 1);
+      record.days_learned = diffDays;
+    }
+
+    writeDb(data);
+    return record;
+  },
+
+  // Completed Lessons
+  recordCompletedLesson(userId, lessonId, score) {
+    const data = readDb();
+    const entry = {
+      id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
+      user_id: userId,
+      lesson_id: lessonId,
+      score,
+      completed_at: new Date().toISOString()
+    };
+    data.completed_lessons.push(entry);
+
+    // Update streak and XP
+    const user = data.users.find(u => u.id === userId);
+    if (user) {
+      const today = new Date().toISOString().split('T')[0];
+      if (user.last_active_date !== today) {
+        const lastActive = user.last_active_date ? new Date(user.last_active_date) : null;
+        const now = new Date(today);
+        if (lastActive) {
+          const diffDays = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
+          if (diffDays === 1) {
+            user.streak = (user.streak || 0) + 1;
+          } else if (diffDays > 1) {
+            user.streak = 1;
+          }
+        } else {
+          user.streak = 1;
+        }
+        user.last_active_date = today;
+      }
+      user.xp = (user.xp || 0) + 20;
+      user.gems = (user.gems || 0) + 5;
+    }
+
+    writeDb(data);
+    return { entry, user };
+  },
+
+  getUserCompletedLessons(userId) {
+    const data = readDb();
+    return data.completed_lessons.filter(c => c.user_id === userId);
+  },
+
+  // Friends
+  addFriend(userId, friendId) {
+    const data = readDb();
+    const exists = data.friends.some(f => 
+      (f.user_id === userId && f.friend_id === friendId) || 
+      (f.user_id === friendId && f.friend_id === userId)
+    );
+    if (!exists && userId !== friendId) {
+      const newFriendship = {
+        id: data.friends.length > 0 ? Math.max(...data.friends.map(f => f.id)) + 1 : 1,
+        user_id: userId,
+        friend_id: friendId,
+        created_at: new Date().toISOString()
+      };
+      data.friends.push(newFriendship);
+      writeDb(data);
+      return newFriendship;
+    }
+    return null;
+  },
+
+  getFriends(userId) {
+    const data = readDb();
+    const friendRelations = data.friends.filter(f => f.user_id === userId || f.friend_id === userId);
+    const friendIds = friendRelations.map(f => f.user_id === userId ? f.friend_id : f.user_id);
+    return data.users
+      .filter(u => friendIds.includes(u.id))
+      .map(u => ({
+        id: u.id,
+        username: u.username,
+        streak: u.streak,
+        xp: u.xp,
+        gems: u.gems
+      }));
+  },
+
+  // 1v1 Challenges
+  createChallenge(challengerId, opponentId, versesJson) {
+    const data = readDb();
+    const newChallenge = {
+      id: data.challenges.length > 0 ? Math.max(...data.challenges.map(c => c.id)) + 1 : 1,
+      challenger_id: challengerId,
+      opponent_id: opponentId,
+      challenger_score: null,
+      opponent_score: null,
+      status: 'pending',
+      verses_json: versesJson,
+      created_at: new Date().toISOString()
+    };
+    data.challenges.push(newChallenge);
+    writeDb(data);
+    return newChallenge;
+  },
+
+  getUserChallenges(userId) {
+    const data = readDb();
+    return data.challenges
+      .filter(c => c.challenger_id === userId || c.opponent_id === userId)
+      .map(c => {
+        const challenger = data.users.find(u => u.id === c.challenger_id);
+        const opponent = data.users.find(u => u.id === c.opponent_id);
+        return {
+          ...c,
+          challenger_username: challenger ? challenger.username : 'Unknown',
+          opponent_username: opponent ? opponent.username : 'Unknown'
+        };
+      })
+      .reverse();
+  },
+
+  updateChallengeScore(challengeId, userId, score) {
+    const data = readDb();
+    const ch = data.challenges.find(c => c.id === challengeId);
+    if (!ch) return null;
+
+    if (ch.challenger_id === userId) {
+      ch.challenger_score = score;
+    } else if (ch.opponent_id === userId) {
+      ch.opponent_score = score;
+    }
+
+    if (ch.challenger_score !== null && ch.opponent_score !== null) {
+      ch.status = 'completed';
+      // Award winner gems
+      if (ch.challenger_score > ch.opponent_score) {
+        const winner = data.users.find(u => u.id === ch.challenger_id);
+        if (winner) winner.gems = (winner.gems || 0) + 25;
+      } else if (ch.opponent_score > ch.challenger_score) {
+        const winner = data.users.find(u => u.id === ch.opponent_id);
+        if (winner) winner.gems = (winner.gems || 0) + 25;
+      }
+    }
+    writeDb(data);
+    return ch;
+  },
+
+  // Community Submitted Verses for Responses
+  getSubmittedResponses(questionId) {
+    const data = readDb();
+    return data.submitted_responses
+      .filter(r => !questionId || r.question_id === questionId)
+      .map(r => {
+        const author = data.users.find(u => u.id === r.user_id);
+        return {
+          ...r,
+          author_username: author ? author.username : 'Anonymous'
+        };
+      });
+  },
+
+  submitResponse(userId, questionId, verseReference, verseText, explanation) {
+    const data = readDb();
+    const newEntry = {
+      id: data.submitted_responses.length > 0 ? Math.max(...data.submitted_responses.map(r => r.id)) + 1 : 1,
+      user_id: userId,
+      question_id: questionId,
+      verse_reference: verseReference,
+      verse_text: verseText,
+      explanation: explanation || '',
+      votes: 1,
+      created_at: new Date().toISOString()
+    };
+    data.submitted_responses.push(newEntry);
+    
+    // Reward user for contributing scripture
+    const user = data.users.find(u => u.id === userId);
+    if (user) {
+      user.gems = (user.gems || 0) + 15;
+      user.xp = (user.xp || 0) + 30;
+    }
+    
+    writeDb(data);
+    return newEntry;
+  },
+
+  // Password reset tokens
+  createResetToken(contact, token) {
+    const data = readDb();
+    data.reset_tokens = data.reset_tokens.filter(t => t.contact !== contact);
+    data.reset_tokens.push({
+      contact,
+      token,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString() // 15 mins
+    });
+    writeDb(data);
+  },
+
+  verifyResetToken(contact, token) {
+    const data = readDb();
+    const record = data.reset_tokens.find(t => 
+      t.contact.toLowerCase() === contact.toLowerCase() && 
+      t.token === token &&
+      new Date(t.expires_at) > new Date()
+    );
+    return !!record;
+  },
+
+  clearResetToken(contact) {
+    const data = readDb();
+    data.reset_tokens = data.reset_tokens.filter(t => t.contact.toLowerCase() !== contact.toLowerCase());
+    writeDb(data);
+  }
+};
