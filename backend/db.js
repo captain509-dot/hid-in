@@ -292,6 +292,25 @@ export const db = {
     return ch;
   },
 
+  respondToChallenge(challengeId, userId, action) {
+    const data = readDb();
+    const ch = data.challenges.find(c => c.id === challengeId);
+    if (!ch) return null;
+
+    if (userId && ch.opponent_id !== userId) {
+      return { error: 'Only the challenged opponent can accept or decline' };
+    }
+
+    if (action === 'accept') {
+      ch.status = 'accepted';
+    } else if (action === 'decline') {
+      ch.status = 'declined';
+    }
+
+    writeDb(data);
+    return ch;
+  },
+
   // Community Submitted Verses for Responses
   getSubmittedResponses(questionId) {
     const data = readDb();

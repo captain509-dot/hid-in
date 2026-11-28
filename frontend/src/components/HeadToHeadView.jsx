@@ -67,19 +67,48 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
   const handleChallenge = async (opponentUsername) => {
     try {
       const res = await api.createChallenge(opponentUsername);
-      setActionMsg(`1v1 Duel challenge created against ${opponentUsername}!`);
+      setActionMsg(`⚔️ Challenge sent to ${opponentUsername}! Waiting for them to accept.`);
       loadData();
+      setTimeout(() => setActionMsg(null), 4000);
+    } catch (err) {
+      alert(err.message || 'Unable to send challenge');
+    }
+  };
 
-      // Launch the duel lesson for current user right now
-      if (res.challenge && res.challenge.verses) {
+  const handleAcceptChallenge = async (c) => {
+    try {
+      await api.respondToChallenge(c.id, 'accept');
+      loadData();
+      if (onStartDuelLesson) {
         onStartDuelLesson({
-          id: `challenge-${res.challenge.id}`,
-          title: `1v1 Duel vs ${opponentUsername}`,
-          verses: res.challenge.verses
-        }, res.challenge.id);
+          id: `challenge-${c.id}`,
+          title: `1v1 Duel vs ${c.challenger_username}`,
+          verses: c.verses && c.verses.length > 0 ? c.verses : null
+        }, c.id);
       }
     } catch (err) {
-      alert(err.message);
+      alert(err.message || 'Unable to accept challenge');
+    }
+  };
+
+  const handleDeclineChallenge = async (challengeId) => {
+    try {
+      await api.respondToChallenge(challengeId, 'decline');
+      loadData();
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handlePlayMyRound = (c) => {
+    const isChallenger = c.challenger_id === user.id || c.challenger_username === user.username;
+    const opponentName = isChallenger ? c.opponent_username : c.challenger_username;
+    if (onStartDuelLesson) {
+      onStartDuelLesson({
+        id: `challenge-${c.id}`,
+        title: `1v1 Duel vs ${opponentName}`,
+        verses: c.verses && c.verses.length > 0 ? c.verses : null
+      }, c.id);
     }
   };
 
@@ -188,7 +217,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                       onClick={() => handleChallenge(result.username)}
                       className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl flex items-center gap-1 shadow-sm transition active:scale-95"
                     >
-                      <Swords className="w-3 h-3 text-yellow-300" /> Challenge
+                      <Swords className="w-3 h-3 text-yellow-300" /> Send Challenge
                     </button>
                   </div>
                 </div>
@@ -216,7 +245,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                 className="p-3 bg-white border border-slate-200 rounded-2xl flex items-center justify-between shadow-sm"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-full bg-baptist-600 text-white font-bold flex items-center justify-center text-xs uppercase">
+                  <div className="w-9 h-9 rounded-full bg-blue-600 text-white font-bold flex items-center justify-center text-xs uppercase">
                     {friend.username.charAt(0)}
                   </div>
                   <div>
@@ -233,9 +262,9 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
                 <button
                   onClick={() => handleChallenge(friend.username)}
-                  className="px-3 py-1.5 bg-baptist-700 hover:bg-baptist-800 text-white rounded-xl text-xs font-extrabold flex items-center gap-1 shadow-sm btn-3d"
+                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold flex items-center gap-1 shadow-sm btn-3d"
                 >
-                  <Swords className="w-3.5 h-3.5" /> 1v1 Duel
+                  <Swords className="w-3.5 h-3.5 text-yellow-300" /> Send Challenge
                 </button>
               </div>
             ))}
@@ -246,37 +275,83 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
       {/* Active & Past Challenges */}
       <div className="space-y-3">
         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-          Duel Match History
+          Duel Challenges & History
         </span>
 
         {challenges.length === 0 ? (
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center text-xs text-slate-400">
-            No active challenges yet.
+            No active challenges yet. Search a player above to send a challenge!
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             {challenges.map((c) => {
-              const isChallenger = c.challenger_id === user.id;
+              const isChallenger = c.challenger_id === user.id || c.challenger_username === user.username;
               const opponentName = isChallenger ? c.opponent_username : c.challenger_username;
               const myScore = isChallenger ? c.challenger_score : c.opponent_score;
               const theirScore = isChallenger ? c.opponent_score : c.challenger_score;
+              const isNeedsMyResponse = !isChallenger && c.status === 'pending';
+              const isWaitingForThem = isChallenger && c.status === 'pending';
 
               return (
-                <div key={c.id} className="p-3.5 bg-white border border-slate-200 rounded-2xl shadow-sm text-xs space-y-1">
+                <div key={c.id} className="p-4 bg-white border border-slate-200 rounded-2xl shadow-sm text-xs space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-800">
-                      vs {opponentName}
-                    </span>
-                    <span className={`px-2 py-0.5 rounded-full font-bold uppercase text-[9px] ${
-                      c.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                    <div className="flex items-center gap-2">
+                      <Swords className="w-4 h-4 text-blue-600" />
+                      <span className="font-black text-slate-900 text-sm">
+                        vs {opponentName}
+                      </span>
+                    </div>
+                    <span className={`px-2.5 py-0.5 rounded-full font-bold uppercase text-[9px] ${
+                      c.status === 'completed'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : c.status === 'accepted'
+                          ? 'bg-blue-100 text-blue-800'
+                          : c.status === 'declined'
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-800'
                     }`}>
-                      {c.status}
+                      {c.status === 'pending' ? (isWaitingForThem ? 'Waiting for Accept' : 'Invite Received') : c.status}
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between text-slate-500 text-[11px] pt-1">
-                    <span>Your Score: {myScore !== null ? `${myScore}%` : 'Pending'}</span>
-                    <span>Their Score: {theirScore !== null ? `${theirScore}%` : 'Pending'}</span>
+                  {/* If this challenge was sent to ME and is waiting for acceptance */}
+                  {isNeedsMyResponse && (
+                    <div className="p-2.5 bg-blue-50/80 rounded-xl border border-blue-200 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-blue-900 font-bold">
+                        {c.challenger_username} wants to duel you!
+                      </span>
+                      <div className="flex gap-1.5">
+                        <button
+                          onClick={() => handleAcceptChallenge(c)}
+                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg shadow-sm"
+                        >
+                          Accept
+                        </button>
+                        <button
+                          onClick={() => handleDeclineChallenge(c.id)}
+                          className="px-2 py-1 bg-slate-200 text-slate-700 font-bold text-xs rounded-lg"
+                        >
+                          Decline
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Play my round if accepted or if challenger wants to set their score */}
+                  {c.status !== 'declined' && myScore === null && !isNeedsMyResponse && (
+                    <div className="pt-1">
+                      <button
+                        onClick={() => handlePlayMyRound(c)}
+                        className="w-full py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm"
+                      >
+                        <Swords className="w-3.5 h-3.5" /> Play Your Round (6 exercises)
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between text-slate-500 text-[11px] pt-1 border-t border-slate-100">
+                    <span>Your Score: <strong className="text-slate-800">{myScore !== null ? `${myScore}%` : 'Pending'}</strong></span>
+                    <span>Their Score: <strong className="text-slate-800">{theirScore !== null ? `${theirScore}%` : 'Pending'}</strong></span>
                   </div>
                 </div>
               );

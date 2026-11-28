@@ -45,15 +45,10 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
   const handleDuelFromProfile = async (targetUsername) => {
     try {
       const res = await api.createChallenge(targetUsername);
-      if (onStartDuelLesson && res.challenge && res.challenge.verses) {
-        onStartDuelLesson({
-          id: `challenge-${res.challenge.id}`,
-          title: `1v1 Duel vs ${targetUsername}`,
-          verses: res.challenge.verses
-        }, res.challenge.id);
-      }
+      setProfileActionMsg(`⚔️ Challenge sent to ${targetUsername}! They will receive an in-app notification to accept.`);
+      setTimeout(() => setProfileActionMsg(null), 5000);
     } catch (err) {
-      alert(err.message || 'Unable to start 1v1 duel');
+      alert(err.message || 'Unable to send 1v1 challenge');
     }
   };
 
@@ -175,7 +170,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                   onClick={() => handleDuelFromProfile(searchedUser.username)}
                   className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-xs uppercase tracking-wider shadow flex items-center justify-center gap-2 transition active:scale-95 btn-3d"
                 >
-                  <Swords className="w-4 h-4 text-yellow-300" /> Challenge to 1v1 Duel
+                  <Swords className="w-4 h-4 text-yellow-300" /> Send 1v1 Challenge
                 </button>
                 <button
                   onClick={() => handleAddFriendFromProfile(searchedUser.username)}

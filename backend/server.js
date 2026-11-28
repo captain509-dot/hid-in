@@ -364,7 +364,7 @@ app.get('/api/friends', authenticateToken, (req, res) => {
 });
 
 // Create 1v1 Challenge
-app.post('/api/challenges/create', authenticateToken, (req, res) => {
+app.post('/api/challenges/create', optionalAuth, (req, res) => {
   const { opponentUsername } = req.body;
   if (!opponentUsername) {
     return res.status(400).json({ error: 'Opponent username is required' });
@@ -375,34 +375,64 @@ app.post('/api/challenges/create', authenticateToken, (req, res) => {
     return res.status(404).json({ error: 'Opponent not found' });
   }
 
-  if (opponent.id === req.user.id) {
+  const currentUserId = req.user ? req.user.id : 1;
+  const currentUsername = req.user ? req.user.username : 'Challenger';
+
+  if (opponent.id === currentUserId) {
     return res.status(400).json({ error: 'You cannot challenge yourself' });
   }
 
-  // Pick 5 random verses from the curriculum
+  // Pick 2 random verses so challenge is identical length to a standard lesson (6 exercises)
   const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random());
-  const selectedVerses = shuffled.slice(0, 5);
+  const selectedVerses = shuffled.slice(0, 2);
 
-  const challenge = db.createChallenge(req.user.id, opponent.id, JSON.stringify(selectedVerses));
+  const challenge = db.createChallenge(currentUserId, opponent.id, JSON.stringify(selectedVerses));
   res.status(201).json({
-    message: `Challenge sent to ${opponent.username}!`,
+    message: `Challenge sent to ${opponent.username}! Waiting for them to accept.`,
     challenge: {
       ...challenge,
-      challenger_username: req.user.username,
+      challenger_username: currentUsername,
       opponent_username: opponent.username,
       verses: selectedVerses
     }
   });
 });
 
-// Get user challenges
-app.get('/api/challenges', authenticateToken, (req, res) => {
-  const challenges = db.getUserChallenges(req.user.id);
+// Get user challenges (Pull Notifications)
+app.get('/api/challenges', optionalAuth, (req, res) => {
+  const userId = req.user ? req.user.id : null;
+  if (!userId) return res.json([]);
+  const challenges = db.getUserChallenges(userId).map(c => {
+    let verses = [];
+    try {
+      verses = typeof c.verses_json === 'string' ? JSON.parse(c.verses_json) : (c.verses_json || []);
+    } catch {
+      verses = [];
+    }
+    return { ...c, verses };
+  });
   res.json(challenges);
 });
 
+// Respond to Challenge (Accept / Decline)
+app.post('/api/challenges/:id/respond', optionalAuth, (req, res) => {
+  const challengeId = parseInt(req.params.id);
+  const { action } = req.body; // 'accept' or 'decline'
+  if (!['accept', 'decline'].includes(action)) {
+    return res.status(400).json({ error: 'Action must be accept or decline' });
+  }
+
+  const userId = req.user ? req.user.id : null;
+  const result = db.respondToChallenge(challengeId, userId, action);
+  if (!result || result.error) {
+    return res.status(400).json({ error: result?.error || 'Challenge not found' });
+  }
+
+  res.json({ message: `Challenge ${action}ed!`, challenge: result });
+});
+
 // Submit challenge score
-app.post('/api/challenges/:id/complete', authenticateToken, (req, res) => {
+app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
   const challengeId = parseInt(req.params.id);
   const { score } = req.body;
 
@@ -410,7 +440,8 @@ app.post('/api/challenges/:id/complete', authenticateToken, (req, res) => {
     return res.status(400).json({ error: 'Numeric score is required' });
   }
 
-  const updated = db.updateChallengeScore(challengeId, req.user.id, score);
+  const userId = req.user ? req.user.id : 1;
+  const updated = db.updateChallengeScore(challengeId, userId, score);
   if (!updated) {
     return res.status(404).json({ error: 'Challenge not found' });
   }

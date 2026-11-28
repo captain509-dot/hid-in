@@ -9,6 +9,8 @@ import ProfileView from './components/ProfileView';
 import LessonEngine from './components/LessonEngine';
 import PocketWitnessModal from './components/PocketWitnessModal';
 import AuthModal from './components/AuthModal';
+import NotificationsModal from './components/NotificationsModal';
+import { Swords } from 'lucide-react';
 import { api } from './api';
 
 export default function App() {
@@ -20,6 +22,9 @@ export default function App() {
   const [activeDuelId, setActiveDuelId] = useState(null);
   const [isPocketWitnessOpen, setIsPocketWitnessOpen] = useState(false);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [incomingChallenges, setIncomingChallenges] = useState([]);
+  const [inviteToast, setInviteToast] = useState(null);
   const [weakCount, setWeakCount] = useState(0);
   const [curriculumVersion, setCurriculumVersion] = useState(0);
 
@@ -38,6 +43,41 @@ export default function App() {
     }
     setIsInitialized(true);
   }, []);
+
+  // Pull Notifications Engine: Poll for incoming 1v1 challenges every 15s
+  useEffect(() => {
+    if (!user) return;
+
+    const pullNotifications = async () => {
+      try {
+        const allChallenges = await api.getChallenges();
+        const pending = allChallenges.filter(
+          c => c.status === 'pending' && c.opponent_username?.toLowerCase() === user.username?.toLowerCase()
+        );
+
+        // Check if there's a new challenge we haven't toasted yet
+        if (pending.length > 0) {
+          const newest = pending[0];
+          setIncomingChallenges(prev => {
+            const hasNew = !prev.some(p => p.id === newest.id);
+            if (hasNew) {
+              setInviteToast(newest);
+              setTimeout(() => setInviteToast(null), 8000);
+            }
+            return pending;
+          });
+        } else {
+          setIncomingChallenges([]);
+        }
+      } catch (e) {
+        console.warn('Pull notification error:', e);
+      }
+    };
+
+    pullNotifications();
+    const timer = setInterval(pullNotifications, 15000); // 15s pull interval
+    return () => clearInterval(timer);
+  }, [user]);
 
   const handleAuthSuccess = (freshUser) => {
     setUser(freshUser);
@@ -60,6 +100,34 @@ export default function App() {
   const handleStartDuelLesson = (duelLesson, challengeId) => {
     setActiveDuelId(challengeId);
     setActiveLesson(duelLesson);
+  };
+
+  const handleAcceptInvite = async (invite) => {
+    try {
+      await api.respondToChallenge(invite.id, 'accept');
+      setIsNotificationsOpen(false);
+      setInviteToast(null);
+      setIncomingChallenges(prev => prev.filter(p => p.id !== invite.id));
+
+      // Launch duel directly
+      handleStartDuelLesson({
+        id: `challenge-${invite.id}`,
+        title: `1v1 Duel vs ${invite.challenger_username}`,
+        verses: invite.verses && invite.verses.length > 0 ? invite.verses : null
+      }, invite.id);
+    } catch (err) {
+      alert(err.message || 'Error accepting challenge');
+    }
+  };
+
+  const handleDeclineInvite = async (challengeId) => {
+    try {
+      await api.respondToChallenge(challengeId, 'decline');
+      setIncomingChallenges(prev => prev.filter(p => p.id !== challengeId));
+      if (inviteToast?.id === challengeId) setInviteToast(null);
+    } catch (err) {
+      console.error(err);
+    }
   };
 
   const handleFinishLesson = async () => {
@@ -169,7 +237,38 @@ export default function App() {
         onSelectTab={setActiveTab}
         onOpenAuth={() => setIsAuthOpen(true)}
         onOpenPocketWitness={() => setIsPocketWitnessOpen(true)}
+        onOpenNotifications={() => setIsNotificationsOpen(true)}
+        pendingNotificationCount={incomingChallenges.length}
       />
+
+      {/* Floating Incoming Challenge Pull Notification Toast */}
+      {inviteToast && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-11/12 max-w-md bg-slate-900 text-white p-3 rounded-2xl shadow-2xl border-2 border-yellow-400 flex items-center justify-between gap-3 animate-in slide-in-from-top-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-yellow-400 text-slate-950 font-black flex items-center justify-center text-xs">
+              ⚔️
+            </div>
+            <div>
+              <p className="text-xs font-black leading-tight">{inviteToast.challenger_username} challenged you!</p>
+              <p className="text-[10px] text-slate-300">1v1 Scripture Memory Duel</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => handleAcceptInvite(inviteToast)}
+              className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-sm"
+            >
+              Accept
+            </button>
+            <button
+              onClick={() => setInviteToast(null)}
+              className="p-1 text-slate-400 hover:text-white text-xs"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Tab Content */}
       <main className="flex-1 max-w-xl mx-auto w-full px-4 pt-4">
@@ -236,6 +335,15 @@ export default function App() {
       <PocketWitnessModal
         isOpen={isPocketWitnessOpen}
         onClose={() => setIsPocketWitnessOpen(false)}
+      />
+
+      {/* Notifications Modal */}
+      <NotificationsModal
+        isOpen={isNotificationsOpen}
+        onClose={() => setIsNotificationsOpen(false)}
+        pendingInvites={incomingChallenges}
+        onAccept={handleAcceptInvite}
+        onDecline={handleDeclineInvite}
       />
 
       {/* Login & Register Modal */}

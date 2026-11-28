@@ -1,7 +1,15 @@
 import React from 'react';
-import { Flame, Gem, Zap, BookOpen, User, BookCheck } from 'lucide-react';
+import { Flame, Gem, Zap, BookOpen, User, BookCheck, Bell } from 'lucide-react';
 
-export default function Navbar({ user, onOpenAuth, onOpenPocketWitness, onSelectTab, activeTab }) {
+export default function Navbar({ 
+  user, 
+  onOpenAuth, 
+  onOpenPocketWitness, 
+  onOpenNotifications,
+  pendingNotificationCount = 0,
+  onSelectTab, 
+  activeTab 
+}) {
   return (
     <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 pt-9 pb-2.5 sm:pt-3 max-w-xl mx-auto w-full">
       <div className="flex items-center justify-between">
@@ -59,6 +67,20 @@ export default function Navbar({ user, onOpenAuth, onOpenPocketWitness, onSelect
             className="p-1.5 rounded-lg bg-blue-100 text-blue-800 hover:bg-blue-200 transition-colors"
           >
             <BookOpen className="w-4 h-4" />
+          </button>
+
+          {/* Pull Notifications Bell */}
+          <button
+            onClick={onOpenNotifications}
+            title="Duel Invitations & Notifications"
+            className="relative p-1.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
+          >
+            <Bell className="w-4 h-4" />
+            {pendingNotificationCount > 0 && (
+              <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-600 text-white font-black text-[9px] flex items-center justify-center animate-pulse shadow-sm">
+                {pendingNotificationCount}
+              </span>
+            )}
           </button>
 
           {/* User Profile or Login */}

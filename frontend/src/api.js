@@ -615,7 +615,8 @@ export const api = {
       if (res) return res;
     } catch {}
 
-    const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random()).slice(0, 5);
+    // 2 verses matches the exact length of a standard lesson (6 exercises)
+    const shuffled = [...ALL_VERSES].sort(() => 0.5 - Math.random()).slice(0, 2);
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
     const newChallenge = {
       id: Date.now(),
@@ -630,9 +631,27 @@ export const api = {
     setLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, challenges);
 
     return {
-      message: `Challenge sent to ${opponentUsername}!`,
+      message: `Challenge sent to ${opponentUsername}! Waiting for them to accept.`,
       challenge: newChallenge
     };
+  },
+
+  async respondToChallenge(challengeId, action) {
+    try {
+      const res = await this.request(`/challenges/${challengeId}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ action })
+      });
+      if (res) return res;
+    } catch {}
+
+    const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
+    const ch = challenges.find(c => c.id === challengeId);
+    if (ch) {
+      ch.status = action === 'accept' ? 'accepted' : 'declined';
+      setLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, challenges);
+    }
+    return { message: `Challenge ${action}ed!`, challenge: ch };
   },
 
   async completeChallenge(challengeId, score) {
