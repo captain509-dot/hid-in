@@ -21,6 +21,7 @@ export default function App() {
   const [isPocketWitnessOpen, setIsPocketWitnessOpen] = useState(false);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [weakCount, setWeakCount] = useState(0);
+  const [curriculumVersion, setCurriculumVersion] = useState(0);
 
   // Persistent login: Reads permanent local auth session on startup
   useEffect(() => {
@@ -72,6 +73,7 @@ export default function App() {
     }
 
     setActiveLesson(null);
+    setCurriculumVersion(prev => prev + 1); // Refresh journey progress rings immediately
     // Refresh user stats
     api.getMe().then(fresh => {
       if (fresh) setUser(fresh);
@@ -173,9 +175,11 @@ export default function App() {
       <main className="flex-1 max-w-xl mx-auto w-full px-4 pt-4">
         {activeTab === 'journey' && (
           <JourneyView
+            key={`journey-${curriculumVersion}`}
             user={user}
             onStartLesson={handleStartLesson}
             onOpenReview={() => setActiveTab('review')}
+            curriculumVersion={curriculumVersion}
           />
         )}
 

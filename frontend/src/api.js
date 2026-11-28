@@ -86,7 +86,7 @@ export const api = {
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000); // 2s quick timeout
+      const timeoutId = setTimeout(() => controller.abort(), 8000); // 8s timeout for cloud/cellular network latency
 
       const res = await fetch(`${API_BASE}${endpoint}`, {
         ...options,
@@ -285,83 +285,87 @@ export const api = {
   // ---------------- CURRICULUM & LESSONS (Instant Local Access) ----------------
 
   async getCurriculum() {
+    let units = null;
     try {
       const res = await this.request('/curriculum');
-      if (res && res.units) return res;
+      if (res && res.units) {
+        units = res.units;
+      }
     } catch {}
 
-    // Offline Failover: Return bundled curriculum merged with local progress
+    if (!units) {
+      units = CURRICULUM;
+    }
+
+    // Always merge offline/local progress so completed lessons never reset or lag
     const currentUser = this.getUser();
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
 
+    // Check by user_id OR match broadly for this device
     const userCompletedIds = currentUser 
-      ? completed.filter(c => c.user_id === currentUser.id).map(c => c.lesson_id)
-      : [];
+      ? completed.filter(c => !c.user_id || c.user_id === currentUser.id || c.user_id === currentUser.username).map(c => c.lesson_id)
+      : completed.map(c => c.lesson_id);
 
-    const units = CURRICULUM.map(unit => ({
+    const mergedUnits = units.map(unit => ({
       ...unit,
-      lessons: unit.lessons.map(lesson => ({
-        ...lesson,
-        isCompleted: userCompletedIds.includes(lesson.id),
-        verses: lesson.verses.map(verse => {
-          const p = currentUser ? progress.find(item => item.user_id === currentUser.id && item.verse_id === verse.id) : null;
-          return {
-            ...verse,
-            daysLearned: p ? p.days_learned : 0,
-            timesCorrect: p ? p.times_correct : 0,
-            timesIncorrect: p ? p.times_incorrect : 0,
-            needsReview: p ? p.needs_review : false
-          };
-        })
-      }))
+      lessons: unit.lessons.map(lesson => {
+        const isLocallyCompleted = userCompletedIds.includes(lesson.id);
+        const isCompleted = lesson.isCompleted || isLocallyCompleted;
+        return {
+          ...lesson,
+          isCompleted,
+          verses: (lesson.verses || []).map(verse => {
+            const p = currentUser ? progress.find(item => item.verse_id === verse.id) : null;
+            return {
+              ...verse,
+              daysLearned: p ? p.days_learned : 0,
+              timesCorrect: p ? p.times_correct : 0,
+              timesIncorrect: p ? p.times_incorrect : 0,
+              needsReview: p ? p.needs_review : false
+            };
+          })
+        };
+      })
     }));
 
-    return { units };
+    return { units: mergedUnits };
   },
 
   async completeLesson(lessonId, score, verseResults) {
-    try {
-      const res = await this.request('/lessons/complete', {
-        method: 'POST',
-        body: JSON.stringify({ lessonId, score, verseResults })
-      });
-      if (res && res.user) {
-        const u = this.getUser();
-        if (u) this.setUser({ ...u, ...res.user });
-        return res;
-      }
-    } catch {}
-
-    // Offline Failover
     const user = this.getUser();
-    if (!user) return;
 
-    // Record completed lesson
+    // 1. Instantly record locally so progress displays 100% reliably in real time
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
-    completed.push({
-      id: Date.now(),
-      user_id: user.id,
-      lesson_id: lessonId,
-      score,
-      completed_at: new Date().toISOString()
-    });
+    const existingIdx = completed.findIndex(c => c.lesson_id === lessonId && (!user || c.user_id === user.id));
+    if (existingIdx >= 0) {
+      completed[existingIdx].score = Math.max(completed[existingIdx].score, score);
+      completed[existingIdx].completed_at = new Date().toISOString();
+    } else {
+      completed.push({
+        id: Date.now(),
+        user_id: user ? user.id : 'local',
+        lesson_id: lessonId,
+        score,
+        completed_at: new Date().toISOString()
+      });
+    }
     setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
 
-    // Update user stats
-    user.xp = (user.xp || 0) + 20;
-    user.gems = (user.gems || 0) + 5;
-    this.setUser(user);
+    if (user) {
+      user.xp = (user.xp || 0) + 20;
+      user.gems = (user.gems || 0) + 5;
+      this.setUser(user);
+    }
 
-    // Update verse results & review deck
     if (Array.isArray(verseResults)) {
       const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
       for (const vr of verseResults) {
-        let p = progress.find(item => item.user_id === user.id && item.verse_id === vr.verseId);
+        let p = progress.find(item => item.verse_id === vr.verseId);
         if (!p) {
           p = {
             id: Date.now() + Math.random(),
-            user_id: user.id,
+            user_id: user ? user.id : 'local',
             verse_id: vr.verseId,
             times_correct: vr.isCorrect ? 1 : 0,
             times_incorrect: vr.isCorrect ? 0 : 1,
@@ -377,15 +381,29 @@ export const api = {
             p.times_incorrect += 1;
             p.needs_review = true;
           }
-          p.days_learned = Math.max(2, p.days_learned + 1);
+          p.days_learned = Math.max(2, (p.days_learned || 1) + 1);
         }
       }
       setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
     }
 
+    // 2. Sync to cloud server in background
+    try {
+      const res = await this.request('/lessons/complete', {
+        method: 'POST',
+        body: JSON.stringify({ lessonId, score, verseResults })
+      });
+      if (res && res.user && user) {
+        this.setUser({ ...user, ...res.user });
+        return res;
+      }
+    } catch (e) {
+      console.warn('Syncing lesson complete to cloud deferred:', e);
+    }
+
     return {
-      message: 'Lesson completed successfully (Local Storage)',
-      user: { streak: user.streak, xp: user.xp, gems: user.gems }
+      message: 'Lesson completed successfully',
+      user: user ? { streak: user.streak, xp: user.xp, gems: user.gems } : null
     };
   },
 

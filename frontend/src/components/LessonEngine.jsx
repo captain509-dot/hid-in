@@ -421,7 +421,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       <div className="flex-1 overflow-y-auto p-5 flex flex-col justify-center">
         <div className="max-w-md mx-auto w-full space-y-4">
           <div className="inline-block px-2.5 py-1 bg-blue-100 text-blue-900 rounded-lg text-xs font-bold uppercase tracking-wider">
-            {currentQ.verse.reference} • KJV
+            {currentQ.type === 'reference_match' ? 'SCRIPTURE MEMORY • KJV' : `${currentQ.verse.reference} • KJV`}
           </div>
 
           <h3 className="text-lg font-extrabold text-slate-900 leading-snug">

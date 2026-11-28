@@ -3,14 +3,14 @@ import { Check, Star, Lock, Sparkles, BookOpen, Flame, Play, RefreshCw, Trophy, 
 import { api } from '../api';
 import { sound } from '../utils/sound';
 
-export default function JourneyView({ onStartLesson, user, onOpenReview }) {
+export default function JourneyView({ onStartLesson, user, onOpenReview, curriculumVersion }) {
   const [curriculum, setCurriculum] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedCircle, setSelectedCircle] = useState(null); // Node details modal
 
   useEffect(() => {
     loadCurriculum();
-  }, [user]);
+  }, [user, curriculumVersion]);
 
   const loadCurriculum = async () => {
     try {
