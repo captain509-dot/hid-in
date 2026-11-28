@@ -176,100 +176,130 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
                 </div>
               </div>
 
-              {/* 3 to 4 Consolidated Duolingo Circles per Unit */}
-              <div className="flex flex-col items-center py-2 space-y-7">
-                {circles.map((circle, cIdx) => {
-                  // Alternating gentle curve layout
-                  const offsets = ['translate-x-0', 'translate-x-6', 'translate-x-0', '-translate-x-6'];
-                  const offsetClass = offsets[cIdx % offsets.length];
+              {/* Unit Desert Trail Container */}
+              <div className="relative bg-gradient-to-b from-[#fbf6ec] via-[#f5ebcf] to-[#fbf6ec] border-2 border-[#e6d3ad] rounded-3xl p-6 py-10 shadow-sm overflow-hidden">
+                {/* Decorative Desert Art Background */}
+                <div className="absolute inset-0 pointer-events-none opacity-70">
+                  <svg className="w-full h-full" viewBox="0 0 300 480" preserveAspectRatio="none">
+                    {/* Winding Desert Sand Trail */}
+                    <path
+                      d="M 150,0 C 150,80 185,100 185,145 C 185,205 150,225 150,275 C 150,335 115,355 115,405 C 115,445 150,465 150,480"
+                      fill="none"
+                      stroke="#d8bf8d"
+                      strokeWidth="52"
+                      strokeLinecap="round"
+                    />
+                    <path
+                      d="M 150,0 C 150,80 185,100 185,145 C 185,205 150,225 150,275 C 150,335 115,355 115,405 C 115,445 150,465 150,480"
+                      fill="none"
+                      stroke="#edd6a6"
+                      strokeWidth="42"
+                      strokeLinecap="round"
+                    />
+                    {/* Central Stepping Stones / Dashed Track */}
+                    <path
+                      d="M 150,0 C 150,80 185,100 185,145 C 185,205 150,225 150,275 C 150,335 115,355 115,405 C 115,445 150,465 150,480"
+                      fill="none"
+                      stroke="#b59458"
+                      strokeWidth="3.5"
+                      strokeDasharray="6 10"
+                    />
+                    {/* Desert Pebbles & Stones */}
+                    <circle cx="85" cy="70" r="4.5" fill="#c4a56a" />
+                    <circle cx="92" cy="74" r="2.5" fill="#a8894e" />
+                    <circle cx="218" cy="210" r="5" fill="#c4a56a" />
+                    <circle cx="225" cy="214" r="3" fill="#a8894e" />
+                    <circle cx="68" cy="330" r="4.5" fill="#c4a56a" />
+                    <circle cx="74" cy="334" r="2" fill="#a8894e" />
+                    <circle cx="205" cy="425" r="3.5" fill="#c4a56a" />
+                  </svg>
+                </div>
 
-                  return (
-                    <div key={circle.id} className={`flex flex-col items-center ${offsetClass}`}>
-                      {/* Circle with Circular Progress Ring */}
-                      <div className="relative group">
-                        {/* SVG Progress Ring */}
-                        <svg className="w-20 h-20 -rotate-90">
-                          <circle
-                            cx="40"
-                            cy="40"
-                            r="34"
-                            stroke="currentColor"
-                            strokeWidth="5"
-                            className="text-slate-200"
-                            fill="transparent"
-                          />
-                          {circle.progressPercent > 0 && (
+                {/* 3 to 4 Consolidated Duolingo Circles per Unit */}
+                <div className="relative z-10 flex flex-col items-center space-y-12">
+                  {circles.map((circle, cIdx) => {
+                    // Alternating positions matching the desert curve: center, right, center, left
+                    const offsets = ['translate-x-0', 'translate-x-9', 'translate-x-0', '-translate-x-9'];
+                    const offsetClass = offsets[cIdx % offsets.length];
+
+                    return (
+                      <div key={circle.id} className={`flex flex-col items-center ${offsetClass}`}>
+                        {/* Whole Circle Node + SVG Ring + Status Pill bounces together as one piece */}
+                        <div className={`relative group ${circle.isActive ? 'animate-bounce' : ''}`}>
+                          {/* SVG Progress Ring */}
+                          <svg className="w-20 h-20 -rotate-90 filter drop-shadow-sm">
                             <circle
                               cx="40"
                               cy="40"
                               r="34"
                               stroke="currentColor"
                               strokeWidth="5"
-                              strokeDasharray={213.6}
-                              strokeDashoffset={213.6 - (213.6 * circle.progressPercent) / 100}
-                              strokeLinecap="round"
-                              className={circle.isCompleted ? "text-yellow-400" : "text-emerald-500"}
+                              className="text-stone-300/80"
                               fill="transparent"
                             />
-                          )}
-                        </svg>
+                            {circle.progressPercent > 0 && (
+                              <circle
+                                cx="40"
+                                cy="40"
+                                r="34"
+                                stroke="currentColor"
+                                strokeWidth="5"
+                                strokeDasharray={213.6}
+                                strokeDashoffset={213.6 - (213.6 * circle.progressPercent) / 100}
+                                strokeLinecap="round"
+                                className={circle.isCompleted ? "text-amber-500" : "text-emerald-500"}
+                                fill="transparent"
+                              />
+                            )}
+                          </svg>
 
-                        {/* Central Button */}
-                        <button
-                          disabled={circle.isLocked}
-                          onClick={() => {
-                            sound.tap();
-                            setSelectedCircle(circle);
-                          }}
-                          className={`absolute inset-2 rounded-full flex items-center justify-center shadow-md transition-all transform active:scale-90 ${
-                            circle.isCompleted
-                              ? 'bg-yellow-400 border-4 border-yellow-500 text-slate-900 shadow-yellow-200'
-                              : circle.isActive
-                                ? 'bg-blue-600 border-4 border-blue-700 text-white animate-bounce shadow-lg ring-4 ring-blue-100'
-                                : 'bg-slate-200 border-4 border-slate-300 text-slate-400'
-                          }`}
-                        >
-                          {circle.isCompleted ? (
-                            circle.isReviewCircle ? (
-                              <Crown className="w-7 h-7 fill-slate-900" />
+                          {/* Central Button */}
+                          <button
+                            disabled={circle.isLocked}
+                            onClick={() => {
+                              sound.tap();
+                              setSelectedCircle(circle);
+                            }}
+                            className={`absolute inset-2 rounded-full flex items-center justify-center shadow-md transition-all transform active:scale-90 ${
+                              circle.isCompleted
+                                ? 'bg-amber-400 border-4 border-amber-500 text-slate-900 shadow-amber-200'
+                                : circle.isActive
+                                  ? 'bg-blue-600 border-4 border-blue-700 text-white shadow-lg ring-4 ring-blue-200'
+                                  : 'bg-stone-200 border-4 border-stone-300 text-stone-400'
+                            }`}
+                          >
+                            {circle.isCompleted ? (
+                              circle.isReviewCircle ? (
+                                <Crown className="w-7 h-7 fill-slate-900" />
+                              ) : (
+                                <Check className="w-8 h-8 stroke-[3.5]" />
+                              )
+                            ) : circle.isActive ? (
+                              <Play className="w-7 h-7 fill-white ml-0.5" />
                             ) : (
-                              <Check className="w-8 h-8 stroke-[3.5]" />
-                            )
-                          ) : circle.isActive ? (
-                            <Play className="w-7 h-7 fill-white ml-0.5" />
-                          ) : (
-                            <Lock className="w-6 h-6" />
-                          )}
-                        </button>
+                              <Lock className="w-6 h-6" />
+                            )}
+                          </button>
 
-                        {/* Level Progress Pill (e.g. 2/4) */}
-                        <div className={`absolute -bottom-2 left-1/2 -translate-x-1/2 font-black text-[10px] uppercase px-2 py-0.5 rounded-full shadow border whitespace-nowrap flex items-center gap-1 ${
-                          circle.isCompleted
-                            ? 'bg-yellow-100 border-yellow-300 text-yellow-900'
-                            : circle.isActive
-                              ? 'bg-blue-600 border-blue-700 text-white'
-                              : 'bg-slate-100 border-slate-300 text-slate-500'
-                        }`}>
-                          {circle.isCompleted ? (
-                            <span>Mastered</span>
-                          ) : (
-                            <span>{circle.completedCount}/{circle.totalCount}</span>
-                          )}
+                          {/* Level Progress Pill (e.g. 1/4) - Part of the bouncing unit */}
+                          <div className={`absolute -bottom-2 left-1/2 -translate-x-1/2 font-black text-[10px] uppercase px-2 py-0.5 rounded-full shadow border whitespace-nowrap flex items-center gap-1 ${
+                            circle.isCompleted
+                              ? 'bg-amber-100 border-amber-300 text-amber-900'
+                              : circle.isActive
+                                ? 'bg-blue-600 border-blue-700 text-white'
+                                : 'bg-stone-100 border-stone-300 text-stone-500'
+                          }`}>
+                            {circle.isCompleted ? (
+                              <span>Mastered</span>
+                            ) : (
+                              <span>{circle.completedCount}/{circle.totalCount}</span>
+                            )}
+                          </div>
                         </div>
                       </div>
-
-                      {/* Circle Title */}
-                      <div className="text-center mt-3 max-w-[200px]">
-                        <h4 className="text-xs font-black text-slate-900 leading-tight">
-                          {circle.title}
-                        </h4>
-                        <p className="text-[10px] text-slate-500 font-medium mt-0.5">
-                          {circle.subtitle}
-                        </p>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             </div>
           );
