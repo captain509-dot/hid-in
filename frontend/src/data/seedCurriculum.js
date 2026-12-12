@@ -1,7 +1,7 @@
 // Comprehensive KJV Scripture Memory Curriculum
-// 6 Units, 12 Lessons per Unit (72 Lessons total)
-// At least 6-8 core verses per unit, progressing from 1/3 verse chunks to full verses,
-// with spaced repetition reviews and a comprehensive Unit Review at Lesson 12.
+// 12 Units, 8 Lessons per Unit (96 Lessons total)
+// 2-4 core verses per unit, progressing from thirds (Lessons 1-3) -> halves (Lessons 4-6) -> full verses (Lessons 7-8),
+// with a comprehensive Gatekeeper Unit Exam at Lesson 8.
 
 export const ALL_CORE_VERSES = [
   // Unit 1: The Romans Road
@@ -63,88 +63,90 @@ function getVerse(id) {
   return ALL_CORE_VERSES.find(v => v.id === id);
 }
 
-// Helper to build 8 progressive lessons per unit (Circles 1-3 with 2, 3, 2 lessons + 1 Gatekeeper Review)
+// Helper to build 8 progressive lessons per unit (2-4 verses per unit):
+// Lessons 1-3: Thirds (first_third -> second_third -> last_third)
+// Lessons 4-6: Halves (first_half -> second_half -> mixed halves)
+// Lessons 7-8: Full Verse assembly, recitation, & 80% Gatekeeper Exam
 function build8Lessons(unitNumber, unitTitle, unitVerses, reviewVersesPool = []) {
-  const v = unitVerses;
-  const p1 = [v[0], v[1]];
-  const p2 = [v[2] || v[0], v[3] || v[1]];
-  const p3 = [v[4] || v[0], v[5] || v[1]];
-  const allUnit = v;
+  const allUnit = unitVerses.filter(Boolean);
+  const refSummary = allUnit.length <= 2
+    ? allUnit.map(v => v.reference).join(' & ')
+    : `${allUnit[0].reference} – ${allUnit[allUnit.length - 1].reference}`;
 
   return [
-    // CIRCLE 1: Opening Passages (2 lessons)
+    // CIRCLE 1: Opening & Middle Parts (2 lessons)
     {
       id: `lesson-${unitNumber}-1`,
       lessonIndex: 1,
       circleIndex: 1,
-      title: `${p1[0].reference} & ${p1[1].reference} Intro`,
-      description: "Start with opening two verses: Where found, fill in blank, phrase completion.",
+      title: `${refSummary}: Opening Part`,
+      description: `Learn the opening third of ${refSummary} with word-by-word phrase fill-ins and recognition.`,
       chunkMode: "first_third",
       allowFullVerse: false,
       orderChallenge: false,
-      verses: p1,
+      verses: allUnit,
       reviewVerses: []
     },
     {
       id: `lesson-${unitNumber}-2`,
       lessonIndex: 2,
       circleIndex: 1,
-      title: `${p1[0].reference} & ${p1[1].reference} Phrases`,
-      description: "Middle phrase drills and clause completion (no full verses).",
+      title: `${refSummary}: Middle Part`,
+      description: `Build the middle third of ${refSummary} word by word with phrase completion drills.`,
       chunkMode: "second_third",
       allowFullVerse: false,
       orderChallenge: false,
-      verses: p1,
+      verses: allUnit,
       reviewVerses: []
     },
 
-    // CIRCLE 2: Passage Expansion (3 lessons)
+    // CIRCLE 2: Closing Part & Verse Halves (3 lessons)
     {
       id: `lesson-${unitNumber}-3`,
       lessonIndex: 3,
       circleIndex: 2,
-      title: `${p2[0].reference} & ${p2[1].reference} Intro`,
-      description: "Introduce next passages in phrases with spaced review of opening verses.",
-      chunkMode: "first_third",
+      title: `${refSummary}: Closing Part`,
+      description: `Master the final third of ${refSummary} word by word before advancing to verse halves.`,
+      chunkMode: "last_third",
       allowFullVerse: false,
       orderChallenge: false,
-      verses: p2,
-      reviewVerses: p1
+      verses: allUnit,
+      reviewVerses: []
     },
     {
       id: `lesson-${unitNumber}-4`,
       lessonIndex: 4,
       circleIndex: 2,
-      title: "Cross-Passage Phrase Mastery",
-      description: "Phrase expansion across foundational verses.",
-      chunkMode: "second_third",
+      title: `${unitTitle}: First Half`,
+      description: `Assemble the entire first half of all ${allUnit.length} verses word by word.`,
+      chunkMode: "first_half",
       allowFullVerse: false,
       orderChallenge: false,
-      verses: [...p1, ...p2],
-      reviewVerses: []
+      verses: allUnit,
+      reviewVerses: reviewVersesPool
     },
     {
       id: `lesson-${unitNumber}-5`,
       lessonIndex: 5,
       circleIndex: 2,
-      title: "Full Passage Assembly Debut",
-      description: "Opening verses unlock full verse mastery from memory! New verses in phrases.",
-      chunkMode: "full",
-      allowFullVerse: true,
-      orderChallenge: false, // Soulwinning verses are topical, not consecutive!
-      verses: p3,
-      reviewVerses: p1
+      title: `${unitTitle}: Second Half`,
+      description: `Assemble the second half of all ${allUnit.length} verses word by word.`,
+      chunkMode: "second_half",
+      allowFullVerse: false,
+      orderChallenge: false,
+      verses: allUnit,
+      reviewVerses: reviewVersesPool
     },
 
-    // CIRCLE 3: Synthesis & Recitation (2 lessons)
+    // CIRCLE 3: Half Mastery & Full Verse (2 lessons)
     {
       id: `lesson-${unitNumber}-6`,
       lessonIndex: 6,
       circleIndex: 3,
-      title: "Cumulative Scripture Assembly",
-      description: "Assemble full verses and practice cumulative recall.",
-      chunkMode: "full",
-      allowFullVerse: true,
+      title: `${unitTitle}: Halves Mastery`,
+      description: `Mix first-half and second-half word assembly across all ${allUnit.length} verses.`,
+      chunkMode: "halves",
+      allowFullVerse: false,
       orderChallenge: false,
       verses: allUnit,
       reviewVerses: []
@@ -153,8 +155,8 @@ function build8Lessons(unitNumber, unitTitle, unitVerses, reviewVersesPool = [])
       id: `lesson-${unitNumber}-7`,
       lessonIndex: 7,
       circleIndex: 3,
-      title: "Doctrinal Synthesis & Recitation",
-      description: "Recite scriptures and master doctrine from memory.",
+      title: `${unitTitle}: Full Verse`,
+      description: `Assemble the entire verse word by word and recite all ${allUnit.length} scriptures from memory.`,
       chunkMode: "full",
       allowFullVerse: true,
       orderChallenge: false,
@@ -171,7 +173,7 @@ function build8Lessons(unitNumber, unitTitle, unitVerses, reviewVersesPool = [])
       isExam: true,
       passingScore: 80,
       title: `Unit ${unitNumber} Gatekeeper Exam`,
-      description: `Comprehensive exam testing all ${allUnit.length} verses of this unit. Score at least 80% to pass!`,
+      description: `Comprehensive exam testing all ${allUnit.length} full verses of this unit. Score at least 80% to pass!`,
       chunkMode: "full",
       allowFullVerse: true,
       orderChallenge: false,
@@ -184,120 +186,198 @@ function build8Lessons(unitNumber, unitTitle, unitVerses, reviewVersesPool = [])
 export const CURRICULUM = [
   {
     id: "unit-1",
-    title: "Unit 1: The Romans Road to Salvation",
-    description: "The classic Biblical path: man's sin, the penalty, God's love, and salvation through Christ alone.",
-    badge: "Cross of Grace",
+    title: "Unit 1: The Romans Road (Part 1)",
+    description: "Man's universal sin, God's love, and the penalty of sin vs. the gift of eternal life (4 verses).",
+    badge: "Cross of Grace I",
     lessons: build8Lessons(
       1,
-      "The Romans Road",
+      "Romans Road I",
       [
         getVerse("rom-3-10"),
         getVerse("rom-3-23"),
         getVerse("rom-5-8"),
-        getVerse("rom-6-23"),
-        getVerse("rom-10-9"),
-        getVerse("rom-10-10"),
-        getVerse("rom-10-13"),
-        getVerse("rom-5-12")
+        getVerse("rom-6-23")
       ]
     )
   },
   {
     id: "unit-2",
-    title: "Unit 2: Grace vs Works",
-    description: "Salvation is 100% by God's free grace through faith, not by baptism, human good deeds, or law-keeping.",
-    badge: "Shield of Faith",
+    title: "Unit 2: The Romans Road (Part 2)",
+    description: "Confessing Christ, believing in the heart, and calling upon the name of the Lord (4 verses).",
+    badge: "Cross of Grace II",
     lessons: build8Lessons(
       2,
-      "Grace vs Works",
+      "Romans Road II",
       [
-        getVerse("eph-2-8"),
-        getVerse("eph-2-9"),
-        getVerse("tit-3-5"),
-        getVerse("gal-2-16"),
-        getVerse("rom-4-5"),
-        getVerse("rom-11-6")
+        getVerse("rom-10-9"),
+        getVerse("rom-10-10"),
+        getVerse("rom-10-13"),
+        getVerse("rom-5-12")
       ],
       [getVerse("rom-3-23"), getVerse("rom-6-23")]
     )
   },
   {
     id: "unit-3",
-    title: "Unit 3: The Deity of Jesus Christ",
-    description: "Jesus is God Almighty manifest in the flesh, the eternal Word, and our sole Mediator.",
-    badge: "Crown of the King",
+    title: "Unit 3: Grace vs Works (Part 1)",
+    description: "Saved by God's free grace through faith and mercy—never by human works (3 verses).",
+    badge: "Shield of Faith I",
     lessons: build8Lessons(
       3,
-      "The Deity of Jesus Christ",
+      "Grace vs Works I",
+      [
+        getVerse("eph-2-8"),
+        getVerse("eph-2-9"),
+        getVerse("tit-3-5")
+      ],
+      [getVerse("rom-3-23"), getVerse("rom-6-23")]
+    )
+  },
+  {
+    id: "unit-4",
+    title: "Unit 4: Grace vs Works (Part 2)",
+    description: "Justified by the faith of Jesus Christ apart from the deeds of the law (3 verses).",
+    badge: "Shield of Faith II",
+    lessons: build8Lessons(
+      4,
+      "Grace vs Works II",
+      [
+        getVerse("gal-2-16"),
+        getVerse("rom-4-5"),
+        getVerse("rom-11-6")
+      ],
+      [getVerse("eph-2-8"), getVerse("eph-2-9")]
+    )
+  },
+  {
+    id: "unit-5",
+    title: "Unit 5: The Deity of Jesus Christ (Part 1)",
+    description: "Jesus is the eternal Word made flesh, God manifest in the flesh, fullness of the Godhead (4 verses).",
+    badge: "Crown of the King I",
+    lessons: build8Lessons(
+      5,
+      "Deity of Christ I",
       [
         getVerse("john-1-1"),
         getVerse("john-1-14"),
         getVerse("1tim-3-16"),
-        getVerse("col-2-9"),
-        getVerse("john-14-6"),
-        getVerse("acts-4-12"),
-        getVerse("1tim-2-5"),
-        getVerse("heb-1-8")
+        getVerse("col-2-9")
       ],
       [getVerse("eph-2-8"), getVerse("rom-5-8")]
     )
   },
   {
-    id: "unit-4",
-    title: "Unit 4: Eternal Security (Once Saved, Always Saved)",
-    description: "The believer is kept safe by God's eternal promise and can never perish or be plucked away.",
-    badge: "Unbreakable Anchor",
+    id: "unit-6",
+    title: "Unit 6: The Deity of Jesus Christ (Part 2)",
+    description: "The only Way, the sole Name for salvation, our one Mediator, and King eternal (4 verses).",
+    badge: "Crown of the King II",
     lessons: build8Lessons(
-      4,
-      "Eternal Security",
+      6,
+      "Deity of Christ II",
+      [
+        getVerse("john-14-6"),
+        getVerse("acts-4-12"),
+        getVerse("1tim-2-5"),
+        getVerse("heb-1-8")
+      ],
+      [getVerse("john-1-1"), getVerse("col-2-9")]
+    )
+  },
+  {
+    id: "unit-7",
+    title: "Unit 7: Eternal Security (Part 1)",
+    description: "Full assurance of knowing you have eternal life and security in the Father's hand (3 verses).",
+    badge: "Unbreakable Anchor I",
+    lessons: build8Lessons(
+      7,
+      "Eternal Security I",
       [
         getVerse("1john-5-13"),
         getVerse("john-10-28"),
-        getVerse("john-10-29"),
-        getVerse("john-5-24"),
-        getVerse("john-6-37"),
-        getVerse("rom-8-38-39")
+        getVerse("john-10-29")
       ],
       [getVerse("john-14-6"), getVerse("rom-10-9")]
     )
   },
   {
-    id: "unit-5",
-    title: "Unit 5: Judgment & Eternity",
-    description: "Physical death, the Great White Throne judgment, and the urgency to rescue the lost from hell.",
-    badge: "Book of Life",
+    id: "unit-8",
+    title: "Unit 8: Eternal Security (Part 2)",
+    description: "Passed from death unto life, never cast out, and inseparable from God's love (3 verses).",
+    badge: "Unbreakable Anchor II",
     lessons: build8Lessons(
-      5,
-      "Judgment & Eternity",
+      8,
+      "Eternal Security II",
+      [
+        getVerse("john-5-24"),
+        getVerse("john-6-37"),
+        getVerse("rom-8-38-39")
+      ],
+      [getVerse("1john-5-13"), getVerse("john-10-28")]
+    )
+  },
+  {
+    id: "unit-9",
+    title: "Unit 9: Judgment & Eternity (Part 1)",
+    description: "The Great White Throne, the Book of Life, and man's appointment with death (3 verses).",
+    badge: "Book of Life I",
+    lessons: build8Lessons(
+      9,
+      "Judgment & Eternity I",
       [
         getVerse("rev-20-12"),
         getVerse("rev-20-15"),
-        getVerse("heb-9-27"),
-        getVerse("2cor-5-10"),
-        getVerse("john-3-18"),
-        getVerse("luke-16-22-23")
+        getVerse("heb-9-27")
       ],
       [getVerse("john-10-28"), getVerse("eph-2-9")]
     )
   },
   {
-    id: "unit-6",
-    title: "Unit 6: The Soulwinner's Mandate",
-    description: "Winning souls is the believer's great privilege, wisdom, and highest earthly commission.",
-    badge: "Soulwinner's Star",
+    id: "unit-10",
+    title: "Unit 10: Judgment & Eternity (Part 2)",
+    description: "The judgment seat of Christ, unbelief condemned already, and the reality of hell (3 verses).",
+    badge: "Book of Life II",
     lessons: build8Lessons(
-      6,
-      "The Soulwinner's Mandate",
+      10,
+      "Judgment & Eternity II",
+      [
+        getVerse("2cor-5-10"),
+        getVerse("john-3-18"),
+        getVerse("luke-16-22-23")
+      ],
+      [getVerse("rev-20-12"), getVerse("heb-9-27")]
+    )
+  },
+  {
+    id: "unit-11",
+    title: "Unit 11: The Soulwinner's Mandate (Part 1)",
+    description: "Winning souls is wisdom, shining as the stars, and the Great Commission (4 verses).",
+    badge: "Soulwinner's Star I",
+    lessons: build8Lessons(
+      11,
+      "Soulwinner's Mandate I",
       [
         getVerse("prov-11-30"),
         getVerse("dan-12-3"),
         getVerse("matt-28-19-20"),
-        getVerse("luke-19-10"),
+        getVerse("luke-19-10")
+      ],
+      [getVerse("rom-10-13"), getVerse("1john-5-13")]
+    )
+  },
+  {
+    id: "unit-12",
+    title: "Unit 12: The Soulwinner's Mandate (Part 2)",
+    description: "Preaching to every creature, power to witness, and ambassadors for Christ (3 verses).",
+    badge: "Soulwinner's Star II",
+    lessons: build8Lessons(
+      12,
+      "Soulwinner's Mandate II",
+      [
         getVerse("mark-16-15"),
         getVerse("acts-1-8"),
         getVerse("2cor-5-20")
       ],
-      [getVerse("rom-10-13"), getVerse("1john-5-13")]
+      [getVerse("prov-11-30"), getVerse("matt-28-19-20")]
     )
   }
 ];
@@ -594,7 +674,7 @@ export const SOULWINNING_JOURNEY = {
   category: 'Evangelism & Doctrine',
   description: 'The Romans Road, Grace vs Works, Deity of Christ, Eternal Security, Judgment & Soulwinning Mandate.',
   icon: 'Cross',
-  totalUnits: 6,
+  totalUnits: CURRICULUM.length,
   units: CURRICULUM
 };
 

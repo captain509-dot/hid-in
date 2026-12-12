@@ -9,8 +9,11 @@ import ProfileView from './components/ProfileView';
 import LessonEngine from './components/LessonEngine';
 import AuthModal from './components/AuthModal';
 import NotificationsModal from './components/NotificationsModal';
-import { Swords } from 'lucide-react';
+import StreakShopModal from './components/StreakShopModal';
+import IosInstallBanner from './components/IosInstallBanner';
+import { Flame, Coins } from 'lucide-react';
 import { api } from './api';
+import { STREAK_KEEP_COST } from './utils/rewards';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('journey');
@@ -21,6 +24,7 @@ export default function App() {
   const [activeDuelId, setActiveDuelId] = useState(null);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [isStreakShopOpen, setIsStreakShopOpen] = useState(false);
   const [incomingChallenges, setIncomingChallenges] = useState([]);
   const [readyChallenges, setReadyChallenges] = useState([]);
   const [declinedNotices, setDeclinedNotices] = useState([]);
@@ -29,12 +33,10 @@ export default function App() {
   const [weakCount, setWeakCount] = useState(0);
   const [curriculumVersion, setCurriculumVersion] = useState(0);
 
-  // Persistent login: Reads permanent local auth session on startup
   useEffect(() => {
-    const cachedUser = api.getUser();
+    const cachedUser = api.syncStreak() || api.getUser();
     if (cachedUser) {
       setUser(cachedUser);
-      // Silently refresh server profile if online
       api.getMe().then(fresh => {
         if (fresh) setUser(fresh);
       });
@@ -43,9 +45,29 @@ export default function App() {
       });
     }
     setIsInitialized(true);
+
+    const handleResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      const refreshed = api.syncStreak();
+      if (refreshed) {
+        setUser(prev => {
+          if (!prev) return refreshed;
+          if (prev.streak !== refreshed.streak || prev.last_active_date !== refreshed.last_active_date) {
+            return refreshed;
+          }
+          return prev;
+        });
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
   }, []);
 
-  // Pull Notifications Engine: Poll for incoming 1v1 challenges and duel status updates every 5s
   useEffect(() => {
     if (!user || !user.username) return;
 
@@ -54,13 +76,11 @@ export default function App() {
         const allChallenges = await api.getChallenges(user.username);
         const uname = user.username?.toLowerCase();
 
-        // 1. Incoming invites waiting for this user to accept/decline
         const pending = allChallenges.filter(
           c => (c.status === 'pending_acceptance' || c.status === 'pending') &&
                c.opponent_username?.toLowerCase() === uname
         );
 
-        // 2. Ready duels where user can play their turn
         const ready = allChallenges.filter(c => {
           if (c.status !== 'ready') return false;
           const isChallenger = c.challenger_username?.toLowerCase() === uname;
@@ -70,12 +90,10 @@ export default function App() {
           return false;
         });
 
-        // 3. Declined notices for challenger
         const declined = allChallenges.filter(
           c => c.status === 'declined' && c.challenger_username?.toLowerCase() === uname
         );
 
-        // 4. Completed notices
         const completed = allChallenges.filter(
           c => c.status === 'completed' &&
                (c.challenger_username?.toLowerCase() === uname || c.opponent_username?.toLowerCase() === uname)
@@ -86,7 +104,6 @@ export default function App() {
         setDeclinedNotices(declined);
         setCompletedNotices(completed);
 
-        // Toast new alerts only once per challenge state (using sessionStorage)
         if (pending.length > 0) {
           const newest = pending[0];
           const key = `seen_toast_invite_${newest.id}`;
@@ -137,7 +154,7 @@ export default function App() {
     };
 
     pullNotifications();
-    const timer = setInterval(pullNotifications, 5000); // 5s pull interval
+    const timer = setInterval(pullNotifications, 5000);
     return () => clearInterval(timer);
   }, [user]);
 
@@ -156,6 +173,7 @@ export default function App() {
   };
 
   const handleStartLesson = (lesson) => {
+    setActiveDuelId(null);
     setActiveLesson(lesson);
   };
 
@@ -171,7 +189,6 @@ export default function App() {
       setInviteToast(null);
       setIncomingChallenges(prev => prev.filter(p => p.id !== invite.id));
 
-      // Launch duel directly
       handleStartDuelLesson({
         id: `challenge-${invite.id}`,
         title: `1v1 Duel vs ${invite.challenger_username}`,
@@ -223,8 +240,9 @@ export default function App() {
     }
 
     setActiveLesson(null);
-    setCurriculumVersion(prev => prev + 1); // Refresh journey progress rings immediately
-    // Refresh user stats
+    setCurriculumVersion(prev => prev + 1);
+    const localUpdated = api.syncStreak() || api.getUser();
+    if (localUpdated) setUser(localUpdated);
     api.getMe().then(fresh => {
       if (fresh) setUser(fresh);
     });
@@ -235,72 +253,73 @@ export default function App() {
 
   if (!isInitialized) {
     return (
-      <div className="min-h-screen bg-slate-900 flex items-center justify-center text-white">
-        <div className="text-center space-y-2">
-          <div className="w-12 h-12 bg-yellow-400 text-slate-900 rounded-2xl flex items-center justify-center mx-auto text-2xl font-black animate-pulse">
+      <div className="min-h-screen bg-sanctuary-900 flex items-center justify-center text-parchment-50">
+        <div className="text-center space-y-2.5">
+          <div className="w-14 h-14 bg-sanctuary-700 border-2 border-brass-400 text-brass-200 rounded-2xl flex items-center justify-center mx-auto text-2xl font-display font-bold animate-pulse">
             ✝
           </div>
-          <p className="text-xs font-bold tracking-wider uppercase text-slate-400">Hid In</p>
+          <p className="text-xs font-bold tracking-[0.2em] uppercase text-brass-200">Hid In</p>
         </div>
       </div>
     );
   }
 
-  // If user is not yet logged in / registered, start directly with the Registration / Sign In screen!
+  // Heirloom Welcome / Sign-In Screen
   if (!user) {
     return (
-      <div className="min-h-screen bg-gradient-to-b from-blue-900 via-slate-900 to-slate-950 text-white flex flex-col justify-between p-6 max-w-md mx-auto">
-        <div className="flex-1 flex flex-col items-center justify-center text-center space-y-5">
-          <div className="w-20 h-20 rounded-3xl bg-yellow-400 text-slate-950 flex items-center justify-center text-4xl font-black shadow-xl border-4 border-yellow-300">
+      <div className="min-h-screen bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0C1D16] text-parchment-50 flex flex-col justify-between p-6 max-w-md mx-auto">
+        <div className="flex-1 flex flex-col items-center justify-center text-center space-y-6">
+          <div className="w-20 h-20 rounded-2xl bg-sanctuary-700 border-2 border-brass-400 text-brass-200 flex items-center justify-center text-4xl font-display font-bold shadow-2xl">
             ✝
           </div>
 
-          <div>
-            <h1 className="text-3xl sm:text-4xl font-black tracking-tight leading-tight">
+          <div className="space-y-1.5">
+            <h1 className="text-4xl font-display font-bold tracking-tight text-parchment-50">
               Hid In
             </h1>
-            <p className="text-xs uppercase font-extrabold text-yellow-400 tracking-widest mt-1">
+            <div className="w-12 h-0.5 bg-brass-400/70 mx-auto rounded-full" />
+            <p className="text-[11px] uppercase font-bold text-brass-200 tracking-[0.22em] pt-1">
               King James Version • Scripture Memory
             </p>
           </div>
 
-          <p className="text-xs sm:text-sm text-slate-300 max-w-xs leading-relaxed font-serif italic">
-            "Thy word have I hid in mine heart, that I might not sin against God."
-            <span className="block not-italic font-sans text-slate-400 font-bold mt-1 text-[11px]">
+          <div className="bg-white/5 border border-brass-400/25 rounded-2xl p-5 max-w-xs">
+            <p className="text-sm text-parchment-100 leading-relaxed font-display italic">
+              "Thy word have I hid in mine heart, that I might not sin against God."
+            </p>
+            <span className="block font-sans text-brass-200 font-bold mt-2 text-[11px] tracking-wider uppercase">
               — Psalm 119:11 (KJV)
             </span>
-          </p>
+          </div>
         </div>
 
         <div className="space-y-3 pt-6">
+          <IosInstallBanner variant="dark" />
           <button
             onClick={() => setIsAuthOpen(true)}
-            className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black rounded-2xl text-sm uppercase tracking-wider btn-3d shadow-lg"
+            className="w-full py-3.5 btn-brass font-black rounded-xl text-sm uppercase tracking-wider shadow-lg"
           >
             Create Your Account
           </button>
 
           <button
             onClick={() => setIsAuthOpen(true)}
-            className="w-full py-3.5 bg-white/10 hover:bg-white/20 text-white font-extrabold rounded-2xl text-sm border border-white/20 transition"
+            className="w-full py-3.5 bg-white/10 hover:bg-white/15 text-parchment-50 font-bold rounded-xl text-sm border border-parchment-200/25 transition"
           >
             I Already Have An Account
           </button>
 
           <button
             onClick={() => {
-              // Quick guest start: registers local profile without forcing input
-              api.login('Soulwinner', 'guest123').then(res => {
-                setUser(res.user);
-              });
+              const guestUser = api.loginAsGuest();
+              if (guestUser) setUser(guestUser);
             }}
-            className="w-full py-2 text-slate-400 hover:text-white text-xs font-semibold"
+            className="w-full py-2 text-sanctuary-200 hover:text-parchment-50 text-xs font-semibold"
           >
             Continue as Guest &rarr;
           </button>
         </div>
 
-        {/* Auth Modal */}
         <AuthModal
           isOpen={isAuthOpen}
           onClose={() => setIsAuthOpen(false)}
@@ -311,33 +330,66 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#faf7ef] flex flex-col font-sans">
-      {/* Top Navbar */}
+    <div className="min-h-screen bg-[#F6F1E6] flex flex-col font-sans text-ink-900">
       <Navbar
         user={user}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onOpenAuth={() => setIsAuthOpen(true)}
         onOpenNotifications={() => setIsNotificationsOpen(true)}
+        onOpenStreakShop={() => setIsStreakShopOpen(true)}
         pendingNotificationCount={incomingChallenges.length + readyChallenges.length + declinedNotices.length}
       />
 
-      {/* Floating Incoming Challenge / Ready / Declined Pull Notification Toast */}
+      {/* iPhone / iPad Safari "Add to Home Screen" Install Banner */}
+      <div className="max-w-xl mx-auto w-full px-4 pt-3 empty:hidden">
+        <IosInstallBanner variant="light" />
+      </div>
+
+      {/* Streak Expired Recovery Banner (Spend 100 Coins to Restore Streak) */}
+      {user && (user.lost_streak || 0) > 0 && (user.streak || 0) === 0 && (
+        <div className="max-w-xl mx-auto w-full px-4 pt-3">
+          <div className="p-3 bg-brass-50 border border-brass-400 rounded-xl shadow-sm flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-wax-600 text-parchment-50 flex items-center justify-center shrink-0">
+                <Flame className="w-5 h-5 fill-current" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-black text-ink-900 leading-tight">
+                  Restore your {user.lost_streak}-day streak
+                </p>
+                <p className="text-[11px] text-ink-600 leading-tight mt-0.5">
+                  Spend {STREAK_KEEP_COST} Coins to bring your streak back.
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => setIsStreakShopOpen(true)}
+              className="px-3 py-2 btn-brass font-black text-xs rounded-lg shrink-0 flex items-center gap-1"
+            >
+              <Coins className="w-3.5 h-3.5" />
+              <span>{STREAK_KEEP_COST}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Challenge Notification Toast */}
       {inviteToast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-11/12 max-w-md bg-slate-900 text-white p-3.5 rounded-2xl shadow-2xl border-2 border-yellow-400 flex items-center justify-between gap-3 animate-in slide-in-from-top-4">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-11/12 max-w-md bg-sanctuary-900 text-parchment-50 p-3.5 rounded-xl shadow-2xl border border-brass-400 flex items-center justify-between gap-3 animate-in slide-in-from-top-4">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className={`w-9 h-9 rounded-xl flex items-center justify-center text-sm font-black shrink-0 ${
-              inviteToast.type === 'ready' 
-                ? 'bg-emerald-400 text-slate-950 animate-pulse' 
+            <div className={`w-9 h-9 rounded-lg flex items-center justify-center text-sm font-black shrink-0 ${
+              inviteToast.type === 'ready'
+                ? 'bg-brass-400 text-ink-900 animate-pulse'
                 : inviteToast.type === 'declined'
-                ? 'bg-rose-500 text-white'
-                : 'bg-yellow-400 text-slate-950'
+                ? 'bg-wax-600 text-white'
+                : 'bg-brass-400 text-ink-900'
             }`}>
               {inviteToast.type === 'ready' ? '⚡' : inviteToast.type === 'declined' ? '✕' : '⚔️'}
             </div>
             <div className="min-w-0">
               <p className="text-xs font-black leading-tight truncate">{inviteToast.title}</p>
-              <p className="text-[10px] text-slate-300 truncate">{inviteToast.message}</p>
+              <p className="text-[10px] text-sanctuary-200 truncate">{inviteToast.message}</p>
             </div>
           </div>
 
@@ -346,13 +398,13 @@ export default function App() {
               <>
                 <button
                   onClick={() => handleAcceptInvite(inviteToast.challenge)}
-                  className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-sm transition active:scale-95"
+                  className="px-3 py-1.5 bg-brass-400 hover:bg-brass-500 text-ink-900 font-black text-xs rounded-lg shadow-sm transition active:scale-95"
                 >
                   Accept
                 </button>
                 <button
                   onClick={() => handleDeclineInvite(inviteToast.id)}
-                  className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl"
+                  className="px-2 py-1.5 bg-sanctuary-800 hover:bg-sanctuary-700 text-parchment-200 font-bold text-xs rounded-lg"
                 >
                   Decline
                 </button>
@@ -362,7 +414,7 @@ export default function App() {
             {inviteToast.type === 'ready' && (
               <button
                 onClick={() => handlePlayReadyDuel(inviteToast.challenge)}
-                className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-sm transition active:scale-95 flex items-center gap-1"
+                className="px-3 py-1.5 bg-brass-400 hover:bg-brass-500 text-ink-900 font-black text-xs rounded-lg shadow-sm transition active:scale-95"
               >
                 Play Now
               </button>
@@ -371,15 +423,15 @@ export default function App() {
             {inviteToast.type === 'declined' && (
               <button
                 onClick={handleOpenDuelTab}
-                className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-slate-950 font-black text-xs rounded-xl shadow-sm"
+                className="px-3 py-1.5 bg-brass-400 hover:bg-brass-500 text-ink-900 font-black text-xs rounded-lg shadow-sm"
               >
-                Duel Tab
+                Friends Tab
               </button>
             )}
 
             <button
               onClick={() => setInviteToast(null)}
-              className="p-1.5 text-slate-400 hover:text-white text-xs"
+              className="p-1.5 text-sanctuary-200 hover:text-white text-xs"
             >
               ✕
             </button>
@@ -387,7 +439,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Tab Content */}
+      {/* Main Content */}
       <main className="flex-1 max-w-xl mx-auto w-full px-4 pt-4">
         {activeTab === 'journey' && (
           <JourneyView
@@ -428,18 +480,17 @@ export default function App() {
             onLogout={handleLogout}
             onOpenAuth={() => setIsAuthOpen(true)}
             onStartDuelLesson={handleStartDuelLesson}
+            onOpenStreakShop={() => setIsStreakShopOpen(true)}
           />
         )}
       </main>
 
-      {/* Duolingo Style Bottom Navigation */}
       <BottomNav
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         weakCount={weakCount}
       />
 
-      {/* Active Challenge / Lesson Runner Overlay */}
       {activeLesson && (
         <LessonEngine
           lesson={activeLesson}
@@ -452,7 +503,6 @@ export default function App() {
         />
       )}
 
-      {/* Notifications Modal */}
       <NotificationsModal
         isOpen={isNotificationsOpen}
         onClose={() => setIsNotificationsOpen(false)}
@@ -466,11 +516,20 @@ export default function App() {
         onOpenDuelTab={handleOpenDuelTab}
       />
 
-      {/* Login & Register Modal */}
       <AuthModal
         isOpen={isAuthOpen}
         onClose={() => setIsAuthOpen(false)}
         onAuthSuccess={handleAuthSuccess}
+      />
+
+      {/* Streak Freeze & Coins Treasury Modal (100 Coins) */}
+      <StreakShopModal
+        isOpen={isStreakShopOpen}
+        onClose={() => setIsStreakShopOpen(false)}
+        user={user}
+        onUserUpdated={(updatedUser) => {
+          setUser(updatedUser);
+        }}
       />
     </div>
   );

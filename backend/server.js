@@ -95,16 +95,13 @@ app.post('/api/auth/register', async (req, res) => {
       { expiresIn: '365d' } // Long-lived token so user doesn't need to sign in every day
     );
 
+    const stats = db.computeUserStats(newUser);
     res.status(201).json({
       message: 'Account created successfully',
       token,
       user: {
-        id: newUser.id,
-        username: newUser.username,
-        contact: newUser.contact,
-        streak: newUser.streak,
-        gems: newUser.gems,
-        xp: newUser.xp
+        ...stats,
+        contact: newUser.contact
       }
     });
   } catch (err) {
@@ -132,41 +129,22 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
-    // Check streak continuation
-    const today = new Date().toISOString().split('T')[0];
-    if (user.last_active_date !== today) {
-      const lastActive = user.last_active_date ? new Date(user.last_active_date) : null;
-      const now = new Date(today);
-      if (lastActive) {
-        const diffDays = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
-        if (diffDays === 1) {
-          user.streak = (user.streak || 0) + 1;
-        } else if (diffDays > 1) {
-          user.streak = 1; // Streak reset if missed more than 1 day
-        }
-      } else {
-        user.streak = 1;
-      }
-      user.last_active_date = today;
-      db.updateUser(user.id, { streak: user.streak, last_active_date: today });
-    }
+    // Sync streak expiration without artificially incrementing on login alone
+    const syncedUser = db.syncUserStreak(user.id, req.body.localDate) || user;
 
     const token = jwt.sign(
-      { id: user.id, username: user.username },
+      { id: syncedUser.id, username: syncedUser.username },
       JWT_SECRET,
       { expiresIn: '365d' }
     );
 
+    const stats = db.computeUserStats(syncedUser);
     res.json({
       message: 'Login successful',
       token,
       user: {
-        id: user.id,
-        username: user.username,
-        contact: user.contact,
-        streak: user.streak,
-        gems: user.gems,
-        xp: user.xp
+        ...stats,
+        contact: syncedUser.contact
       }
     });
   } catch (err) {
@@ -241,37 +219,55 @@ app.post('/api/auth/reset-password', async (req, res) => {
 
 // Current User Me (Persistent login verify)
 app.get('/api/auth/me', authenticateToken, (req, res) => {
-  const user = db.findUserById(req.user.id);
+  const user = db.syncUserStreak(req.user.id, req.query.localDate);
   if (!user) {
     return res.status(404).json({ error: 'User not found' });
   }
 
-  // Update streak if needed
-  const today = new Date().toISOString().split('T')[0];
-  if (user.last_active_date !== today) {
-    const lastActive = user.last_active_date ? new Date(user.last_active_date) : null;
-    const now = new Date(today);
-    if (lastActive) {
-      const diffDays = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
-      if (diffDays === 1) {
-        user.streak = (user.streak || 0) + 1;
-      } else if (diffDays > 1) {
-        user.streak = 1;
-      }
-    } else {
-      user.streak = 1;
-    }
-    user.last_active_date = today;
-    db.updateUser(user.id, { streak: user.streak, last_active_date: today });
-  }
-
+  const stats = db.computeUserStats(user);
   res.json({
-    id: user.id,
-    username: user.username,
-    contact: user.contact,
-    streak: user.streak,
-    gems: user.gems,
-    xp: user.xp
+    ...stats,
+    contact: user.contact
+  });
+});
+
+// ------------------- STREAK PROTECTION (100 COINS) -------------------
+
+app.post('/api/streak/repair', authenticateToken, (req, res) => {
+  const { localDate } = req.body || {};
+  const result = db.repairUserStreak(req.user.id, localDate);
+  if (result.error) {
+    return res.status(400).json({ error: result.error });
+  }
+  const u = db.computeUserStats(result.user);
+  res.json({
+    message: `Your ${u.streak}-day streak has been restored!`,
+    user: u
+  });
+});
+
+app.post('/api/streak/buy-freeze', authenticateToken, (req, res) => {
+  const result = db.buyStreakFreeze(req.user.id);
+  if (result.error) {
+    return res.status(400).json({ error: result.error });
+  }
+  const u = db.computeUserStats(result.user);
+  res.json({
+    message: 'Streak Freeze equipped! Your streak is protected if you miss a day.',
+    user: u
+  });
+});
+
+app.post('/api/streak/dismiss-lost', authenticateToken, (req, res) => {
+  const raw = db.dismissLostStreak(req.user.id);
+  if (!raw) return res.status(404).json({ error: 'User not found' });
+  const u = db.computeUserStats(raw);
+  res.json({
+    user: {
+      ...u,
+      lost_streak: 0,
+      lost_streak_date: null
+    }
   });
 });
 
@@ -289,10 +285,11 @@ app.get('/api/users/search', optionalAuth, (req, res) => {
 // Public Profile by Username (Duolingo style stats)
 app.get('/api/users/profile/:username', optionalAuth, (req, res) => {
   const { username } = req.params;
-  const user = db.findUserByUsername(username);
-  if (!user) {
+  const foundUser = db.findUserByUsername(username);
+  if (!foundUser) {
     return res.status(404).json({ error: 'User not found' });
   }
+  const user = db.syncUserStreak(foundUser.id, req.query.localDate) || foundUser;
 
   const progress = db.getUserProgress(user.id);
   const completedLessons = db.getUserCompletedLessons(user.id);
@@ -312,16 +309,14 @@ app.get('/api/users/profile/:username', optionalAuth, (req, res) => {
     { id: 'streak-3', name: 'Faithful Witness', icon: 'Flame', earned: user.streak >= 3, desc: '3-Day Daily Memory Streak' },
     { id: 'streak-7', name: 'Unwavering Heart', icon: 'Zap', earned: user.streak >= 7, desc: '7-Day Daily Memory Streak' },
     { id: 'romans-road', name: 'Soulwinner', icon: 'Cross', earned: completedLessons.some(c => c.lesson_id.startsWith('lesson-1')), desc: 'Completed the Romans Road' },
-    { id: 'deity-master', name: 'Defender of the Deity', icon: 'Shield', earned: completedLessons.some(c => c.lesson_id.startsWith('lesson-3')), desc: 'Completed Deity of Christ' },
+    { id: 'deity-master', name: 'Defender of the Deity', icon: 'Shield', earned: completedLessons.some(c => c.lesson_id.startsWith('lesson-5') || c.lesson_id.startsWith('lesson-6') || c.lesson_id.startsWith('lesson-3')), desc: 'Completed Deity of Christ' },
     { id: 'verse-10', name: 'Sword Drill Novice', icon: 'Sword', earned: totalVersesPracticed >= 10, desc: 'Learned 10 or more KJV verses' }
   ];
 
+  const stats = db.computeUserStats(user);
+
   res.json({
-    id: user.id,
-    username: user.username,
-    streak: user.streak || 0,
-    xp: user.xp || 0,
-    gems: user.gems || 0,
+    ...stats,
     memberSince: user.created_at,
     totalVersesPracticed,
     masteredVerses,
@@ -361,6 +356,12 @@ app.post('/api/friends/add', authenticateToken, (req, res) => {
 app.get('/api/friends', authenticateToken, (req, res) => {
   const friends = db.getFriends(req.user.id);
   res.json(friends);
+});
+
+// Friends Leaderboard & Multi-Stat Comparison (includes current user + friends)
+app.get('/api/friends/leaderboard', authenticateToken, (req, res) => {
+  const leaderboard = db.getFriendsLeaderboard(req.user.id);
+  res.json(leaderboard);
 });
 
 // Create 1v1 Challenge
@@ -453,7 +454,7 @@ app.post('/api/challenges/:id/respond', optionalAuth, (req, res) => {
 // Submit challenge score
 app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
   const challengeId = parseInt(req.params.id);
-  const { score, timeSeconds, username } = req.body;
+  const { score, timeSeconds, username, localDate } = req.body;
 
   if (typeof score !== 'number') {
     return res.status(400).json({ error: 'Numeric score is required' });
@@ -461,7 +462,7 @@ app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
 
   const userId = req.user ? req.user.id : null;
   const uname = username || (req.user ? req.user.username : '');
-  const updated = db.updateChallengeScore(challengeId, userId, uname, score, timeSeconds);
+  const updated = db.updateChallengeScore(challengeId, userId, uname, score, timeSeconds, localDate);
   if (!updated) {
     return res.status(404).json({ error: 'Challenge not found' });
   }
@@ -536,41 +537,58 @@ app.get('/api/curriculum', optionalAuth, (req, res) => {
 
 // Record completed lesson
 app.post('/api/lessons/complete', authenticateToken, (req, res) => {
-  const { lessonId, score, verseResults } = req.body;
+  const {
+    lessonId,
+    score,
+    verseResults,
+    localDate,
+    elapsedSeconds,
+    isUnitCompletion,
+    isSectionFinal,
+    wasAlreadyCompleted,
+    isFirstLessonOfDay
+  } = req.body;
 
   if (!lessonId || typeof score !== 'number') {
     return res.status(400).json({ error: 'Lesson ID and score are required' });
   }
 
-  const result = db.recordCompletedLesson(req.user.id, lessonId, score);
+  const result = db.recordCompletedLesson(req.user.id, lessonId, score, localDate, {
+    elapsedSeconds,
+    isUnitCompletion: !!isUnitCompletion,
+    isSectionFinal: !!(isSectionFinal || isUnitCompletion),
+    wasAlreadyCompleted: typeof wasAlreadyCompleted === 'boolean' ? wasAlreadyCompleted : undefined,
+    isFirstLessonOfDay: typeof isFirstLessonOfDay === 'boolean' ? isFirstLessonOfDay : undefined
+  });
 
   // Record individual verse results if provided
   if (Array.isArray(verseResults)) {
     for (const vr of verseResults) {
       if (vr.verseId) {
-        db.recordVerseResult(req.user.id, vr.verseId, !!vr.isCorrect);
+        db.recordVerseResult(req.user.id, vr.verseId, !!vr.isCorrect, localDate);
       }
     }
   }
 
   res.json({
-    message: 'Lesson completed successfully! XP and Gems awarded.',
-    user: {
-      streak: result.user.streak,
-      xp: result.user.xp,
-      gems: result.user.gems
-    }
+    message: 'Lesson completed successfully! XP and Coins awarded.',
+    reward: result.reward,
+    xpBefore: result.xpBefore,
+    xpAfter: result.xpAfter,
+    coinsBefore: result.coinsBefore,
+    coinsAfter: result.coinsAfter,
+    user: result.user
   });
 });
 
 // Record individual verse practice result (for review deck or quick practice)
 app.post('/api/progress/verse-result', authenticateToken, (req, res) => {
-  const { verseId, isCorrect } = req.body;
+  const { verseId, isCorrect, localDate } = req.body;
   if (!verseId) {
     return res.status(400).json({ error: 'Verse ID is required' });
   }
 
-  const record = db.recordVerseResult(req.user.id, verseId, isCorrect);
+  const record = db.recordVerseResult(req.user.id, verseId, isCorrect, localDate);
   res.json({ message: 'Verse progress updated', record });
 });
 
@@ -627,7 +645,7 @@ app.post('/api/responses/submit', authenticateToken, (req, res) => {
   );
 
   res.status(201).json({
-    message: 'Scripture response submitted successfully! 15 Gems & 30 XP awarded!',
+    message: 'Scripture response submitted successfully! +30 XP & +5 Coins awarded!',
     submission
   });
 });

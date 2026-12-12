@@ -155,18 +155,18 @@ export default function ResponseView({ user, onOpenAuth }) {
     <div className="space-y-5 pt-8 sm:pt-2 pb-24 max-w-md mx-auto">
       {/* Progress & Header */}
       <div className="space-y-2">
-        <div className="flex items-center justify-between text-xs font-bold text-slate-500">
-          <span className="flex items-center gap-1.5 text-blue-700 font-extrabold uppercase tracking-wider">
-            <MessageSquareQuote className="w-4 h-4" /> What's Your Response?
-          </span>
-          <span>Scenario {currentIndex + 1} of {questions.length}</span>
-        </div>
-        <div className="w-full bg-slate-200 h-2.5 rounded-full overflow-hidden">
-          <div
-            className="bg-emerald-500 h-full transition-all duration-300 rounded-full"
-            style={{ width: `${progressPercent}%` }}
-          />
-        </div>
+          <div className="flex items-center justify-between text-xs font-bold text-ink-600">
+            <span className="flex items-center gap-1.5 text-sanctuary-700 font-extrabold uppercase tracking-wider">
+              <MessageSquareQuote className="w-4 h-4" /> What's Your Response?
+            </span>
+            <span>Scenario {currentIndex + 1} of {questions.length}</span>
+          </div>
+          <div className="w-full bg-parchment-200 h-2 rounded-full overflow-hidden">
+            <div
+              className="bg-sanctuary-700 h-full transition-all duration-300 rounded-full"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
       </div>
 
       {/* Inquirer Question Card */}
@@ -283,8 +283,8 @@ export default function ResponseView({ user, onOpenAuth }) {
             </h3>
 
             {subSuccess ? (
-              <div className="p-4 bg-emerald-50 text-emerald-800 rounded-2xl text-center font-bold text-sm">
-                Amen! Scripture suggested and 15 Gems awarded!
+              <div className="p-4 bg-sanctuary-50 text-sanctuary-900 border border-sanctuary-200 rounded-xl text-center font-bold text-sm">
+                Amen! Scripture suggested — +30 XP &amp; +5 Coins awarded!
               </div>
             ) : (
               <form onSubmit={handleSubmitNewVerse} className="space-y-3">

@@ -1,18 +1,48 @@
 import React, { useState, useEffect } from 'react';
-import { X, ArrowRight, Check, AlertCircle, Sparkles, RefreshCw, Trophy, Flame, Gem, BookOpen, Play } from 'lucide-react';
+import { X, ArrowRight, Check, AlertCircle, Sparkles, RefreshCw, Trophy, Flame, Coins, BookOpen, Play } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { sound } from '../utils/sound';
 import { api } from '../api';
+import { calculateLessonRewards } from '../utils/rewards';
+import LessonRewardScreen from './LessonRewardScreen';
+import {
+  shuffleArray,
+  tokenizeVerseText,
+  getVerseChunk,
+  computeFrozenIndices,
+  buildSegments,
+  buildWordBankTiles,
+  analyzeWordScrambleError,
+  analyzeRecitationError,
+  MIN_FREEZE_RUN
+} from '../utils/wordFreeze';
+
+const CHUNK_MODE_LABELS = {
+  first_third: 'First Part',
+  second_third: 'Middle Part',
+  last_third: 'Last Part',
+  first_half: 'First Half',
+  second_half: 'Second Half',
+  full: 'Entire Verse'
+};
 
 export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClose, customVerses = null }) {
   const [stage, setStage] = useState('preview'); // 'preview' | 'quiz' | 'completed'
   const [questions, setQuestions] = useState([]);
+  const [baseQuestions, setBaseQuestions] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [selectedAnswer, setSelectedAnswer] = useState(null);
 
-  // Duolingo fixed-bank word scramble state
+  // Duolingo fixed-bank word-by-word fill-in-the-phrase / verse assembly state
   const [scrambleBank, setScrambleBank] = useState([]);
-  const [scrambleSelected, setScrambleSelected] = useState([]);
+  const [scrambleSegments, setScrambleSegments] = useState([]);
+  const [gapSelections, setGapSelections] = useState({});
+  const [activeGapId, setActiveGapId] = useState(null);
+  const [slotSelections, setSlotSelections] = useState({});
+  const [activeSlotId, setActiveSlotId] = useState(null);
+  const [lastFreezeSummary, setLastFreezeSummary] = useState(null);
+  const [wrongTileIds, setWrongTileIds] = useState([]);
+  const [errorDetails, setErrorDetails] = useState(null);
 
   // Verse ordering challenge state
   const [orderBank, setOrderBank] = useState([]);
@@ -25,28 +55,11 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   const [startTime, setStartTime] = useState(null);
   const [finalElapsedSec, setFinalElapsedSec] = useState(null);
   const [finalDuelStats, setFinalDuelStats] = useState(null);
+  const [completedStreak, setCompletedStreak] = useState(null);
+  const [dailyCompletionSummary, setDailyCompletionSummary] = useState(null);
+  const [rewardData, setRewardData] = useState(null);
 
   const rawVerses = customVerses || (lesson ? lesson.verses : []);
-  const chunkMode = lesson ? lesson.chunkMode || 'full' : 'full';
-
-  // Fisher-Yates shuffle that guarantees rearrangement when array length >= 2
-  function shuffleArray(arr) {
-    if (!arr || arr.length <= 1) return arr ? [...arr] : [];
-    const result = [...arr];
-    for (let i = result.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      const temp = result[i];
-      result[i] = result[j];
-      result[j] = temp;
-    }
-    // Guarantee it is not in original order if length >= 2
-    if (result.length >= 2 && result.every((item, idx) => item === arr[idx])) {
-      const tmp = result[0];
-      result[0] = result[1];
-      result[1] = tmp;
-    }
-    return result;
-  }
 
   // Check if verses are consecutive in the same chapter (verse by verse "one by one")
   function areVersesConsecutive(verses) {
@@ -60,46 +73,6 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       if (curr.verseNumber !== prev.verseNumber + 1) return false;
     }
     return true;
-  }
-
-  function getVerseChunk(cleanWords, mode) {
-    const len = cleanWords.length;
-    if (len <= 5 || mode === 'full') {
-      return {
-        targetWords: cleanWords,
-        prefixText: '',
-        suffixText: ''
-      };
-    }
-
-    const oneThird = Math.max(2, Math.floor(len / 3));
-    const twoThirds = Math.max(oneThird + 2, Math.floor((len * 2) / 3));
-
-    if (mode === 'first_third') {
-      return {
-        targetWords: cleanWords.slice(0, oneThird),
-        prefixText: '',
-        suffixText: '... ' + cleanWords.slice(oneThird).join(' ')
-      };
-    } else if (mode === 'second_third') {
-      return {
-        targetWords: cleanWords.slice(oneThird, twoThirds),
-        prefixText: cleanWords.slice(0, oneThird).join(' ') + ' ...',
-        suffixText: '... ' + cleanWords.slice(twoThirds).join(' ')
-      };
-    } else if (mode === 'last_third') {
-      return {
-        targetWords: cleanWords.slice(twoThirds),
-        prefixText: cleanWords.slice(0, twoThirds).join(' ') + ' ...',
-        suffixText: ''
-      };
-    }
-
-    return {
-      targetWords: cleanWords,
-      prefixText: '',
-      suffixText: ''
-    };
   }
 
   function generateReferenceDistractors(correctRef) {
@@ -156,6 +129,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         verse,
         prompt: `Fill in the missing words from ${verse.reference}:`,
         blankText: words.map((w, i) => i === 0 ? '___________' : w).join(' '),
+        verseWords: words,
+        targetIdx: 0,
         correctAnswer: target,
         options: shuffleArray([target, 'God', 'grace', 'faith'])
       };
@@ -181,72 +156,96 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       verse,
       prompt: `Fill in the missing word from ${verse.reference}:`,
       blankText: cleanWords.join(' '),
+      verseWords: words,
+      targetIdx,
       correctAnswer: targetWord,
       options: shuffleArray([targetWord, ...distractors])
     };
   }
 
-  function makePhraseComplete(verse, pool = []) {
+  function makePhraseComplete(verse, pool = [], chunkSetting = 'second_half') {
     if (!verse) return null;
-    const rawWords = verse.text.replace(/[\u201C\u201D"]/g, '').split(' ');
-    if (rawWords.length < 5) return makeFillBlank(verse, 'middle');
+    const chunkData = getVerseChunk(verse.text, chunkSetting);
+    if (chunkData.targetWords.length < 2) return makeFillBlank(verse, 'middle');
 
-    const mid = Math.floor(rawWords.length / 2);
-    const prefix = rawWords.slice(0, mid).join(' ');
-    const suffix = rawWords.slice(mid).join(' ');
-
-    const otherSuffixes = pool
+    const targetPhrase = chunkData.targetWords.join(' ');
+    const otherPhrases = pool
       .filter(v => v.reference !== verse.reference)
-      .map(v => {
-        const w = v.text.split(' ');
-        return w.slice(Math.floor(w.length / 2)).join(' ');
-      });
-    const fallbackClauses = [
-      "that ye might believe on the name of the Son of God.",
-      "and walk in love, as Christ also hath loved us.",
-      "according to the glorious gospel of the blessed God."
-    ];
-    const distractors = shuffleArray([...otherSuffixes, ...fallbackClauses].filter(s => s !== suffix)).slice(0, 2);
+      .map(v => getVerseChunk(v.text, chunkSetting).targetWords.join(' '))
+      .filter(p => p && p.toLowerCase() !== targetPhrase.toLowerCase());
 
+    const fallbackClauses = [
+      "that ye might believe on the name of the Son of God",
+      "and walk in love as Christ also hath loved us",
+      "according to the glorious gospel of the blessed God",
+      "for the wages of sin is death but the gift of God"
+    ].filter(p => p.toLowerCase() !== targetPhrase.toLowerCase());
+
+    const distractors = shuffleArray(Array.from(new Set([...otherPhrases, ...fallbackClauses]))).slice(0, 2);
+
+    const partLabel = CHUNK_MODE_LABELS[chunkData.chunkMode] || 'Phrase';
     return {
       type: 'clause_complete',
       verse,
-      prompt: `Fill in the blank phrase (not the entire verse):`,
-      clausePrefix: prefix,
-      correctAnswer: suffix,
-      options: shuffleArray([suffix, ...distractors])
+      chunkMode: chunkData.chunkMode,
+      prompt: `Fill in the missing ${partLabel.toLowerCase()} of ${verse.reference}:`,
+      clausePrefix: chunkData.prefixText,
+      clauseSuffix: chunkData.suffixText,
+      correctAnswer: targetPhrase,
+      options: shuffleArray([targetPhrase, ...distractors])
     };
   }
 
   function makeWordScramble(verse, chunkSetting = 'first_third') {
     if (!verse) return null;
-    const rawWords = verse.text.replace(/[\u201C\u201D"]/g, '').split(' ');
-    const cleanWords = rawWords.map(w => w.replace(/[.,;:!?—()]/g, '').trim()).filter(Boolean);
-    const chunkData = getVerseChunk(cleanWords, chunkSetting);
+    const chunkData = getVerseChunk(verse.text, chunkSetting);
 
-    let promptText = `Arrange the words for this phrase (${verse.reference}):`;
-    if (chunkSetting === 'first_third') promptText = `Arrange the OPENING phrase of ${verse.reference}:`;
-    else if (chunkSetting === 'second_third') promptText = `Arrange the MIDDLE phrase of ${verse.reference}:`;
-    else if (chunkSetting === 'last_third') promptText = `Arrange the CLOSING phrase of ${verse.reference}:`;
-    else if (chunkSetting === 'full') promptText = `Assemble the complete verse for ${verse.reference}:`;
+    let promptText = `Put the words in order to fill in this phrase (${verse.reference}):`;
+    if (chunkData.chunkMode === 'first_third') {
+      promptText = `Fill in the FIRST PART of ${verse.reference} word by word:`;
+    } else if (chunkData.chunkMode === 'second_third') {
+      promptText = `Fill in the MIDDLE PART of ${verse.reference} word by word:`;
+    } else if (chunkData.chunkMode === 'last_third') {
+      promptText = `Fill in the LAST PART of ${verse.reference} word by word:`;
+    } else if (chunkData.chunkMode === 'first_half') {
+      promptText = `Fill in the FIRST HALF of ${verse.reference} word by word:`;
+    } else if (chunkData.chunkMode === 'second_half') {
+      promptText = `Fill in the SECOND HALF of ${verse.reference} word by word:`;
+    } else if (chunkData.chunkMode === 'full') {
+      promptText = `Put the ENTIRE VERSE in order for ${verse.reference}:`;
+    }
 
     return {
       type: 'word_scramble',
       verse,
+      chunkMode: chunkData.chunkMode,
       prompt: promptText,
       cleanWords: chunkData.targetWords,
       prefixText: chunkData.prefixText,
-      suffixText: chunkData.suffixText
+      suffixText: chunkData.suffixText,
+      frozenIndices: [],
+      retryAttempt: 0
     };
   }
 
   function makeRecitation(verse) {
     if (!verse) return null;
+    const pairs = tokenizeVerseText(verse.text);
+    const recitationWords = pairs
+      .map((p) => {
+        const alpha = p.clean.replace(/[^a-zA-Z]/g, '');
+        return alpha ? { raw: p.raw, clean: p.clean, letter: alpha[0].toLowerCase() } : null;
+      })
+      .filter(Boolean);
+    const firstLetters = recitationWords.map((w) => w.letter).join('');
+
     return {
       type: 'full_recitation',
       verse,
       prompt: `Recite ${verse.reference} from memory (First-letter typing):`,
-      firstLetters: verse.text.split(' ').map(w => w.replace(/[^a-zA-Z]/g, '')[0]?.toLowerCase()).filter(Boolean).join('')
+      recitationWords,
+      firstLetters,
+      retryAttempt: 0
     };
   }
 
@@ -267,7 +266,10 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     };
   }
 
-  // Generate exercises for this lesson (5 to 8 questions, distinct game order per lesson)
+  // Generate exercises for this lesson (2-4 verses per unit, 8 progressive lessons)
+  // Lessons 1-3: Thirds (first_third -> second_third -> last_third)
+  // Lessons 4-6: Halves (first_half -> second_half -> mixed halves)
+  // Lessons 7-8: Entire verse (full word assembly, full recitation, & 80% Unit Exam)
   useEffect(() => {
     if (!rawVerses || rawVerses.length === 0) return;
 
@@ -275,180 +277,180 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     const isExam = !!(lesson?.isUnitReview || lesson?.isExam);
     const verses = rawVerses;
     const pool = rawVerses;
-
-    const v0 = verses[0];
-    const v1 = verses[1] || v0;
-    const v2 = verses[2] || v0;
-    const v3 = verses[3] || v1;
-    const v4 = verses[4] || v2;
-    const v5 = verses[5] || v3;
+    const n = verses.length;
+    const v = (i) => verses[i % n];
+    const consecutive = areVersesConsecutive(verses);
 
     let drillList = [];
 
-    if (isExam) {
-      // UNIT EXAM: Exactly 8 comprehensive questions across all unit verses
+    if (mode === 'duel') {
       drillList = [
-        makeRefMatch(v0, pool),
-        makeReverseRef(v1, pool),
-        makeFillBlank(v2, 'middle'),
-        makePhraseComplete(v3, pool),
-        makeWordScramble(v0, 'full'),
-        (areVersesConsecutive(verses) && verses.length >= 3)
-          ? makeVerseOrder(verses.slice(0, Math.min(3, verses.length)))
-          : makeWordScramble(v1, 'full'),
-        makeRecitation(v2),
-        makeRecitation(v3)
+        makeRefMatch(v(0), pool),
+        makeReverseRef(v(1), pool),
+        makeFillBlank(v(0), 'middle'),
+        makePhraseComplete(v(1), pool, 'second_half'),
+        makeWordScramble(v(0), 'first_half'),
+        makeWordScramble(v(1), 'second_half')
+      ];
+    } else if (isExam) {
+      // LESSON 8: UNIT GATEKEEPER EXAM (Entire verses across all 2-4 unit verses, 80% to pass)
+      drillList = [
+        makeRefMatch(v(0), pool),
+        makeWordScramble(v(0), 'full'),
+        makeWordScramble(v(1), 'full'),
+        consecutive ? makeVerseOrder(verses) : makeReverseRef(v(1), pool),
+        n >= 3 ? makeWordScramble(v(2), 'full') : makeFillBlank(v(0), 'middle'),
+        n >= 4 ? makeWordScramble(v(3), 'full') : makePhraseComplete(v(1), pool, 'second_half'),
+        makeRecitation(v(0)),
+        makeRecitation(v(n >= 2 ? 1 : 0))
       ];
     } else {
-      // 7 Progressive Lessons with distinct game sequences (5 to 7 questions each)
-      switch (lessonIdx % 7) {
+      switch (lessonIdx) {
         case 1:
-          // Lesson 1: Discovery & Recognition (Reverse Ref, Fill Word, Where Found, Phrase Complete, Scramble Open, Fill Word)
+          // Lesson 1: First Part (first_third) word-by-word + recognition & phrase fill-in
           drillList = [
-            makeReverseRef(v0, pool),
-            makeFillBlank(v0, 'middle'),
-            makeRefMatch(v1, pool),
-            makePhraseComplete(v0, pool),
-            makeWordScramble(v1, 'first_third'),
-            makeFillBlank(v1, 'end')
+            makeReverseRef(v(0), pool),
+            makeWordScramble(v(0), 'first_third'),
+            makeFillBlank(v(1), 'start'),
+            makeWordScramble(v(1), 'first_third'),
+            makePhraseComplete(v(2), pool, 'first_third'),
+            n >= 3 ? makeWordScramble(v(2), 'first_third') : makeRefMatch(v(0), pool),
+            n >= 4 ? makeWordScramble(v(3), 'first_third') : makeRefMatch(v(1), pool)
           ];
           break;
 
         case 2:
-          // Lesson 2: Phrases & Middle Clauses (Word Scramble Mid, Phrase Complete, Where Found, Scramble Mid, Fill Word, Reverse Ref)
+          // Lesson 2: Middle Part (second_third) word-by-word + phrase completion
           drillList = [
-            makeWordScramble(v0, 'second_third'),
-            makePhraseComplete(v1, pool),
-            makeRefMatch(v0, pool),
-            makeWordScramble(v1, 'second_third'),
-            makeFillBlank(v0, 'start'),
-            makeReverseRef(v1, pool)
+            makeRefMatch(v(0), pool),
+            makeWordScramble(v(0), 'second_third'),
+            makePhraseComplete(v(1), pool, 'second_third'),
+            makeWordScramble(v(1), 'second_third'),
+            makeFillBlank(v(2), 'middle'),
+            n >= 3 ? makeWordScramble(v(2), 'second_third') : makeReverseRef(v(1), pool),
+            n >= 4 ? makeWordScramble(v(3), 'second_third') : makeFillBlank(v(0), 'middle')
           ];
           break;
 
         case 3:
-          // Lesson 3: Next Verses Intro + Spaced Review (Where Found, Fill Word, Phrase Complete, Spaced Reverse, Scramble Open, Spaced Phrase)
+          // Lesson 3: Last Part (last_third) word-by-word — completes 3rd lesson on thirds
           drillList = [
-            makeRefMatch(v2, pool),
-            makeFillBlank(v3, 'middle'),
-            makePhraseComplete(v2, pool),
-            makeReverseRef(v0, pool),
-            makeWordScramble(v3, 'first_third'),
-            makePhraseComplete(v1, pool)
+            makeWordScramble(v(0), 'last_third'),
+            makeReverseRef(v(1), pool),
+            makeWordScramble(v(1), 'last_third'),
+            makeFillBlank(v(0), 'end'),
+            makePhraseComplete(v(2), pool, 'last_third'),
+            n >= 3 ? makeWordScramble(v(2), 'last_third') : makeWordScramble(v(0), 'first_third'),
+            n >= 4 ? makeWordScramble(v(3), 'last_third') : makeRefMatch(v(1), pool)
           ];
           break;
 
         case 4:
-          // Lesson 4: Cross-Passage Phrase Mastery (Phrase Complete, Scramble Mid, Reverse Ref, Fill Word, Scramble Last, Where Found)
+          // Lesson 4 (Past Lesson 3): First Half (first_half) word-by-word across all unit verses
           drillList = [
-            makePhraseComplete(v3, pool),
-            makeWordScramble(v2, 'second_third'),
-            makeReverseRef(v2, pool),
-            makeFillBlank(v1, 'start'),
-            makeWordScramble(v0, 'last_third'),
-            makeRefMatch(v3, pool)
+            makeWordScramble(v(0), 'first_half'),
+            makeFillBlank(v(1), 'start'),
+            makeWordScramble(v(1), 'first_half'),
+            makePhraseComplete(v(0), pool, 'first_half'),
+            n >= 3 ? makeWordScramble(v(2), 'first_half') : makeReverseRef(v(0), pool),
+            n >= 4 ? makeWordScramble(v(3), 'first_half') : makeRefMatch(v(1), pool),
+            makePhraseComplete(v(n - 1), pool, 'first_half')
           ];
           break;
 
         case 5:
-          // Lesson 5: Full Verse Debut (Where Found, Phrase Complete, Full Scramble, Recitation, Order/Scramble, Reverse Ref)
+          // Lesson 5: Second Half (second_half) word-by-word across all unit verses
           drillList = [
-            makeRefMatch(v4, pool),
-            makePhraseComplete(v5, pool),
-            makeWordScramble(v0, 'full'),
-            makeRecitation(v1),
-            areVersesConsecutive([v0, v1]) ? makeVerseOrder([v0, v1]) : makeWordScramble(v1, 'full'),
-            makeReverseRef(v4, pool)
+            makeWordScramble(v(0), 'second_half'),
+            makePhraseComplete(v(1), pool, 'second_half'),
+            makeWordScramble(v(1), 'second_half'),
+            consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool),
+            n >= 3 ? makeWordScramble(v(2), 'second_half') : makeFillBlank(v(0), 'end'),
+            n >= 4 ? makeWordScramble(v(3), 'second_half') : makeReverseRef(v(1), pool),
+            makeFillBlank(v(n - 1), 'end')
           ];
           break;
 
         case 6:
-          // Lesson 6: Cumulative Full Assembly (Full Scramble, Recitation, Reverse Ref, Phrase Complete, Full Scramble, Recitation)
+          // Lesson 6: Mixed First Half & Second Half mastery before entire-verse lessons
           drillList = [
-            makeWordScramble(v2, 'full'),
-            makeRecitation(v3),
-            makeReverseRef(v0, pool),
-            makePhraseComplete(v4, pool),
-            makeWordScramble(v3, 'full'),
-            makeRecitation(v0)
+            makeWordScramble(v(0), 'first_half'),
+            makeWordScramble(v(1), 'second_half'),
+            makePhraseComplete(v(0), pool, 'second_half'),
+            n >= 3 ? makeWordScramble(v(2), 'first_half') : makeWordScramble(v(0), 'second_half'),
+            n >= 4 ? makeWordScramble(v(3), 'second_half') : makeWordScramble(v(1), 'first_half'),
+            consecutive ? makeVerseOrder(verses) : makeReverseRef(v(n - 1), pool),
+            n >= 3 ? makeWordScramble(v(2), 'second_half') : makeRefMatch(v(0), pool)
           ];
           break;
 
-        case 0:
+        case 7:
         default:
-          // Lesson 7: Complete Passage Flow & Synthesis
+          // Lesson 7: Entire Verse (full) debut — word-by-word entire verse + recitation
           drillList = [
-            areVersesConsecutive(verses.slice(0, 3))
-              ? makeVerseOrder(verses.slice(0, 3))
-              : makeRefMatch(v0, pool),
-            makeRecitation(v2),
-            makeWordScramble(v4, 'full'),
-            makeRecitation(v4),
-            makeReverseRef(v2, pool),
-            makeWordScramble(v5, 'full')
+            makeWordScramble(v(0), 'full'),
+            makeWordScramble(v(1), 'full'),
+            consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool),
+            n >= 3 ? makeWordScramble(v(2), 'full') : makeRecitation(v(0)),
+            n >= 4 ? makeWordScramble(v(3), 'full') : makeRecitation(v(1)),
+            n >= 3 ? makeRecitation(v(0)) : makeReverseRef(v(1), pool),
+            makeRecitation(v(n - 1))
           ];
           break;
       }
     }
 
-    // Filter out nulls and trim to 5-8 questions max
     const validQuestions = drillList.filter(Boolean).slice(0, 8);
+    setBaseQuestions(validQuestions);
     setQuestions(validQuestions);
     setCurrentIndex(0);
     resetQuestionState(validQuestions[0]);
-  }, [lesson, customVerses]);
+  }, [lesson, customVerses, mode]);
 
   function resetQuestionState(q) {
     setSelectedAnswer(null);
     setIsAnswerChecked(false);
     setIsCorrect(false);
     setFirstLetterInput('');
+    setLastFreezeSummary(null);
+    setWrongTileIds([]);
+    setErrorDetails(null);
 
     if (q && q.type === 'word_scramble') {
       const targetWords = q.cleanWords || [];
-      const lowerTargets = new Set(targetWords.map(w => w.toLowerCase()));
+      const frozenIndices = q.frozenIndices || [];
+      const segments = buildSegments(targetWords, frozenIndices);
+      const initialGaps = {};
+      let firstGapId = null;
+      const initialSlots = {};
+      let firstSlotId = null;
 
-      // Candidate distractor words from other lesson verses
-      const otherWords = (rawVerses || [])
-        .flatMap(v => v.text.replace(/[\u201C\u201D",.;:!?—()]/g, '').split(' '))
-        .map(w => w.trim())
-        .filter(w => w.length >= 3 && !lowerTargets.has(w.toLowerCase()));
-
-      // Biblical fallback words that don't belong in this phrase
-      const bibleFallbacks = [
-        'grace', 'faith', 'righteousness', 'glory', 'Christ', 'Lord', 'God',
-        'everlasting', 'mercy', 'peace', 'saved', 'heart', 'spirit', 'truth',
-        'light', 'love', 'hope', 'life', 'unto', 'shall', 'behold', 'power',
-        'holy', 'commandment', 'works', 'gospel', 'blood'
-      ].filter(w => !lowerTargets.has(w.toLowerCase()));
-
-      const combinedPool = Array.from(new Set([...otherWords, ...bibleFallbacks]));
-      // Pick 2 or 3 extra words that don't belong
-      const pickedDistractors = shuffleArray(combinedPool).slice(0, 3);
-
-      // Target word tiles
-      const targetTiles = targetWords.map((word, idx) => ({
-        id: `tile-${idx}-${word}-${Math.random().toString(36).slice(2, 6)}`,
-        word,
-        isUsed: false,
-        isDistractor: false
-      }));
-
-      // Extra distractor tiles
-      const distractorTiles = pickedDistractors.map((word, idx) => ({
-        id: `distractor-${idx}-${word}-${Math.random().toString(36).slice(2, 6)}`,
-        word,
-        isUsed: false,
-        isDistractor: true
-      }));
-
-      // Combine and shuffle thoroughly with Fisher-Yates
-      let shuffledTiles = shuffleArray([...targetTiles, ...distractorTiles]);
-      if (targetTiles.length >= 2 && shuffledTiles[0].word === targetTiles[0].word && shuffledTiles[1].word === targetTiles[1].word) {
-        shuffledTiles = shuffleArray(shuffledTiles);
+      for (const seg of segments) {
+        if (seg.type === 'gap') {
+          initialGaps[seg.id] = [];
+          if (!firstGapId) firstGapId = seg.id;
+          for (let idx = seg.start; idx <= seg.end; idx++) {
+            const sid = `slot-${idx}`;
+            initialSlots[sid] = null;
+            if (!firstSlotId) firstSlotId = sid;
+          }
+        }
       }
-      setScrambleBank(shuffledTiles);
-      setScrambleSelected([]);
+
+      const bankTiles = buildWordBankTiles(targetWords, frozenIndices, rawVerses);
+      setScrambleSegments(segments);
+      setGapSelections(initialGaps);
+      setActiveGapId(firstGapId);
+      setSlotSelections(initialSlots);
+      setActiveSlotId(firstSlotId);
+      setScrambleBank(bankTiles);
+    } else {
+      setScrambleSegments([]);
+      setGapSelections({});
+      setActiveGapId(null);
+      setSlotSelections({});
+      setActiveSlotId(null);
+      setScrambleBank([]);
     }
 
     if (q && q.type === 'verse_order') {
@@ -464,82 +466,164 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     }
   }
 
-  function generateReferenceDistractors(correctRef) {
-    const pool = [
-      'Romans 3:23', 'Romans 6:23', 'Romans 5:8', 'Romans 10:9', 'Romans 10:13',
-      'John 3:16', 'John 14:6', 'John 1:1', 'Ephesians 2:8', 'Titus 3:5',
-      '1 John 5:13', 'John 10:28', 'Revelation 20:12', 'Proverbs 11:30',
-      'James 2:10', 'Romans 5:12', 'Romans 4:5', 'Colossians 2:9'
-    ].filter(r => r !== correctRef);
-
-    const distractors = pool.sort(() => 0.5 - Math.random()).slice(0, 3);
-    return [correctRef, ...distractors].sort(() => 0.5 - Math.random());
-  }
-
-  function createFillInBlank(text) {
-    const words = text.split(' ');
-    if (words.length <= 4) {
-      return {
-        blankText: text,
-        correctOption: words[0].replace(/[.,;:!?]/g, ''),
-        options: [words[0].replace(/[.,;:!?]/g, ''), 'God', 'grace', 'faith'].sort(() => 0.5 - Math.random())
-      };
-    }
-
-    const targetIdx = Math.floor(words.length / 2);
-    const targetWord = words[targetIdx].replace(/[^a-zA-Z]/g, '');
-    const cleanWords = [...words];
-    cleanWords[targetIdx] = '___________';
-
-    const distractorWords = ['righteousness', 'saved', 'grace', 'commandeth', 'glory', 'mercy', 'eternal', 'faith', 'truth', 'Lord']
-      .filter(w => w.toLowerCase() !== targetWord.toLowerCase());
-
-    const options = [targetWord, ...distractorWords.sort(() => 0.5 - Math.random()).slice(0, 2)]
-      .sort(() => 0.5 - Math.random());
-
-    return {
-      blankText: cleanWords.join(' '),
-      correctOption: targetWord,
-      options
-    };
-  }
-
   // Check Answer Handler
   const handleCheck = () => {
+    if (isAnswerChecked) return;
     sound.init();
     let correct = false;
+    let nextQuestionForRetry = {
+      ...currentQ,
+      retryAttempt: (currentQ.retryAttempt || 0) + 1
+    };
+    let freezeSummary = null;
+    let nextWrongTileIds = [];
+    let nextErrorDetails = null;
 
-    if (currentQ.type === 'reference_match' || currentQ.type === 'fill_blank' || currentQ.type === 'reverse_reference' || currentQ.type === 'clause_complete') {
+    if (currentQ.type === 'reference_match') {
       correct = selectedAnswer === currentQ.correctAnswer;
+      if (!correct) {
+        nextErrorDetails = {
+          messages: [`You chose ${selectedAnswer}, but this verse is ${currentQ.correctAnswer}.`]
+        };
+      }
+    } else if (currentQ.type === 'reverse_reference') {
+      correct = selectedAnswer === currentQ.correctAnswer;
+      if (!correct) {
+        nextErrorDetails = {
+          messages: [`The passage you picked belongs to a different verse—not ${currentQ.verse?.reference || 'this reference'}.`]
+        };
+      }
+    } else if (currentQ.type === 'fill_blank') {
+      correct = selectedAnswer === currentQ.correctAnswer;
+      if (!correct) {
+        nextErrorDetails = {
+          messages: [`You chose "${selectedAnswer}" — the missing word is "${currentQ.correctAnswer}".`]
+        };
+      }
+    } else if (currentQ.type === 'clause_complete') {
+      correct = selectedAnswer === currentQ.correctAnswer;
+      if (!correct) {
+        const partName = (CHUNK_MODE_LABELS[currentQ.chunkMode] || 'phrase').toLowerCase();
+        nextErrorDetails = {
+          messages: [`That phrase does not match the ${partName} of ${currentQ.verse?.reference || 'this verse'}.`]
+        };
+      }
     } else if (currentQ.type === 'word_scramble') {
-      const formedWords = scrambleSelected.map(s => s.word.toLowerCase());
-      const targetWords = currentQ.cleanWords.map(w => w.toLowerCase());
-      correct = formedWords.length === targetWords.length && formedWords.every((w, i) => w === targetWords[i]);
+      // Assemble full submitted word list combining locked phrases + user selections in order
+      const submittedWords = [];
+      const placedTilePositions = [];
+      const usingIndividualSlots = (currentQ.frozenIndices?.length || 0) > 0;
+      for (const seg of scrambleSegments) {
+        if (seg.type === 'frozen') {
+          submittedWords.push(...seg.words);
+        } else if (usingIndividualSlots) {
+          for (let idx = seg.start; idx <= seg.end; idx++) {
+            const t = slotSelections[`slot-${idx}`];
+            if (t) {
+              placedTilePositions.push({ tileId: t.id, subIdx: submittedWords.length });
+              submittedWords.push(t.word);
+            }
+          }
+        } else {
+          const placed = gapSelections[seg.id] || [];
+          for (const t of placed) {
+            placedTilePositions.push({ tileId: t.id, subIdx: submittedWords.length });
+            submittedWords.push(t.word);
+          }
+        }
+      }
+
+      const prevFrozen = currentQ.frozenIndices || [];
+      const freezeResult = computeFrozenIndices(currentQ.cleanWords, submittedWords, prevFrozen, MIN_FREEZE_RUN);
+      correct = freezeResult.isExactMatch;
+
+      if (!correct) {
+        const matchedSubSet = new Set(freezeResult.matchedSubmittedIndices || []);
+        nextWrongTileIds = placedTilePositions
+          .filter((p) => !matchedSubSet.has(p.subIdx))
+          .map((p) => p.tileId);
+
+        freezeSummary = {
+          frozenIndices: freezeResult.frozenIndices,
+          frozenCount: freezeResult.frozenIndices.length,
+          newlyFrozenCount: freezeResult.newlyFrozenCount
+        };
+
+        const analysis = analyzeWordScrambleError(
+          currentQ.cleanWords,
+          submittedWords,
+          freezeResult.frozenIndices,
+          freezeResult.matchedSubmittedIndices
+        );
+        nextErrorDetails = {
+          messages: analysis.errors
+        };
+
+        if (mode !== 'duel') {
+          nextQuestionForRetry = {
+            ...currentQ,
+            frozenIndices: freezeResult.frozenIndices,
+            retryAttempt: (currentQ.retryAttempt || 0) + 1
+          };
+        }
+      }
     } else if (currentQ.type === 'verse_order') {
       const selectedRefs = orderSelected.map(s => s.reference);
       const targetRefs = currentQ.correctSequence;
       correct = selectedRefs.length === targetRefs.length && selectedRefs.every((ref, i) => ref === targetRefs[i]);
+      if (!correct) {
+        const mismatches = [];
+        for (let i = 0; i < targetRefs.length; i++) {
+          if (selectedRefs[i] !== targetRefs[i]) {
+            mismatches.push(`#${i + 1} should be ${targetRefs[i]} (you placed ${selectedRefs[i] || 'none'}).`);
+          }
+        }
+        nextErrorDetails = {
+          messages: mismatches.slice(0, 3)
+        };
+      }
     } else if (currentQ.type === 'full_recitation') {
-      const cleanInput = firstLetterInput.replace(/[^a-zA-Z]/g, '').toLowerCase();
-      correct = cleanInput.startsWith(currentQ.firstLetters.slice(0, Math.min(10, currentQ.firstLetters.length)));
+      const recitationWords = currentQ.recitationWords || tokenizeVerseText(currentQ.verse?.text || '').map((p) => ({
+        raw: p.raw,
+        clean: p.clean,
+        letter: (p.clean.replace(/[^a-zA-Z]/g, '')[0] || '').toLowerCase()
+      })).filter((w) => w.letter);
+
+      const recAnalysis = analyzeRecitationError(recitationWords, firstLetterInput);
+      correct = recAnalysis.isExactMatch;
+      if (!correct) {
+        nextErrorDetails = {
+          messages: recAnalysis.errors,
+          recitationMatchedIndices: recAnalysis.matchedWordIndices
+        };
+      }
     }
 
+    setWrongTileIds(nextWrongTileIds);
+    setLastFreezeSummary(freezeSummary);
+    setErrorDetails(nextErrorDetails);
     setIsCorrect(correct);
     setIsAnswerChecked(true);
-
-    if (correct) {
-      sound.correct();
-    }
 
     setResultsLog(prev => [
       ...prev,
       { verseId: currentQ.verse ? currentQ.verse.id : (currentQ.verses?.[0]?.id || 'order-drill'), isCorrect: correct }
     ]);
 
-    // If incorrect: No penalty in lesson mode, loop back to end of session.
+    // If incorrect: No penalty in lesson mode, loop back to end of session to fix mistakes!
     // In duel mode: wrong answers STAY wrong! Mistakes are not retried.
     if (!correct && mode !== 'duel') {
-      setQuestions(prev => [...prev, currentQ]);
+      setQuestions(prev => [...prev, nextQuestionForRetry]);
+    }
+
+    try {
+      if (correct) {
+        sound.correct();
+      } else {
+        sound.incorrect();
+      }
+    } catch {
+      // Never allow audio errors to interrupt lesson state updates
     }
   };
 
@@ -550,7 +634,6 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       setCurrentIndex(nextIdx);
       resetQuestionState(questions[nextIdx]);
     } else {
-      setStage('completed');
       const elapsed = startTime ? Math.max(1, Math.round((Date.now() - startTime) / 1000)) : 25;
       setFinalElapsedSec(elapsed);
 
@@ -558,17 +641,6 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       const correctCount = resultsLog.filter(r => r.isCorrect).length;
       const accuracy = Math.round((correctCount / totalAttempted) * 100);
       const isPassed = !lesson?.isUnitReview || accuracy >= 80;
-
-      if (isPassed) {
-        sound.victory();
-        confetti({
-          particleCount: 120,
-          spread: 80,
-          origin: { y: 0.6 }
-        });
-      } else {
-        sound.incorrect();
-      }
 
       if (mode === 'duel') {
         const totalQ = questions.length;
@@ -579,31 +651,213 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           totalQuestions: totalQ
         };
         setFinalDuelStats(duelStats);
+        setStage('completed');
+        try {
+          sound.victory();
+          confetti({ particleCount: 120, spread: 80, origin: { y: 0.6 } });
+        } catch {}
+        const updatedUser = api.recordDailyActivity();
+        if (updatedUser) setCompletedStreak(updatedUser.streak);
       } else if (lesson) {
         if (isPassed) {
+          const isFirstLessonOfDay = api.getLessonsCompletedToday() === 0;
+          const wasAlreadyCompleted =
+            !!lesson.isCompleted || api.isLessonAlreadyCompleted(lesson.id);
+          const isSectionFinal = !!(lesson.isUnitReview || lesson.isSectionFinal);
+          const currUser = api.getUser();
+          const xpBefore = currUser?.xp ?? 0;
+          const coinsBefore = currUser ? (currUser.coins ?? currUser.gems ?? 0) : 0;
+
+          const previewReward = calculateLessonRewards({
+            isFirstLessonOfDay,
+            wasAlreadyCompleted,
+            elapsedSeconds: elapsed,
+            accuracy,
+            isUnitCompletion: isSectionFinal,
+            isSectionFinal
+          });
+          setRewardData({
+            reward: previewReward,
+            xpBefore,
+            xpAfter: xpBefore + previewReward.totalXp,
+            coinsBefore,
+            coinsAfter: coinsBefore + previewReward.totalCoins
+          });
+
+          // Record daily lesson count BEFORE completeLesson updates last_active_date
+          const dailyInfo = api.recordLessonCompletedToday();
+          setDailyCompletionSummary(dailyInfo);
+
+          setStage('completed');
+
           try {
-            await api.completeLesson(lesson.id, accuracy, resultsLog);
+            sound.victory();
+            confetti({
+              particleCount: isSectionFinal ? 150 : 90,
+              spread: isSectionFinal ? 95 : 70,
+              origin: { y: 0.6 },
+              colors: ['#D9A441', '#1B4332', '#2D6A4F', '#F4D58D']
+            });
+          } catch {}
+
+          try {
+            const completePromise = api.completeLesson(lesson.id, accuracy, resultsLog, {
+              elapsedSeconds: elapsed,
+              isUnitCompletion: isSectionFinal,
+              isSectionFinal,
+              wasAlreadyCompleted,
+              isFirstLessonOfDay
+            });
+            const immediateUser = api.getUser();
+            if (immediateUser) setCompletedStreak(immediateUser.streak);
+            const res = await completePromise;
+            if (res?.user?.streak != null) {
+              setCompletedStreak(res.user.streak);
+            }
+            if (res?.reward) {
+              setRewardData({
+                reward: res.reward,
+                xpBefore: res.xpBefore ?? xpBefore,
+                xpAfter: res.xpAfter ?? (xpBefore + res.reward.totalXp),
+                coinsBefore: res.coinsBefore ?? coinsBefore,
+                coinsAfter: res.coinsAfter ?? (coinsBefore + res.reward.totalCoins)
+              });
+            }
           } catch (err) {
             console.error('Error saving lesson score:', err);
           }
+        } else {
+          setRewardData(null);
+          setStage('completed');
+          try {
+            sound.incorrect();
+          } catch {}
+          const updatedUser = api.recordDailyActivity();
+          if (updatedUser) setCompletedStreak(updatedUser.streak);
+        }
+      } else {
+        const isFirstLessonOfDay = api.getLessonsCompletedToday() === 0;
+        const currUser = api.getUser();
+        const xpBefore = currUser?.xp ?? 0;
+        const coinsBefore = currUser ? (currUser.coins ?? currUser.gems ?? 0) : 0;
+        const previewReward = calculateLessonRewards({
+          isFirstLessonOfDay,
+          wasAlreadyCompleted: true,
+          elapsedSeconds: elapsed,
+          accuracy,
+          isUnitCompletion: false,
+          isSectionFinal: false
+        });
+        setRewardData({
+          reward: previewReward,
+          xpBefore,
+          xpAfter: xpBefore + previewReward.totalXp,
+          coinsBefore,
+          coinsAfter: coinsBefore + previewReward.totalCoins
+        });
+        const dailyInfo = api.recordLessonCompletedToday();
+        setDailyCompletionSummary(dailyInfo);
+        setStage('completed');
+        try {
+          sound.victory();
+          confetti({ particleCount: 90, spread: 70, origin: { y: 0.6 } });
+        } catch {}
+        const updatedUser = api.recordDailyActivity();
+        if (updatedUser) {
+          const nextCoins = coinsBefore + previewReward.totalCoins;
+          const withRewards = {
+            ...updatedUser,
+            xp: xpBefore + previewReward.totalXp,
+            coins: nextCoins,
+            gems: nextCoins,
+            coins_updated_at: Date.now(),
+            gems_updated_at: Date.now()
+          };
+          api.setUser(withRewards);
+          setCompletedStreak(withRewards.streak);
         }
       }
     }
   };
 
-  // Duolingo Fixed Bank: Tap tile in bank -> greys out, added to selected
-  const handleSelectBankWord = (tile) => {
-    if (tile.isUsed) return;
-    sound.tap();
-    setScrambleBank(prev => prev.map(t => t.id === tile.id ? { ...t, isUsed: true } : t));
-    setScrambleSelected(prev => [...prev, tile]);
+  // Helper to list all individual missing-word slot IDs in left-to-right order
+  const getOrderedSlotIds = () => {
+    const ids = [];
+    for (const seg of scrambleSegments) {
+      if (seg.type === 'gap') {
+        for (let idx = seg.start; idx <= seg.end; idx++) {
+          ids.push(`slot-${idx}`);
+        }
+      }
+    }
+    return ids;
   };
 
-  // Tap word in answer sentence -> ungreys original tile in fixed bank
-  const handleUnselectWord = (tile) => {
+  // Duolingo Fixed Bank: Tap tile in bank -> greys out, fills active underline slot or gap
+  const handleSelectBankWord = (tile) => {
+    if (tile.isUsed || isAnswerChecked) return;
+
+    const usingIndividualSlots = currentQ?.type === 'word_scramble' && (currentQ.frozenIndices?.length || 0) > 0;
+    if (usingIndividualSlots) {
+      const orderedIds = getOrderedSlotIds();
+      if (orderedIds.length === 0) return;
+
+      const targetSlotId =
+        activeSlotId && !slotSelections[activeSlotId]
+          ? activeSlotId
+          : orderedIds.find((sid) => !slotSelections[sid]);
+      if (!targetSlotId) return; // All missing-word underlines are already filled
+
+      sound.tap();
+      setScrambleBank(prev => prev.map(t => t.id === tile.id ? { ...t, isUsed: true } : t));
+
+      const updatedSlots = { ...slotSelections, [targetSlotId]: tile };
+      setSlotSelections(updatedSlots);
+
+      // Advance focus to the next empty underline (forward first, then wrap around)
+      const currPos = orderedIds.indexOf(targetSlotId);
+      const nextOrder = [
+        ...orderedIds.slice(currPos + 1),
+        ...orderedIds.slice(0, currPos)
+      ];
+      const nextEmpty = nextOrder.find((sid) => !updatedSlots[sid]);
+      setActiveSlotId(nextEmpty || targetSlotId);
+      return;
+    }
+
+    const gapSegs = scrambleSegments.filter(s => s.type === 'gap');
+    const targetGapId = activeGapId || gapSegs[0]?.id;
+    if (!targetGapId) return;
+
     sound.tap();
-    setScrambleSelected(prev => prev.filter(t => t.id !== tile.id));
+    setScrambleBank(prev => prev.map(t => t.id === tile.id ? { ...t, isUsed: true } : t));
+
+    const updatedGaps = {
+      ...gapSelections,
+      [targetGapId]: [...(gapSelections[targetGapId] || []), tile]
+    };
+    setGapSelections(updatedGaps);
+  };
+
+  // Tap word in an individual underline slot -> returns tile to bank and focuses that underline
+  const handleUnselectSlotWord = (slotId, tile) => {
+    if (isAnswerChecked || !tile) return;
+    sound.tap();
+    setSlotSelections(prev => ({ ...prev, [slotId]: null }));
     setScrambleBank(prev => prev.map(t => t.id === tile.id ? { ...t, isUsed: false } : t));
+    setActiveSlotId(slotId);
+  };
+
+  // Tap word in a blank gap -> ungreys original tile in fixed bank and focuses that gap
+  const handleUnselectWord = (gapId, tile) => {
+    if (isAnswerChecked) return;
+    sound.tap();
+    setGapSelections(prev => ({
+      ...prev,
+      [gapId]: (prev[gapId] || []).filter(t => t.id !== tile.id)
+    }));
+    setScrambleBank(prev => prev.map(t => t.id === tile.id ? { ...t, isUsed: false } : t));
+    setActiveGapId(gapId);
   };
 
   // Verse Order: Tap verse card in bank -> place into next sequential slot
@@ -624,23 +878,23 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   // ---------------- STAGE 1: SCRIPTURE PREVIEW / STUDY FIRST ----------------
   if (stage === 'preview') {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-900 text-white flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
+      <div className="fixed inset-0 z-50 bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0C1D16] text-parchment-50 flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-          <div className="flex items-center gap-2">
-            <div className="p-2 bg-yellow-400 text-slate-950 rounded-xl font-black">
+        <div className="flex items-center justify-between pb-3 border-b border-white/10">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 bg-sanctuary-700 border border-brass-400/60 text-brass-200 rounded-xl flex items-center justify-center font-display font-bold">
               ✝
             </div>
             <div>
-              <h2 className="text-base font-black leading-tight">
+              <h2 className="text-base font-display font-bold leading-tight">
                 {lesson ? lesson.title : 'Scripture Study'}
               </h2>
-              <p className="text-xs text-yellow-400 font-semibold">
+              <p className="text-xs text-brass-200 font-semibold">
                 Read these {rawVerses.length} verses before starting your drill
               </p>
             </div>
           </div>
-          <button onClick={onClose} className="p-2 text-slate-400 hover:text-white">
+          <button onClick={onClose} className="p-2 text-sanctuary-200 hover:text-white">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -650,17 +904,17 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           {rawVerses.map((verse, idx) => (
             <div
               key={verse.id || idx}
-              className="p-4 bg-slate-800/80 border border-slate-700 rounded-2xl space-y-1.5 shadow-sm"
+              className="p-4 bg-white/5 border border-brass-400/25 rounded-2xl space-y-1.5 shadow-sm"
             >
               <div className="flex items-center justify-between">
-                <span className="font-extrabold text-sm text-yellow-400">
+                <span className="font-display font-bold text-sm text-brass-200">
                   {verse.reference}
                 </span>
-                <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 bg-slate-700 text-slate-300 rounded-md">
+                <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 bg-sanctuary-700 text-parchment-200 rounded-md">
                   {verse.topic}
                 </span>
               </div>
-              <p className="text-slate-100 text-sm sm:text-base font-serif italic leading-relaxed">
+              <p className="text-parchment-50 text-sm sm:text-base font-display italic leading-relaxed">
                 "{verse.text}"
               </p>
             </div>
@@ -675,9 +929,9 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
               setStage('quiz');
               setStartTime(Date.now());
             }}
-            className="w-full py-4 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black rounded-2xl text-sm uppercase tracking-wider btn-3d shadow-lg flex items-center justify-center gap-2"
+            className="w-full py-3.5 btn-brass font-black rounded-xl text-sm uppercase tracking-wider shadow-lg flex items-center justify-center gap-2"
           >
-            <Play className="w-4 h-4 fill-current" /> Begin Practice Drills ({rawVerses.length} Verses)
+            <Play className="w-4 h-4 fill-current" /> Begin Practice ({rawVerses.length} Verses)
           </button>
         </div>
       </div>
@@ -706,15 +960,14 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             </p>
 
             <div className="grid grid-cols-2 gap-3 w-full max-w-xs pt-4">
-              <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-3 flex flex-col items-center">
+              <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-3 flex flex-col items-center justify-center">
                 <span className="text-[11px] uppercase font-extrabold text-emerald-700 flex items-center gap-1">
                   <Check className="w-4 h-4 stroke-[3]" /> Accuracy
                 </span>
                 <span className="text-2xl font-black text-emerald-800">{accuracy}%</span>
-                <span className="text-[10px] text-emerald-600 font-bold">{correctCount}/{totalQ} Correct</span>
               </div>
 
-              <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-3 flex flex-col items-center">
+              <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-3 flex flex-col items-center justify-center">
                 <span className="text-[11px] uppercase font-extrabold text-amber-700 flex items-center gap-1">
                   ⏱️ Speed
                 </span>
@@ -723,15 +976,15 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
               </div>
             </div>
 
-            <div className="p-3 bg-blue-50 border border-blue-200 rounded-2xl text-[11px] text-blue-900 font-medium max-w-xs">
-              Your accuracy and time have been submitted. Once both players complete their round, the victor is crowned and wins 25 Gems!
+            <div className="p-3 bg-sanctuary-50 border border-sanctuary-200 rounded-xl text-[11px] text-sanctuary-900 font-medium max-w-xs">
+              Your accuracy and time have been submitted. Once both players complete their round, the victor wins +25 XP &amp; +5 Coins!
             </div>
           </div>
 
           <div className="pt-2">
             <button
               onClick={() => onFinish && onFinish(finalDuelStats || { accuracy, timeSeconds: elapsed })}
-              className="w-full py-3.5 bg-blue-700 hover:bg-blue-800 text-white font-extrabold rounded-2xl text-base btn-3d shadow-lg"
+              className="w-full py-3.5 btn-sanctuary font-extrabold rounded-xl text-base shadow-lg"
             >
               Submit Score & Continue
             </button>
@@ -741,104 +994,39 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     }
 
     const elapsedSec = finalElapsedSec != null ? finalElapsedSec : (startTime ? Math.max(1, Math.round((Date.now() - startTime) / 1000)) : 30);
-    const timeFormatted = elapsedSec < 60 ? `${elapsedSec}s` : `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`;
     const correctCount = resultsLog.filter(r => r.isCorrect).length;
     const totalAttempted = Math.max(1, resultsLog.length);
     const accuracy = Math.round((correctCount / totalAttempted) * 100);
-    const streakTotal = (api.getUser()?.streak || 1);
+    const streakTotal = completedStreak ?? (api.getUser()?.streak || 1);
     const isPassed = !lesson?.isUnitReview || accuracy >= 80;
 
     return (
-      <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 pt-11 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95">
-        <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4">
-          <div className={`w-24 h-24 rounded-full flex items-center justify-center shadow-lg text-4xl ${
-            isPassed ? 'bg-yellow-100 border-4 border-yellow-400 animate-bounce' : 'bg-rose-100 border-4 border-rose-400'
-          }`}>
-            {isPassed ? (lesson?.isUnitReview ? '👑' : '🏆') : '📖'}
-          </div>
-          <h2 className="text-2xl font-black text-slate-800">
-            {isPassed 
-              ? (lesson?.isUnitReview ? 'Unit Review Mastered! Next Unit Unlocked!' : 'Lesson Completed!')
-              : 'Review Required to Advance'}
-          </h2>
-          <p className="text-sm text-slate-600 max-w-xs font-serif italic">
-            {isPassed
-              ? '"Thy word have I hid in mine heart, that I might not sin against God." — Psalm 119:11'
-              : `You scored ${accuracy}%. You must score at least 80% on this unit review to unlock the next unit.`}
-          </p>
-
-          <div className="grid grid-cols-3 gap-2 w-full max-w-sm pt-4">
-            <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-2.5 flex flex-col items-center">
-              <span className="text-[10px] uppercase font-black text-amber-700 flex items-center gap-1">
-                ⏱️ Time
-              </span>
-              <span className="text-lg font-black text-amber-900 mt-0.5">{timeFormatted}</span>
-              <span className="text-[9px] text-amber-600 font-semibold">Duration</span>
-            </div>
-
-            <div className={`border-2 rounded-2xl p-2.5 flex flex-col items-center ${
-              isPassed ? 'bg-emerald-50 border-emerald-300' : 'bg-rose-50 border-rose-300'
-            }`}>
-              <span className={`text-[10px] uppercase font-black flex items-center gap-1 ${
-                isPassed ? 'text-emerald-700' : 'text-rose-700'
-              }`}>
-                🎯 Accuracy
-              </span>
-              <span className={`text-lg font-black mt-0.5 ${
-                isPassed ? 'text-emerald-900' : 'text-rose-900'
-              }`}>{accuracy}%</span>
-              <span className={`text-[9px] font-semibold ${
-                isPassed ? 'text-emerald-600' : 'text-rose-600'
-              }`}>
-                {isPassed ? `${correctCount}/${totalAttempted} Right` : 'Need 80% to Pass'}
-              </span>
-            </div>
-
-            <div className="bg-orange-50 border-2 border-orange-300 rounded-2xl p-2.5 flex flex-col items-center">
-              <span className="text-[10px] uppercase font-black text-orange-700 flex items-center gap-1">
-                <Flame className="w-3.5 h-3.5 fill-orange-500 text-orange-500" /> Streak
-              </span>
-              <span className="text-lg font-black text-orange-900 mt-0.5">{streakTotal} {streakTotal === 1 ? 'Day' : 'Days'}</span>
-              <span className="text-[9px] text-orange-600 font-semibold">Daily Total</span>
-            </div>
-          </div>
-
-          {isPassed && (
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-blue-50 border border-blue-200 rounded-full text-xs font-bold text-blue-700">
-              <Gem className="w-3.5 h-3.5 fill-blue-500 text-blue-500" /> +5 Talents Earned
-            </div>
-          )}
-        </div>
-
-        <div className="space-y-2">
-          <button
-            onClick={() => {
-              setStage('preview');
-              setFinalElapsedSec(null);
-              const shuffled = shuffleArray(questions);
-              setQuestions(shuffled);
-              setCurrentIndex(0);
-              resetQuestionState(shuffled[0]);
-            }}
-            className={`w-full py-3.5 font-extrabold rounded-2xl text-sm flex items-center justify-center gap-2 transition ${
-              isPassed ? 'bg-slate-100 hover:bg-slate-200 text-slate-700' : 'bg-rose-600 hover:bg-rose-700 text-white btn-3d shadow-lg'
-            }`}
-          >
-            <RefreshCw className="w-4 h-4" /> {isPassed ? 'Practice Again' : 'Retake Unit Exam (80% to Pass)'}
-          </button>
-
-          <button
-            onClick={() => onFinish && onFinish()}
-            className={`w-full py-3.5 font-extrabold rounded-2xl text-base transition ${
-              isPassed 
-                ? 'bg-blue-700 hover:bg-blue-800 text-white btn-3d shadow-lg' 
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-            }`}
-          >
-            {isPassed ? 'Continue' : 'Return to Path'}
-          </button>
-        </div>
-      </div>
+      <LessonRewardScreen
+        lesson={lesson}
+        isPassed={isPassed}
+        elapsedSec={elapsedSec}
+        accuracy={accuracy}
+        streakTotal={streakTotal}
+        dailyCompletionSummary={dailyCompletionSummary}
+        rewardData={rewardData}
+        onPracticeAgain={() => {
+          setStage('preview');
+          setFinalElapsedSec(null);
+          setCompletedStreak(null);
+          setDailyCompletionSummary(null);
+          setRewardData(null);
+          setResultsLog([]);
+          const fresh = shuffleArray(baseQuestions.length > 0 ? baseQuestions : questions).map(q =>
+            q.type === 'word_scramble'
+              ? { ...q, frozenIndices: [], retryAttempt: 0 }
+              : { ...q, retryAttempt: 0 }
+          );
+          setQuestions(fresh);
+          setCurrentIndex(0);
+          resetQuestionState(fresh[0]);
+        }}
+        onContinue={() => onFinish && onFinish()}
+      />
     );
   }
 
@@ -853,6 +1041,26 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
 
   const currentQ = questions[currentIndex];
   const progressPercent = Math.round((currentIndex / questions.length) * 100);
+  const hasFrozenChunks = currentQ.type === 'word_scramble' && (currentQ.frozenIndices?.length || 0) > 0;
+  const totalScramblePlaced = hasFrozenChunks
+    ? Object.values(slotSelections).filter(Boolean).length
+    : Object.values(gapSelections).reduce((sum, list) => sum + list.length, 0);
+  const gapSegmentsList = scrambleSegments.filter(s => s.type === 'gap');
+
+  const getOptionStyle = (opt) => {
+    if (!isAnswerChecked) {
+      return selectedAnswer === opt
+        ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-sm'
+        : 'border-slate-200 hover:border-slate-300 bg-white text-slate-800';
+    }
+    if (opt === currentQ.correctAnswer) {
+      return 'border-emerald-500 bg-emerald-50 text-emerald-950 shadow-sm ring-2 ring-emerald-200';
+    }
+    if (selectedAnswer === opt) {
+      return 'border-rose-400 bg-rose-50 text-rose-950';
+    }
+    return 'border-slate-200 bg-slate-50 text-slate-400 opacity-65';
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between max-w-xl mx-auto">
@@ -873,14 +1081,26 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       </div>
 
       {/* Main Question Body */}
-      <div className="flex-1 overflow-y-auto p-5 flex flex-col justify-center">
-        <div className="max-w-md mx-auto w-full space-y-4">
-          <div className="inline-block px-2.5 py-1 bg-blue-100 text-blue-900 rounded-lg text-xs font-bold uppercase tracking-wider">
-            {currentQ.type === 'reference_match'
-              ? 'SCRIPTURE MEMORY • KJV'
-              : currentQ.type === 'verse_order'
-                ? `${currentQ.chapter} • BIBLICAL ORDER`
-                : `${currentQ.verse?.reference || 'KJV'} • KJV`}
+      <div className="flex-1 overflow-y-auto p-5 flex flex-col">
+        <div className="max-w-md mx-auto w-full my-auto space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-block px-2.5 py-1 bg-blue-100 text-blue-900 rounded-lg text-xs font-bold uppercase tracking-wider">
+              {currentQ.type === 'reference_match'
+                ? 'SCRIPTURE MEMORY • KJV'
+                : currentQ.type === 'verse_order'
+                  ? `${currentQ.chapter} • BIBLICAL ORDER`
+                  : `${currentQ.verse?.reference || 'KJV'} • KJV`}
+            </div>
+            {(currentQ.type === 'word_scramble' || currentQ.type === 'clause_complete') && currentQ.chunkMode && (
+              <div className="inline-block px-2.5 py-1 bg-amber-100 text-amber-900 rounded-lg text-[11px] font-extrabold uppercase tracking-wider">
+                {CHUNK_MODE_LABELS[currentQ.chunkMode] || currentQ.chunkMode}
+              </div>
+            )}
+            {currentQ.retryAttempt > 0 && (
+              <div className="inline-block px-2.5 py-1 bg-rose-100 text-rose-800 rounded-lg text-[11px] font-extrabold uppercase tracking-wider">
+                Fixing Mistake
+              </div>
+            )}
           </div>
 
           <h3 className="text-lg font-extrabold text-slate-900 leading-snug">
@@ -900,13 +1120,12 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
                     key={i}
                     disabled={isAnswerChecked}
                     onClick={() => { sound.tap(); setSelectedAnswer(opt); }}
-                    className={`w-full p-3.5 rounded-2xl text-left font-bold text-sm border-2 transition-all ${
-                      selectedAnswer === opt
-                        ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-sm'
-                        : 'border-slate-200 hover:border-slate-300 bg-white text-slate-800'
-                    }`}
+                    className={`w-full p-3.5 rounded-2xl text-left font-bold text-sm border-2 transition-all flex items-center justify-between gap-2 ${getOptionStyle(opt)}`}
                   >
-                    {opt}
+                    <span>{opt}</span>
+                    {isAnswerChecked && opt === currentQ.correctAnswer && (
+                      <span className="text-emerald-700 font-black text-xs shrink-0">✓ Correct</span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -922,10 +1141,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
                     key={i}
                     disabled={isAnswerChecked}
                     onClick={() => { sound.tap(); setSelectedAnswer(opt); }}
-                    className={`w-full p-3.5 rounded-2xl text-left font-serif text-xs leading-relaxed border-2 transition-all ${
-                      selectedAnswer === opt
-                        ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-sm font-semibold'
-                        : 'border-slate-200 hover:border-slate-300 bg-white text-slate-800'
+                    className={`w-full p-3.5 rounded-2xl text-left font-serif text-xs leading-relaxed border-2 transition-all ${getOptionStyle(opt)} ${
+                      selectedAnswer === opt || (isAnswerChecked && opt === currentQ.correctAnswer) ? 'font-semibold' : ''
                     }`}
                   >
                     "{opt}"
@@ -935,11 +1152,15 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             </div>
           )}
 
-          {/* 1c. Missing Clause Completion */}
+          {/* 1c. Missing Clause Completion (Multiple Choice) */}
           {currentQ.type === 'clause_complete' && (
             <div className="space-y-4">
               <div className="p-4 bg-amber-50/60 border border-amber-200 rounded-2xl font-serif text-sm italic text-slate-900 leading-relaxed">
-                "{currentQ.clausePrefix} <span className="font-sans not-italic font-bold text-blue-600">[ ... ]</span>"
+                "
+                {currentQ.clausePrefix && <span>{currentQ.clausePrefix} </span>}
+                <span className="font-sans not-italic font-extrabold text-blue-700 bg-blue-100/80 px-2 py-0.5 rounded-md">[ ... ]</span>
+                {currentQ.clauseSuffix && <span> {currentQ.clauseSuffix}</span>}
+                "
               </div>
 
               <div className="grid grid-cols-1 gap-2.5">
@@ -948,10 +1169,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
                     key={i}
                     disabled={isAnswerChecked}
                     onClick={() => { sound.tap(); setSelectedAnswer(opt); }}
-                    className={`w-full p-3.5 rounded-2xl text-left font-serif text-xs leading-relaxed border-2 transition-all ${
-                      selectedAnswer === opt
-                        ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-sm font-semibold'
-                        : 'border-slate-200 hover:border-slate-300 bg-white text-slate-800'
+                    className={`w-full p-3.5 rounded-2xl text-left font-serif text-xs leading-relaxed border-2 transition-all ${getOptionStyle(opt)} ${
+                      selectedAnswer === opt || (isAnswerChecked && opt === currentQ.correctAnswer) ? 'font-semibold' : ''
                     }`}
                   >
                     "{opt}"
@@ -974,11 +1193,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
                     key={i}
                     disabled={isAnswerChecked}
                     onClick={() => { sound.tap(); setSelectedAnswer(opt); }}
-                    className={`px-4 py-2.5 rounded-xl font-bold text-sm border-2 transition-all ${
-                      selectedAnswer === opt
-                        ? 'border-blue-600 bg-blue-50 text-blue-950'
-                        : 'border-slate-200 hover:border-slate-300 bg-white text-slate-800'
-                    }`}
+                    className={`px-4 py-2.5 rounded-xl font-bold text-sm border-2 transition-all ${getOptionStyle(opt)}`}
                   >
                     {opt}
                   </button>
@@ -987,43 +1202,134 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             </div>
           )}
 
-          {/* 3. Word Scramble Bank (Chunked or Full) */}
+          {/* 3. Word-by-Word Fill in the Phrase / Verse Assembly (with 3+ Consecutive Word Freezing) */}
           {currentQ.type === 'word_scramble' && (
             <div className="space-y-3">
-              {/* Context Prefix (for 2nd and last third drills) */}
+              {/* Context Prefix (for middle part, last part, and second half drills) */}
               {currentQ.prefixText && (
-                <div className="p-2.5 bg-slate-100 border border-slate-200 rounded-xl text-xs font-serif text-slate-600 italic">
-                  "{currentQ.prefixText}"
+                <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl text-sm font-serif text-slate-700 italic leading-relaxed">
+                  "{currentQ.prefixText} ...
                 </div>
               )}
 
               {/* Upper Assembly Target Area */}
-              <div className="min-h-24 p-3 bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl flex flex-wrap gap-1.5 items-center content-start">
-                {scrambleSelected.map((tile) => (
-                  <button
-                    key={tile.id}
-                    disabled={isAnswerChecked}
-                    onClick={() => handleUnselectWord(tile)}
-                    className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-bold text-sm text-slate-900 shadow-sm hover:bg-rose-50 active:scale-95 transition"
-                  >
-                    {tile.word}
-                  </button>
-                ))}
-                {scrambleSelected.length === 0 && (
-                  <span className="text-xs text-slate-400 italic mx-auto">
-                    Tap word tiles below to form the phrase
-                  </span>
-                )}
+              <div className={`min-h-24 p-4 rounded-2xl flex flex-wrap gap-x-2.5 gap-y-2.5 items-center content-start ${
+                hasFrozenChunks
+                  ? 'bg-white border-2 border-slate-200 shadow-xs'
+                  : 'bg-slate-50 border-2 border-dashed border-slate-300'
+              }`}>
+                {scrambleSegments.map((seg) => {
+                  if (seg.type === 'frozen') {
+                    // Clean naturally spaced inline text (Duolingo style — no bubble, no lock icon)
+                    return (
+                      <span
+                        key={seg.id}
+                        className="text-[15px] sm:text-base font-medium text-slate-800 tracking-wide leading-relaxed select-none"
+                        style={{ wordSpacing: '0.2em' }}
+                      >
+                        {seg.text}
+                      </span>
+                    );
+                  }
+
+                  const placed = gapSelections[seg.id] || [];
+                  const isActiveGap = activeGapId === seg.id;
+
+                  const getPlacedTileClass = (tileId, compact = false) => {
+                    const sizeClass = compact ? 'px-2.5 py-1 rounded-lg' : 'px-3 py-1.5 rounded-xl';
+                    if (isAnswerChecked && !isCorrect && wrongTileIds.includes(tileId)) {
+                      return `${sizeClass} bg-rose-100 border-2 border-rose-300 text-rose-700 font-bold text-sm shadow-xs`;
+                    }
+                    if (isAnswerChecked && isCorrect) {
+                      return `${sizeClass} bg-emerald-50 border-2 border-emerald-400 text-emerald-900 font-bold text-sm shadow-xs`;
+                    }
+                    return `${sizeClass} bg-white border-2 border-slate-300 font-bold text-sm text-slate-900 shadow-xs hover:bg-rose-50 active:scale-95 transition`;
+                  };
+
+                  // Single unfrozen gap (standard fresh attempt): show tiles cleanly directly in container
+                  if (!hasFrozenChunks && gapSegmentsList.length === 1) {
+                    return (
+                      <React.Fragment key={seg.id}>
+                        {placed.map((tile) => (
+                          <button
+                            key={tile.id}
+                            disabled={isAnswerChecked}
+                            onClick={() => handleUnselectWord(seg.id, tile)}
+                            className={getPlacedTileClass(tile.id, false)}
+                          >
+                            {tile.word}
+                          </button>
+                        ))}
+                        {placed.length === 0 && (
+                          <span className="text-xs text-slate-400 italic mx-auto py-4">
+                            Tap word tiles below in order to fill in the {(CHUNK_MODE_LABELS[currentQ.chunkMode] || 'phrase').toLowerCase()}
+                          </span>
+                        )}
+                      </React.Fragment>
+                    );
+                  }
+
+                  // One individual underline per missing word (staged ~4 chars wide, auto-sizes up/down to placed word)
+                  const slotIndices = Array.from({ length: seg.expectedCount }, (_, offset) => seg.start + offset);
+                  return (
+                    <React.Fragment key={seg.id}>
+                      {slotIndices.map((wordIdx) => {
+                        const sid = `slot-${wordIdx}`;
+                        const placedTile = slotSelections[sid];
+                        const isActiveSlot = activeSlotId === sid;
+
+                        if (placedTile) {
+                          const isWrong = isAnswerChecked && !isCorrect && wrongTileIds.includes(placedTile.id);
+                          const isRight = isAnswerChecked && isCorrect;
+                          return (
+                            <button
+                              key={sid}
+                              type="button"
+                              disabled={isAnswerChecked}
+                              onClick={() => handleUnselectSlotWord(sid, placedTile)}
+                              className={`inline-flex items-center justify-center h-8 px-1.5 border-b-2 rounded-t-md font-bold text-[15px] sm:text-base transition active:scale-95 ${
+                                isWrong
+                                  ? 'bg-rose-100 border-rose-500 text-rose-700'
+                                  : isRight
+                                    ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
+                                    : 'bg-blue-50/40 border-blue-500 text-slate-900 hover:bg-rose-50'
+                              }`}
+                            >
+                              {placedTile.word}
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <button
+                            key={sid}
+                            type="button"
+                            disabled={isAnswerChecked}
+                            aria-label={`Missing word ${wordIdx + 1}`}
+                            onClick={() => setActiveSlotId(sid)}
+                            className={`inline-flex items-end justify-center w-[4.5ch] h-8 border-b-2 transition cursor-pointer ${
+                              isActiveSlot
+                                ? 'border-blue-500 bg-blue-50/50 rounded-t-md'
+                                : 'border-slate-300 hover:border-blue-400'
+                            }`}
+                          >
+                            <span className="sr-only">Blank</span>
+                          </button>
+                        );
+                      })}
+                    </React.Fragment>
+                  );
+                })}
               </div>
 
-              {/* Context Suffix (for 1st and 2nd third drills) */}
+              {/* Context Suffix (for first part, middle part, and first half drills) */}
               {currentQ.suffixText && (
-                <div className="p-2.5 bg-slate-100 border border-slate-200 rounded-xl text-xs font-serif text-slate-600 italic">
-                  "{currentQ.suffixText}"
+                <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl text-sm font-serif text-slate-700 italic leading-relaxed">
+                  ... {currentQ.suffixText}"
                 </div>
               )}
 
-              {/* Lower Fixed Bank: Tiles Stay Fixed In Place, Greyed Out When Used */}
+              {/* Lower Fixed Bank: Kept words are removed; remaining tiles grey out when placed */}
               <div className="flex flex-wrap gap-1.5 justify-center pt-2">
                 {scrambleBank.map((tile) => (
                   <button
@@ -1043,11 +1349,11 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             </div>
           )}
 
-          {/* 4. Full Verse Recitation (Gated) */}
+          {/* 4. Full Verse Recitation (Exact full-verse first-letter typing) */}
           {currentQ.type === 'full_recitation' && (
             <div className="space-y-3">
               <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900">
-                Type the first letter of each word to recite this verse from memory!
+                Type the first letter of <strong>all {currentQ.firstLetters.length} words</strong> to recite this entire verse from memory!
               </div>
 
               <input
@@ -1061,7 +1367,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
               />
 
               <p className="text-[11px] text-slate-500 font-semibold">
-                Letters typed: {firstLetterInput.length} / {currentQ.firstLetters.length}
+                Letters typed: {firstLetterInput.replace(/[^a-zA-Z]/g, '').length} / {currentQ.firstLetters.length}
               </p>
             </div>
           )}
@@ -1118,63 +1424,231 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         </div>
       </div>
 
-      {/* Bottom Action Footer (Feedback banner) */}
-      <div className={`p-4 border-t ${
-        !isAnswerChecked 
-          ? 'bg-white border-slate-200' 
-          : isCorrect 
-            ? 'bg-emerald-50 border-emerald-300' 
-            : 'bg-amber-50 border-amber-300'
+      {/* Bottom Action Footer (Duolingo-style clear Green Correct / Red Incorrect feedback) */}
+      <div className={`p-4 pb-6 sm:pb-4 border-t-2 shrink-0 transition-colors ${
+        !isAnswerChecked
+          ? 'bg-white border-slate-200'
+          : isCorrect
+            ? 'bg-emerald-100 border-emerald-200'
+            : 'bg-rose-100 border-rose-200'
       }`}>
-        <div className="max-w-md mx-auto flex items-center justify-between gap-4">
-          {isAnswerChecked && (
+        {isAnswerChecked && !isCorrect ? (
+          <div className="max-w-md mx-auto flex flex-col gap-3">
+            {/* Duolingo-style Red Incorrect Header */}
             <div className="flex items-center gap-2.5">
-              {isCorrect ? (
-                <div className="w-8 h-8 rounded-full bg-emerald-500 text-white flex items-center justify-center font-bold">
-                  ✓
-                </div>
-              ) : (
-                <div className="w-8 h-8 rounded-full bg-amber-500 text-white flex items-center justify-center font-bold">
-                  !
+              <div className="w-7 h-7 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <X className="w-4 h-4 stroke-[3.5]" />
+              </div>
+              <p className="font-black text-lg text-rose-600 tracking-tight">
+                Incorrect
+              </p>
+            </div>
+
+            {/* Specific Error Messages + Entire Verse Pulled Up with Generous Blank Space */}
+            <div className="max-h-[52vh] overflow-y-auto space-y-3 text-left pr-1 pb-5">
+              {/* High-Contrast Specific Error Callout */}
+              {errorDetails?.messages?.length > 0 && (
+                <div className="bg-rose-200/75 border border-rose-300 rounded-xl px-3.5 py-2.5 space-y-1">
+                  <div className="flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-rose-800">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>What Went Wrong</span>
+                  </div>
+                  {errorDetails.messages.map((msg, idx) => (
+                    <p key={idx} className="text-xs sm:text-sm font-extrabold text-rose-950 leading-snug">
+                      • {msg}
+                    </p>
+                  ))}
                 </div>
               )}
-              <div>
-                <p className={`font-extrabold text-sm ${isCorrect ? 'text-emerald-800' : 'text-amber-900'}`}>
-                  {isCorrect ? 'Amen! Well done.' : 'Review this passage:'}
+
+              {/* Airy Full-Verse Card with Extra Bottom Blank Space so Nothing Looks Cut Off */}
+              <div className="bg-white border border-rose-200 rounded-2xl p-4 pb-8 space-y-2 shadow-xs">
+                <p className="font-black text-xs uppercase tracking-wider text-rose-600">
+                  Correct Answer{currentQ.verse?.reference ? ` — ${currentQ.verse.reference}` : ''}
                 </p>
-                {!isCorrect && (
-                  <p className="text-xs text-amber-900 font-serif line-clamp-2">
-                    {currentQ.verse ? `"${currentQ.verse.text}"` : `Correct Sequence: ${currentQ.correctSequence.join(' ➔ ')}`}
+
+                {currentQ.type === 'reference_match' && (
+                  <div className="space-y-2.5">
+                    <p className="inline-block text-base font-black text-rose-800 bg-rose-100 px-2 py-0.5 rounded-lg underline decoration-rose-600 decoration-2 underline-offset-4">
+                      {currentQ.correctAnswer}
+                    </p>
+                    {currentQ.verse && (
+                      <p className="text-[15px] sm:text-base text-slate-700 leading-8" style={{ wordSpacing: '0.16em' }}>
+                        "{currentQ.verse.text}"
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {currentQ.type === 'fill_blank' && (
+                  <div>
+                    {Array.isArray(currentQ.verseWords) && currentQ.targetIdx != null ? (
+                      <p className="text-[15px] sm:text-base text-slate-700 leading-8" style={{ wordSpacing: '0.16em' }}>
+                        {currentQ.verseWords.map((w, idx) => (
+                          <React.Fragment key={idx}>
+                            {idx > 0 ? ' ' : ''}
+                            {idx === currentQ.targetIdx ? (
+                              <span className="bg-rose-100 text-rose-800 font-black underline decoration-rose-600 decoration-2 underline-offset-4 px-1 py-0.5 rounded-md">
+                                {w}
+                              </span>
+                            ) : (
+                              <span>{w}</span>
+                            )}
+                          </React.Fragment>
+                        ))}
+                      </p>
+                    ) : (
+                      <p className="text-[15px] text-slate-700 leading-8">
+                        "{currentQ.verse?.text || currentQ.correctAnswer}"
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {currentQ.type === 'clause_complete' && (
+                  <p className="text-[15px] sm:text-base text-slate-700 leading-8" style={{ wordSpacing: '0.16em' }}>
+                    {currentQ.clausePrefix && <span>{currentQ.clausePrefix} </span>}
+                    <span className="bg-rose-100 text-rose-800 font-black underline decoration-rose-600 decoration-2 underline-offset-4 px-1 py-0.5 rounded-md">
+                      {currentQ.correctAnswer}
+                    </span>
+                    {currentQ.clauseSuffix && <span> {currentQ.clauseSuffix}</span>}
                   </p>
+                )}
+
+                {currentQ.type === 'word_scramble' && (
+                  <div className="space-y-3">
+                    {/* Entire Verse with calm slate for correct/context words and bold red highlight for mistakes */}
+                    <p
+                      className="text-[15px] sm:text-base text-slate-600 leading-8 tracking-wide"
+                      style={{ wordSpacing: '0.18em' }}
+                    >
+                      {currentQ.prefixText && (
+                        <span>{currentQ.prefixText} </span>
+                      )}
+                      {buildSegments(currentQ.cleanWords, lastFreezeSummary?.frozenIndices || []).map((seg, idx) => (
+                        <React.Fragment key={seg.id}>
+                          {idx > 0 ? ' ' : ''}
+                          {seg.type === 'frozen' ? (
+                            <span className="font-semibold text-slate-800">{seg.text}</span>
+                          ) : (
+                            <span className="bg-rose-100 text-rose-800 font-black underline decoration-rose-600 decoration-2 underline-offset-4 px-1 py-0.5 rounded-md">
+                              {currentQ.cleanWords.slice(seg.start, seg.end + 1).join(' ')}
+                            </span>
+                          )}
+                        </React.Fragment>
+                      ))}
+                      {currentQ.suffixText && (
+                        <span> {currentQ.suffixText}</span>
+                      )}
+                    </p>
+                    {lastFreezeSummary && lastFreezeSummary.frozenCount > 0 && mode !== 'duel' && (
+                      <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                        {lastFreezeSummary.frozenCount} words in the right order will stay filled in when you retry this verse.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {currentQ.type === 'full_recitation' && currentQ.verse && (
+                  <div>
+                    {Array.isArray(currentQ.recitationWords) && errorDetails?.recitationMatchedIndices ? (
+                      <p
+                        className="text-[15px] sm:text-base text-slate-600 leading-8 tracking-wide"
+                        style={{ wordSpacing: '0.18em' }}
+                      >
+                        {(() => {
+                          const matchedSet = new Set(errorDetails.recitationMatchedIndices);
+                          return currentQ.recitationWords.map((w, idx) => (
+                            <React.Fragment key={idx}>
+                              {idx > 0 ? ' ' : ''}
+                              {matchedSet.has(idx) ? (
+                                <span className="font-medium text-slate-700">{w.raw}</span>
+                              ) : (
+                                <span className="bg-rose-100 text-rose-800 font-black underline decoration-rose-600 decoration-2 underline-offset-4 px-1 py-0.5 rounded-md">
+                                  {w.raw}
+                                </span>
+                              )}
+                            </React.Fragment>
+                          ));
+                        })()}
+                      </p>
+                    ) : (
+                      <p className="text-[15px] text-slate-700 font-medium leading-8" style={{ wordSpacing: '0.16em' }}>
+                        "{currentQ.verse.text}"
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {currentQ.type === 'reverse_reference' && currentQ.verse && (
+                  <p className="text-[15px] sm:text-base text-slate-800 font-medium leading-8" style={{ wordSpacing: '0.16em' }}>
+                    "{currentQ.verse.text}"
+                  </p>
+                )}
+
+                {currentQ.type === 'verse_order' && (
+                  <div className="space-y-2.5">
+                    {(currentQ.verses || []).map((v, idx) => (
+                      <div key={v.id || idx} className="flex items-start gap-2">
+                        <span className="w-5 h-5 rounded-full bg-rose-600 text-white font-black text-[10px] flex items-center justify-center shrink-0 mt-1">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <span className="text-xs font-extrabold text-rose-700 block">
+                            {v.reference}
+                          </span>
+                          <p className="text-sm text-slate-700 leading-relaxed">
+                            "{v.text}"
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             </div>
-          )}
 
-          <div className="ml-auto">
-            {!isAnswerChecked ? (
-              <button
-                onClick={handleCheck}
-                disabled={
-                  (currentQ.type === 'reference_match' || currentQ.type === 'fill_blank' || currentQ.type === 'reverse_reference' || currentQ.type === 'clause_complete') && !selectedAnswer ||
-                  currentQ.type === 'word_scramble' && scrambleSelected.length === 0 ||
-                  currentQ.type === 'verse_order' && orderSelected.length < currentQ.correctSequence.length ||
-                  currentQ.type === 'full_recitation' && !firstLetterInput.trim()
-                }
-                className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-2xl text-sm btn-3d disabled:opacity-40"
-              >
-                Check
-              </button>
-            ) : (
-              <button
-                onClick={handleNext}
-                className="px-6 py-3 bg-slate-900 hover:bg-slate-800 text-white font-extrabold rounded-2xl text-sm btn-3d"
-              >
-                Continue
-              </button>
-            )}
+            <button
+              onClick={handleNext}
+              className="w-full py-3.5 bg-wax-600 hover:bg-wax-700 text-white font-black uppercase tracking-wider rounded-xl text-sm shadow-sm transition active:scale-[0.98]"
+            >
+              Got It
+            </button>
           </div>
-        </div>
+        ) : isAnswerChecked && isCorrect ? (
+          <div className="max-w-md mx-auto flex flex-col gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-7 h-7 rounded-lg bg-sanctuary-700 text-brass-200 flex items-center justify-center shrink-0">
+                <Check className="w-4 h-4 stroke-[3.5]" />
+              </div>
+              <p className="font-display font-bold text-lg text-sanctuary-800 tracking-tight">
+                Correct — Amen!
+              </p>
+            </div>
+
+            <button
+              onClick={handleNext}
+              className="w-full py-3.5 btn-sanctuary font-black uppercase tracking-wider rounded-xl text-sm"
+            >
+              Continue
+            </button>
+          </div>
+        ) : (
+          <div className="max-w-md mx-auto">
+            <button
+              onClick={handleCheck}
+              disabled={
+                (currentQ.type === 'reference_match' || currentQ.type === 'fill_blank' || currentQ.type === 'reverse_reference' || currentQ.type === 'clause_complete') && !selectedAnswer ||
+                currentQ.type === 'word_scramble' && totalScramblePlaced === 0 ||
+                currentQ.type === 'verse_order' && orderSelected.length < currentQ.correctSequence.length ||
+                currentQ.type === 'full_recitation' && !firstLetterInput.trim()
+              }
+              className="w-full py-3.5 btn-sanctuary font-black uppercase tracking-wider rounded-xl text-sm disabled:bg-parchment-200 disabled:bg-none disabled:text-ink-400 disabled:shadow-none disabled:cursor-not-allowed transition"
+            >
+              Check Answer
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

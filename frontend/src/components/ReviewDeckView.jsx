@@ -64,16 +64,16 @@ export default function ReviewDeckView({ user, onStartReview, onOpenAuth }) {
   return (
     <div className="space-y-6 pt-4 sm:pt-1 pb-24">
       {/* Header */}
-      <div className="bg-rose-900 text-white rounded-3xl p-5 shadow-sm">
+      <div className="bg-wax-700 text-parchment-50 rounded-2xl p-4 shadow-md border border-brass-400/25">
         <div className="flex items-center gap-2 mb-1">
-          <RotateCcw className="w-5 h-5 text-rose-300" />
-          <span className="text-xs font-black uppercase tracking-wider text-rose-200">
+          <RotateCcw className="w-4 h-4 text-brass-200" />
+          <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-brass-200">
             Personal Mastery Deck
           </span>
         </div>
-        <h2 className="text-xl font-black">Weak Verses & Spaced Review</h2>
-        <p className="text-xs text-rose-100 mt-1">
-          Whenever you make a mistake in a challenge, the verse is added here so you can sharpen it without losing points.
+        <h2 className="text-xl font-display font-bold">Weak Verses &amp; Spaced Review</h2>
+        <p className="text-xs text-parchment-200 mt-1">
+          Whenever you miss a verse in study, it is saved here so you can sharpen it without losing progress.
         </p>
       </div>
 

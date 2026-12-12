@@ -1,11 +1,40 @@
-import React, { useState, useEffect } from 'react';
-import { Swords, UserPlus, Search, Trophy, Check, Clock, User, Flame, Play, X } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Swords,
+  Search,
+  Trophy,
+  Clock,
+  Flame,
+  Play,
+  X,
+  Zap,
+  Target,
+  BookOpen,
+  Award,
+  BarChart3,
+  Crown,
+  Users
+} from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
+import { formatStudyTime } from '../utils/rewards';
+
+const METRICS = [
+  { id: 'xp', label: 'XP', icon: Zap, format: (u) => `${(u.xp || 0).toLocaleString()} XP`, value: (u) => u.xp || 0 },
+  { id: 'time', label: 'Time Spent', icon: Clock, format: (u) => formatStudyTime(u.total_time_seconds || 0), value: (u) => u.total_time_seconds || 0 },
+  { id: 'levels', label: 'Levels Passed', icon: Award, format: (u) => `${u.levels_passed || 0}`, value: (u) => u.levels_passed || 0 },
+  { id: 'accuracy', label: 'Accuracy', icon: Target, format: (u) => `${u.avg_accuracy || 0}%`, value: (u) => u.avg_accuracy || 0 },
+  { id: 'streak', label: 'Streak', icon: Flame, format: (u) => `${u.streak || 0}d`, value: (u) => u.streak || 0 },
+  { id: 'verses', label: 'Verses', icon: BookOpen, format: (u) => `${u.verses_mastered || 0}`, value: (u) => u.verses_mastered || 0 },
+  { id: 'duels', label: 'Duel Wins', icon: Swords, format: (u) => `${u.duel_wins || 0}`, value: (u) => u.duel_wins || 0 }
+];
 
 export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) {
+  const [leaderboard, setLeaderboard] = useState([]);
   const [friends, setFriends] = useState([]);
   const [challenges, setChallenges] = useState([]);
+  const [activeMetric, setActiveMetric] = useState('xp');
+  const [comparedFriend, setComparedFriend] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -26,20 +55,36 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
   const loadData = async () => {
     try {
-      const [friendsData, challengesData, journeysData] = await Promise.all([
+      const [boardData, friendsData, challengesData, journeysData] = await Promise.all([
+        api.getFriendsLeaderboard(),
         api.getFriends(),
         api.getChallenges(),
         api.getJourneys()
       ]);
-      setFriends(friendsData);
-      setChallenges(challengesData);
+      setLeaderboard(boardData || []);
+      setFriends(friendsData || []);
+      setChallenges(challengesData || []);
       setJourneys(journeysData || []);
     } catch (err) {
-      console.error('Error loading friends/challenges:', err);
+      console.error('Error loading friends/leaderboard:', err);
     } finally {
       setLoading(false);
     }
   };
+
+  const activeMetricObj = METRICS.find(m => m.id === activeMetric) || METRICS[0];
+
+  const sortedLeaderboard = useMemo(() => {
+    return [...leaderboard].sort((a, b) => {
+      const diff = activeMetricObj.value(b) - activeMetricObj.value(a);
+      if (diff !== 0) return diff;
+      return (b.xp || 0) - (a.xp || 0);
+    });
+  }, [leaderboard, activeMetricObj]);
+
+  const myStats = useMemo(() => {
+    return leaderboard.find(e => e.isCurrentUser) || user || {};
+  }, [leaderboard, user]);
 
   const handleSearch = async (e) => {
     e.preventDefault();
@@ -60,13 +105,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
   const handleAddFriend = async (username) => {
     try {
-      const res = await api.addFriend(username);
-      if (res && res.friend) {
-        setFriends(prev => {
-          if (prev.some(f => f.username.toLowerCase() === username.toLowerCase())) return prev;
-          return [...prev, res.friend];
-        });
-      }
+      await api.addFriend(username);
       setActionMsg(`Added ${username} as a friend!`);
       await loadData();
       setTimeout(() => setActionMsg(null), 3000);
@@ -86,7 +125,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
     sound.tap();
     try {
       const res = await api.createChallenge(challengeTargetUser, selectedCategory);
-      setActionMsg(res.message || `⚔️ Challenge sent to ${challengeTargetUser}! Waiting for them to accept.`);
+      setActionMsg(res.message || `Challenge sent to ${challengeTargetUser}! Waiting for them to accept.`);
       setChallengeTargetUser(null);
       loadData();
       setTimeout(() => setActionMsg(null), 5000);
@@ -134,15 +173,15 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
 
   if (!user) {
     return (
-      <div className="p-8 text-center bg-white rounded-3xl border border-slate-200 space-y-3">
-        <Swords className="w-10 h-10 text-baptist-700 mx-auto" />
-        <h3 className="font-extrabold text-slate-800 text-base">Head-to-Head Verse Challenges</h3>
-        <p className="text-xs text-slate-500 max-w-xs mx-auto">
-          Sign in to add friends by username and challenge them to 1v1 Scripture Memory Duels!
+      <div className="p-8 text-center card-heirloom rounded-2xl space-y-3">
+        <Trophy className="w-10 h-10 text-brass-600 mx-auto" />
+        <h3 className="font-display font-bold text-ink-900 text-lg">Friends Leaderboard &amp; Duels</h3>
+        <p className="text-xs text-ink-600 max-w-xs mx-auto">
+          Sign in to rank your XP against friends, compare study time, levels passed, accuracy, and challenge others to 1v1 scripture duels.
         </p>
         <button
           onClick={onOpenAuth}
-          className="px-5 py-2.5 bg-baptist-700 text-white rounded-2xl font-bold text-xs"
+          className="px-5 py-2.5 btn-sanctuary rounded-xl font-bold text-xs"
         >
           Sign In / Register
         </button>
@@ -151,37 +190,245 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
   }
 
   return (
-    <div className="space-y-6 pt-4 sm:pt-1 pb-24">
+    <div className="space-y-5 pt-2 pb-24">
       {/* Header Banner */}
-      <div className="bg-slate-900 text-white rounded-3xl p-5 shadow-sm">
+      <div className="bg-sanctuary-800 text-parchment-50 rounded-2xl p-4 shadow-md border border-brass-400/35">
         <div className="flex items-center gap-2 mb-1">
-          <Swords className="w-5 h-5 text-yellow-400" />
-          <span className="text-xs font-black uppercase tracking-wider text-slate-300">
-            Head-to-Head Arena
+          <Trophy className="w-4 h-4 text-brass-400" />
+          <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-brass-200">
+            Fellowship &amp; Rankings
           </span>
         </div>
-        <h2 className="text-xl font-black">1v1 Verse Memory Duels</h2>
-        <p className="text-xs text-slate-300 mt-1">
-          Challenge your friends to a 5-verse memory speed drill. See who has hid God's Word deeper in their heart!
+        <h2 className="text-xl font-display font-bold">Friends Leaderboard &amp; Duels</h2>
+        <p className="text-xs text-sanctuary-200 mt-1">
+          Earn cumulative XP to climb the ranks. Tap any friend to compare study time, levels passed, accuracy, streaks, and more.
         </p>
       </div>
 
       {actionMsg && (
-        <div className="p-3 bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs rounded-xl font-bold">
+        <div className="p-3 bg-sanctuary-50 border border-sanctuary-200 text-sanctuary-900 text-xs rounded-xl font-bold">
           {actionMsg}
         </div>
       )}
 
-      {/* Challenge a Friend Option in 1v1 Duel Menu */}
+      {/* FRIENDS RANKINGS & MULTI-STAT LEADERBOARD */}
+      <div className="card-heirloom rounded-2xl p-4 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-sanctuary-700" />
+            <h3 className="text-sm font-display font-bold text-ink-900">
+              Rankings by {activeMetricObj.label}
+            </h3>
+          </div>
+          <span className="text-[10px] font-bold uppercase tracking-wider text-ink-400">
+            {sortedLeaderboard.length} {sortedLeaderboard.length === 1 ? 'Believer' : 'Believers'}
+          </span>
+        </div>
+
+        {/* Stat Category Selector Pills */}
+        <div className="flex gap-1.5 overflow-x-auto pb-1 -mx-1 px-1">
+          {METRICS.map((m) => {
+            const Icon = m.icon;
+            const isSelected = activeMetric === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  sound.tap();
+                  setActiveMetric(m.id);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold whitespace-nowrap flex items-center gap-1 border transition shrink-0 ${
+                  isSelected
+                    ? 'bg-sanctuary-700 border-sanctuary-700 text-parchment-50 shadow-sm'
+                    : 'bg-parchment-100 border-parchment-300 text-ink-600 hover:bg-parchment-200'
+                }`}
+              >
+                <Icon className={`w-3 h-3 ${isSelected ? 'text-brass-200' : 'text-ink-400'}`} />
+                <span>{m.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Ranked Rows */}
+        {loading ? (
+          <div className="py-6 text-center text-xs text-ink-400">Loading rankings...</div>
+        ) : (
+          <div className="space-y-2">
+            {sortedLeaderboard.map((entry, idx) => {
+              const rank = idx + 1;
+              const isMe = !!entry.isCurrentUser;
+              const rankBadgeStyle =
+                rank === 1
+                  ? 'bg-brass-400 text-ink-900'
+                  : rank === 2
+                    ? 'bg-stone-300 text-ink-900'
+                    : rank === 3
+                      ? 'bg-amber-700/80 text-white'
+                      : 'bg-parchment-200 text-ink-600';
+
+              return (
+                <div
+                  key={entry.username}
+                  onClick={() => {
+                    if (!isMe) {
+                      sound.tap();
+                      setComparedFriend(entry);
+                    }
+                  }}
+                  className={`p-3 rounded-xl border flex items-center justify-between gap-2.5 transition ${
+                    isMe
+                      ? 'bg-sanctuary-50 border-sanctuary-500 ring-1 ring-sanctuary-500/25'
+                      : 'bg-parchment-50 border-parchment-200 hover:border-brass-400 cursor-pointer active:scale-[0.99]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className={`w-7 h-7 rounded-lg font-black text-xs flex items-center justify-center shrink-0 ${rankBadgeStyle}`}>
+                      {rank === 1 ? <Crown className="w-3.5 h-3.5" /> : `#${rank}`}
+                    </div>
+
+                    <div className={`w-8 h-8 rounded-lg font-display font-bold text-xs uppercase flex items-center justify-center shrink-0 ${
+                      isMe ? 'bg-sanctuary-700 text-brass-200' : 'bg-parchment-200 text-ink-800'
+                    }`}>
+                      {entry.username.charAt(0)}
+                    </div>
+
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-extrabold text-ink-900 truncate">
+                          {entry.username}
+                        </span>
+                        {isMe && (
+                          <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-sanctuary-700 text-parchment-50">
+                            You
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] text-ink-400 font-medium mt-0.5 flex-wrap">
+                        <span>{entry.levels_passed || 0} lvls</span>
+                        <span>• {entry.avg_accuracy || 0}% acc</span>
+                        <span>• {formatStudyTime(entry.total_time_seconds || 0)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <span className="text-sm font-black text-sanctuary-800 tabular-nums block">
+                      {activeMetricObj.format(entry)}
+                    </span>
+                    {!isMe && (
+                      <span className="text-[9px] font-bold text-brass-700 uppercase">
+                        Compare &rarr;
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {friends.length === 0 && (
+          <p className="text-[11px] text-ink-400 text-center pt-1">
+            Add friends below to compare XP, study time, levels passed, accuracy, and more!
+          </p>
+        )}
+      </div>
+
+      {/* Add Friends by Username */}
+      <div className="card-heirloom rounded-2xl p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <Users className="w-4 h-4 text-sanctuary-700" />
+          <span className="text-xs font-bold uppercase tracking-wider text-ink-600">
+            Find &amp; Add Friends
+          </span>
+        </div>
+        <form onSubmit={handleSearch} className="flex gap-2">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 absolute left-3 top-2.5 text-ink-400" />
+            <input
+              type="text"
+              placeholder="Search username..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-9 pr-3 py-2 border border-parchment-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-sanctuary-600 focus:outline-none"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isSearching}
+            className="px-4 py-2 btn-sanctuary rounded-xl text-xs font-bold disabled:opacity-50"
+          >
+            {isSearching ? '...' : 'Search'}
+          </button>
+        </form>
+
+        {hasSearched && !isSearching && searchResults.length === 0 && (
+          <div className="p-3 bg-parchment-100 border border-parchment-200 text-ink-600 text-xs rounded-xl text-center">
+            No believers found matching "{searchQuery}".
+          </div>
+        )}
+
+        {searchResults.length > 0 && (
+          <div className="space-y-2 pt-2 border-t border-parchment-200">
+            {searchResults.map((result) => {
+              const isAlreadyFriend = friends.some(
+                f => f.id === result.id || f.username.toLowerCase() === result.username.toLowerCase()
+              );
+              return (
+                <div key={result.id} className="flex items-center justify-between gap-2 p-2.5 bg-parchment-100/70 rounded-xl">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-sanctuary-700 text-brass-200 font-display font-bold flex items-center justify-center text-xs uppercase shrink-0">
+                      {result.username.charAt(0)}
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-xs font-extrabold text-ink-900 block truncate">{result.username}</span>
+                      <span className="text-[10px] text-ink-400 block">
+                        {(result.xp || 0).toLocaleString()} XP • {result.streak || 0}d streak
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-1.5 shrink-0">
+                    <button
+                      onClick={() => setComparedFriend(result)}
+                      className="px-2.5 py-1.5 bg-parchment-200 hover:bg-parchment-300 text-ink-800 font-bold text-[11px] rounded-lg"
+                    >
+                      Compare
+                    </button>
+                    {!isAlreadyFriend && (
+                      <button
+                        onClick={() => handleAddFriend(result.username)}
+                        className="px-2.5 py-1.5 btn-sanctuary font-bold text-[11px] rounded-lg"
+                      >
+                        Add
+                      </button>
+                    )}
+                    <button
+                      onClick={() => handleOpenChallengeModal(result.username)}
+                      className="px-2.5 py-1.5 btn-brass font-black text-[11px] rounded-lg flex items-center gap-1"
+                    >
+                      <Swords className="w-3 h-3" /> Duel
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Quick Challenge a Friend Bar */}
       {friends.length > 0 && (
-        <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white rounded-3xl p-4 shadow-md flex flex-col sm:flex-row items-center justify-between gap-3 border border-blue-800">
+        <div className="bg-parchment-100 border border-parchment-300 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-yellow-400/20 text-yellow-400 flex items-center justify-center font-black">
-              <Swords className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-sanctuary-700 text-brass-200 flex items-center justify-center shrink-0">
+              <Swords className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-sm font-black text-white">Challenge a Friend</h3>
-              <p className="text-[11px] text-blue-200">Start an instant 1v1 duel against any friend on your list</p>
+              <h3 className="text-xs font-display font-bold text-ink-900">1v1 Scripture Duel</h3>
+              <p className="text-[11px] text-ink-600">Win +25 XP &amp; +5 Coins in a speed &amp; accuracy match</p>
             </div>
           </div>
           <select
@@ -192,147 +439,27 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                 e.target.value = '';
               }
             }}
-            className="bg-white text-slate-900 font-extrabold text-xs px-3.5 py-2.5 rounded-2xl border border-blue-300 focus:outline-none w-full sm:w-auto shadow-sm cursor-pointer"
+            className="font-bold text-xs px-3 py-2 rounded-xl border border-parchment-300 focus:outline-none w-full sm:w-auto cursor-pointer"
           >
-            <option value="" disabled>Choose Friend to Challenge...</option>
+            <option value="" disabled>Challenge a Friend...</option>
             {friends.map((f) => (
-              <option key={f.id} value={f.username}>
-                ⚔️ {f.username} ({f.streak}d streak)
+              <option key={f.id || f.username} value={f.username}>
+                ⚔️ {f.username} ({(f.xp || 0).toLocaleString()} XP)
               </option>
             ))}
           </select>
         </div>
       )}
 
-      {/* Search and Add Friend by Username */}
-      <div className="bg-white rounded-3xl p-4 border border-slate-200 shadow-sm space-y-3">
-        <span className="text-xs font-bold uppercase tracking-wider text-slate-600 block">
-          Find Believers by Username
-        </span>
-        <form onSubmit={handleSearch} className="flex gap-2">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Search exact or partial username..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium focus:ring-2 focus:ring-blue-600 focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={isSearching}
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition disabled:opacity-50"
-          >
-            {isSearching ? 'Searching...' : 'Search'}
-          </button>
-        </form>
-
-        {/* Empty Search Feedback */}
-        {hasSearched && !isSearching && searchResults.length === 0 && (
-          <div className="p-3 bg-slate-50 border border-slate-200 text-slate-500 text-xs rounded-xl text-center">
-            No believers found matching "{searchQuery}". Check the exact username!
-          </div>
-        )}
-
-        {/* Search Results */}
-        {searchResults.length > 0 && (
-          <div className="space-y-2 pt-2 border-t border-slate-100">
-            {searchResults.map((result) => {
-              const isAlreadyFriend = friends.some(f => f.id === result.id || f.username.toLowerCase() === result.username.toLowerCase());
-              return (
-                <div key={result.id} className="flex items-center justify-between p-2.5 bg-slate-50 rounded-xl">
-                  <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-full bg-blue-100 text-blue-800 font-black flex items-center justify-center text-xs uppercase">
-                      {result.username.charAt(0)}
-                    </div>
-                    <div>
-                      <span className="text-xs font-extrabold text-slate-800">{result.username}</span>
-                      <span className="text-[10px] text-slate-400 block">Streak: {result.streak}d • {result.xp} XP</span>
-                    </div>
-                  </div>
-
-                  <div className="flex gap-1.5">
-                    {!isAlreadyFriend ? (
-                      <button
-                        onClick={() => handleAddFriend(result.username)}
-                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition"
-                      >
-                        Add Friend
-                      </button>
-                    ) : (
-                      <span className="text-[10px] font-bold text-emerald-600 px-2 py-1">Friend</span>
-                    )}
-
-                    <button
-                      onClick={() => handleOpenChallengeModal(result.username)}
-                      className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl flex items-center gap-1 shadow-sm transition active:scale-95"
-                    >
-                      <Swords className="w-3 h-3 text-yellow-300" /> Send Challenge
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Friends List */}
+      {/* Active & Past 1v1 Duels */}
       <div className="space-y-3">
-        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-          Friend(s) ({friends.length})
-        </span>
-
-        {friends.length === 0 ? (
-          <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center text-xs text-slate-400">
-            No friends added yet. Search a username above to start challenging brothers and sisters in Christ!
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2.5">
-            {friends.map((friend) => (
-              <div
-                key={friend.id}
-                className="p-3 bg-white border border-slate-200 rounded-2xl flex items-center justify-between shadow-sm"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-full bg-blue-600 text-white font-bold flex items-center justify-center text-xs uppercase">
-                    {friend.username.charAt(0)}
-                  </div>
-                  <div>
-                    <h4 className="font-extrabold text-xs text-slate-800">{friend.username}</h4>
-                    <div className="flex items-center gap-2 text-[10px] text-slate-500">
-                      <span className="flex items-center gap-0.5 text-amber-600 font-bold">
-                        <Flame className="w-3 h-3 fill-current" /> {friend.streak}d
-                      </span>
-                      <span>• {friend.xp} XP</span>
-                      <span>• 💎 {friend.gems}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => handleOpenChallengeModal(friend.username)}
-                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold flex items-center gap-1 shadow-sm btn-3d"
-                >
-                  <Swords className="w-3.5 h-3.5 text-yellow-300" /> Send Challenge
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Active & Past Challenges */}
-      <div className="space-y-3">
-        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-          Duel Challenges & History
+        <span className="text-[11px] font-bold uppercase tracking-widest text-ink-400 block px-1">
+          1v1 Duel History
         </span>
 
         {challenges.length === 0 ? (
-          <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center text-xs text-slate-400">
-            No active challenges yet. Search a player above to send a challenge!
+          <div className="p-4 card-heirloom rounded-2xl text-center text-xs text-ink-400">
+            No duels yet. Pick a friend above to start a 1v1 Scripture Memory Duel!
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -350,46 +477,42 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
               let statusLabel = '';
               let badgeColor = '';
               let canPlay = false;
-              let playPrompt = '';
 
               if (isChallenger) {
                 if (isPendingAcceptance) {
-                  statusLabel = 'Pending Acception';
-                  badgeColor = 'bg-amber-100 text-amber-900 border border-amber-300';
-                } else if (c.status === 'accepted') {
                   statusLabel = 'Pending';
-                  badgeColor = 'bg-blue-100 text-blue-900 border border-blue-300';
+                  badgeColor = 'bg-brass-100 text-brass-700 border border-brass-300';
+                } else if (c.status === 'accepted') {
+                  statusLabel = 'In Progress';
+                  badgeColor = 'bg-sanctuary-100 text-sanctuary-800 border border-sanctuary-200';
                 } else if (c.status === 'ready') {
-                  statusLabel = 'Ready';
-                  badgeColor = 'bg-emerald-500 text-white font-black animate-pulse shadow-sm';
+                  statusLabel = 'Your Turn';
+                  badgeColor = 'bg-sanctuary-700 text-parchment-50 animate-pulse';
                   canPlay = myScore === null;
-                  playPrompt = `${opponentName} completed their turn! Play now in response to their results.`;
                 } else if (c.status === 'completed') {
                   statusLabel = 'Completed';
-                  badgeColor = 'bg-emerald-100 text-emerald-800 border border-emerald-300';
+                  badgeColor = 'bg-parchment-200 text-ink-800';
                 } else if (c.status === 'declined') {
                   statusLabel = 'Declined';
-                  badgeColor = 'bg-rose-100 text-rose-800 border border-rose-300';
+                  badgeColor = 'bg-wax-100 text-wax-700';
                 }
               } else {
-                // Opponent
                 if (isPendingAcceptance) {
-                  statusLabel = 'Invite Received';
-                  badgeColor = 'bg-blue-100 text-blue-900 border border-blue-300';
+                  statusLabel = 'Invite';
+                  badgeColor = 'bg-brass-100 text-brass-700 border border-brass-300';
                 } else if (c.status === 'accepted') {
                   statusLabel = 'Your Turn';
-                  badgeColor = 'bg-blue-600 text-white font-bold animate-pulse shadow-sm';
+                  badgeColor = 'bg-sanctuary-700 text-parchment-50 animate-pulse';
                   canPlay = myScore === null;
-                  playPrompt = `Challenge accepted! Complete your round to set the benchmark.`;
                 } else if (c.status === 'ready') {
-                  statusLabel = `Waiting for ${opponentName}`;
-                  badgeColor = 'bg-amber-100 text-amber-900 border border-amber-300';
+                  statusLabel = `Waiting on ${opponentName}`;
+                  badgeColor = 'bg-parchment-200 text-ink-600';
                 } else if (c.status === 'completed') {
                   statusLabel = 'Completed';
-                  badgeColor = 'bg-emerald-100 text-emerald-800 border border-emerald-300';
+                  badgeColor = 'bg-parchment-200 text-ink-800';
                 } else if (c.status === 'declined') {
                   statusLabel = 'Declined';
-                  badgeColor = 'bg-rose-100 text-rose-800 border border-rose-300';
+                  badgeColor = 'bg-wax-100 text-wax-700';
                 }
               }
 
@@ -402,69 +525,67 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
               const isTie = isCompleted && c.winner_username === 'Tie';
 
               return (
-                <div key={c.id} className="p-4 bg-white border border-slate-200 rounded-2xl shadow-sm text-xs space-y-2.5">
-                  <div className="flex items-center justify-between">
+                <div key={c.id} className="p-4 card-heirloom rounded-2xl text-xs space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <Swords className="w-4 h-4 text-blue-600 shrink-0" />
-                      <span className="font-black text-slate-900 text-sm">
+                      <Swords className="w-4 h-4 text-sanctuary-700 shrink-0" />
+                      <span className="font-display font-bold text-ink-900 text-sm">
                         vs {opponentName}
                       </span>
                       {c.category_title && (
-                        <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 text-[10px] font-bold border border-blue-200">
+                        <span className="px-2 py-0.5 rounded bg-parchment-100 text-ink-600 text-[10px] font-bold border border-parchment-300">
                           {c.category_title}
                         </span>
                       )}
                     </div>
-                    <span className={`px-2.5 py-0.5 rounded-full font-bold uppercase text-[9px] ${badgeColor}`}>
+                    <span className={`px-2 py-0.5 rounded-md font-bold uppercase text-[9px] ${badgeColor}`}>
                       {statusLabel || c.status}
                     </span>
                   </div>
 
-                  {/* Completed Winner Comparison Banner */}
                   {isCompleted && (
-                    <div className="pt-1">
+                    <div>
                       {isIWon ? (
-                        <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between">
-                          <span className="font-black text-emerald-900 text-xs flex items-center gap-1.5">
-                            <Trophy className="w-4 h-4 text-yellow-500 fill-yellow-400" /> Victory! You won +25 Gems
+                        <div className="p-2.5 bg-sanctuary-50 border border-sanctuary-200 rounded-xl flex items-center justify-between">
+                          <span className="font-black text-sanctuary-900 text-xs flex items-center gap-1.5">
+                            <Trophy className="w-4 h-4 text-brass-500" /> Victory! +25 XP &amp; +5 Coins
                           </span>
-                          <span className="text-[10px] text-emerald-700 font-bold">
-                            {myScore === theirScore ? 'Won by faster time!' : 'Won by higher accuracy!'}
+                          <span className="text-[10px] text-sanctuary-700 font-bold">
+                            {myScore === theirScore ? 'Faster time' : 'Higher accuracy'}
                           </span>
                         </div>
                       ) : isTie ? (
-                        <div className="p-2 bg-slate-100 border border-slate-200 rounded-xl text-center text-xs font-bold text-slate-700">
-                          🤝 True Draw! Identical Accuracy and Speed.
+                        <div className="p-2 bg-parchment-100 border border-parchment-200 rounded-xl text-center text-xs font-bold text-ink-700">
+                          Draw — Identical Accuracy &amp; Speed
                         </div>
                       ) : (
-                        <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between">
-                          <span className="font-bold text-rose-800 text-xs">
-                            ⚔️ {opponentName} won this duel!
+                        <div className="p-2.5 bg-wax-50 border border-wax-500/30 rounded-xl flex items-center justify-between">
+                          <span className="font-bold text-wax-700 text-xs">
+                            {opponentName} won this duel
                           </span>
-                          <span className="text-[10px] text-rose-600 font-semibold">
-                            {myScore === theirScore ? `${opponentName} had faster speed` : 'Higher accuracy'}
+                          <span className="text-[10px] text-wax-600 font-semibold">
+                            {myScore === theirScore ? 'Faster speed' : 'Higher accuracy'}
                           </span>
                         </div>
                       )}
                     </div>
                   )}
 
-                  {/* If this challenge was sent to ME and is waiting for acceptance */}
                   {isNeedsMyResponse && (
-                    <div className="p-2.5 bg-blue-50/80 rounded-xl border border-blue-200 flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-blue-900 font-bold">
-                        {c.challenger_username} wants to duel you!
+                    <div className="p-2.5 bg-brass-50 rounded-xl border border-brass-200 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-ink-900 font-bold">
+                        {c.challenger_username} challenged you!
                       </span>
                       <div className="flex gap-1.5">
                         <button
                           onClick={() => handleAcceptChallenge(c)}
-                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg shadow-sm"
+                          className="px-3 py-1 btn-sanctuary font-bold text-xs rounded-lg"
                         >
-                          Accept & Duel
+                          Accept
                         </button>
                         <button
                           onClick={() => handleDeclineChallenge(c.id)}
-                          className="px-2 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-xs rounded-lg"
+                          className="px-2 py-1 bg-parchment-200 text-ink-600 font-bold text-xs rounded-lg"
                         >
                           Decline
                         </button>
@@ -472,70 +593,21 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                     </div>
                   )}
 
-                  {/* If Challenge was Declined: Allow sending another challenge */}
-                  {c.status === 'declined' && (
-                    <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-rose-800 font-semibold">
-                        {isChallenger ? `${opponentName} declined your challenge.` : 'You declined this challenge.'}
-                      </span>
-                      {isChallenger && (
-                        <button
-                          onClick={() => handleOpenChallengeModal(opponentName)}
-                          className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg flex items-center gap-1 shadow-sm transition active:scale-95"
-                        >
-                          <Swords className="w-3 h-3 text-yellow-300" /> Send Another
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Play my round if it's my turn to play */}
                   {canPlay && (
-                    <div className="space-y-1 pt-1">
-                      <button
-                        onClick={() => handlePlayMyRound(c)}
-                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" /> Play Your Turn ({c.verses?.length ? c.verses.length * 3 : 6} drills)
-                      </button>
-                      {playPrompt && (
-                        <p className="text-[10px] text-slate-500 text-center font-medium">
-                          {playPrompt}
-                        </p>
-                      )}
-                    </div>
+                    <button
+                      onClick={() => handlePlayMyRound(c)}
+                      className="w-full py-2.5 btn-sanctuary rounded-xl font-black text-xs flex items-center justify-center gap-1.5"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" /> Play Your Turn
+                    </button>
                   )}
 
-                  {/* Subtitle status notes */}
-                  {isChallenger && isPendingAcceptance && (
-                    <p className="text-[11px] text-amber-700 bg-amber-50 p-2 rounded-xl border border-amber-200 font-medium">
-                      ⏳ Challenge sent! Waiting for {opponentName} to accept.
-                    </p>
-                  )}
-
-                  {isChallenger && c.status === 'accepted' && myScore === null && (
-                    <p className="text-[11px] text-blue-700 bg-blue-50 p-2 rounded-xl border border-blue-200 font-medium">
-                      🎯 {opponentName} accepted! Waiting for them to complete their round first.
-                    </p>
-                  )}
-
-                  {!isChallenger && c.status === 'ready' && myScore !== null && (
-                    <p className="text-[11px] text-amber-800 bg-amber-50 p-2 rounded-xl border border-amber-200 font-medium">
-                      ⏱️ You scored {myScore}% in {myTime}s. Waiting for {c.challenger_username} to play in response.
-                    </p>
-                  )}
-
-                  {/* Score breakdown footer */}
-                  <div className="flex items-center justify-between text-slate-500 text-[11px] pt-1.5 border-t border-slate-100">
+                  <div className="flex items-center justify-between text-ink-400 text-[11px] pt-1.5 border-t border-parchment-200">
                     <span>
-                      Your Score: <strong className="text-slate-800">
-                        {myScore !== null ? `${myScore}% (${myTime || 0}s)` : 'Not Played'}
-                      </strong>
+                      You: <strong className="text-ink-900">{myScore !== null ? `${myScore}% (${myTime || 0}s)` : 'Not Played'}</strong>
                     </span>
                     <span>
-                      Their Score: <strong className="text-slate-800">
-                        {theirScore !== null ? `${theirScore}% (${theirTime || 0}s)` : 'Pending'}
-                      </strong>
+                      {opponentName}: <strong className="text-ink-900">{theirScore !== null ? `${theirScore}% (${theirTime || 0}s)` : 'Pending'}</strong>
                     </span>
                   </div>
                 </div>
@@ -545,35 +617,128 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
         )}
       </div>
 
-      {/* Category Selection Modal for 1v1 Challenge */}
-      {challengeTargetUser && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-white w-full max-w-md rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95 max-h-[85vh] flex flex-col">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
-                  <Swords className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-base font-black text-slate-900 leading-tight">
-                    Challenge @{challengeTargetUser}
-                  </h3>
-                  <p className="text-[11px] text-slate-500 font-medium">
-                    Pick the Scripture Book or Doctrinal Category
-                  </p>
-                </div>
+      {/* SIDE-BY-SIDE STAT COMPARISON MODAL */}
+      {comparedFriend && (
+        <div className="fixed inset-0 z-50 bg-ink-900/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in">
+          <div className="bg-parchment-50 w-full max-w-md rounded-t-3xl sm:rounded-2xl p-5 shadow-2xl border border-parchment-300 space-y-4 max-h-[90vh] overflow-y-auto animate-in slide-in-from-bottom-6">
+            <div className="flex items-center justify-between pb-3 border-b border-parchment-200">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-widest text-sanctuary-700 block">
+                  Head-to-Head Comparison
+                </span>
+                <h3 className="text-base font-display font-bold text-ink-900">
+                  {myStats.username} vs {comparedFriend.username}
+                </h3>
               </div>
               <button
-                onClick={() => setChallengeTargetUser(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100"
+                onClick={() => setComparedFriend(null)}
+                className="p-1.5 rounded-lg hover:bg-parchment-200 text-ink-400 hover:text-ink-800"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <p className="text-xs text-slate-600 font-medium">
-              Choose the category of scripture memory drills for this head-to-head challenge:
-            </p>
+            {/* Player Header Badges */}
+            <div className="grid grid-cols-2 gap-3 text-center">
+              <div className="p-3 rounded-xl bg-sanctuary-50 border border-sanctuary-200">
+                <div className="w-10 h-10 rounded-xl bg-sanctuary-700 text-brass-200 font-display font-bold text-sm uppercase flex items-center justify-center mx-auto mb-1">
+                  {(myStats.username || 'Y').charAt(0)}
+                </div>
+                <span className="text-xs font-extrabold text-ink-900 block truncate">{myStats.username} (You)</span>
+              </div>
+              <div className="p-3 rounded-xl bg-brass-50 border border-brass-200">
+                <div className="w-10 h-10 rounded-xl bg-brass-500 text-ink-900 font-display font-bold text-sm uppercase flex items-center justify-center mx-auto mb-1">
+                  {(comparedFriend.username || 'F').charAt(0)}
+                </div>
+                <span className="text-xs font-extrabold text-ink-900 block truncate">{comparedFriend.username}</span>
+              </div>
+            </div>
+
+            {/* Multi-Stat Bars */}
+            <div className="space-y-2.5">
+              {METRICS.map((m) => {
+                const Icon = m.icon;
+                const myVal = m.value(myStats);
+                const theirVal = m.value(comparedFriend);
+                const maxVal = Math.max(myVal, theirVal, 1);
+                const myPct = Math.round((myVal / maxVal) * 100);
+                const theirPct = Math.round((theirVal / maxVal) * 100);
+                const iLead = myVal > theirVal;
+                const theyLead = theirVal > myVal;
+
+                return (
+                  <div key={m.id} className="p-2.5 rounded-xl bg-white border border-parchment-200 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className={`font-black tabular-nums ${iLead ? 'text-sanctuary-700' : 'text-ink-600'}`}>
+                        {m.format(myStats)} {iLead ? '★' : ''}
+                      </span>
+                      <span className="font-bold uppercase tracking-wider text-[10px] text-ink-400 flex items-center gap-1">
+                        <Icon className="w-3 h-3" /> {m.label}
+                      </span>
+                      <span className={`font-black tabular-nums ${theyLead ? 'text-brass-700' : 'text-ink-600'}`}>
+                        {theyLead ? '★ ' : ''}{m.format(comparedFriend)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div className="h-2 rounded-full bg-parchment-200 overflow-hidden flex justify-end">
+                        <div className="h-full bg-sanctuary-600 rounded-full" style={{ width: `${myPct}%` }} />
+                      </div>
+                      <div className="h-2 rounded-full bg-parchment-200 overflow-hidden">
+                        <div className="h-full bg-brass-500 rounded-full" style={{ width: `${theirPct}%` }} />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                onClick={() => {
+                  const target = comparedFriend.username;
+                  setComparedFriend(null);
+                  handleOpenChallengeModal(target);
+                }}
+                className="flex-1 py-3 btn-sanctuary rounded-xl font-black text-xs flex items-center justify-center gap-1.5"
+              >
+                <Swords className="w-4 h-4 text-brass-200" /> Challenge to 1v1 Duel
+              </button>
+              <button
+                onClick={() => setComparedFriend(null)}
+                className="px-4 py-3 bg-parchment-200 text-ink-800 rounded-xl font-bold text-xs"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Category Selection Modal for 1v1 Challenge */}
+      {challengeTargetUser && (
+        <div className="fixed inset-0 z-50 bg-ink-900/65 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-parchment-50 w-full max-w-md rounded-2xl p-5 shadow-2xl border border-parchment-300 space-y-4 animate-in zoom-in-95 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-parchment-200">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-sanctuary-700 text-brass-200 flex items-center justify-center">
+                  <Swords className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-display font-bold text-ink-900 leading-tight">
+                    Challenge @{challengeTargetUser}
+                  </h3>
+                  <p className="text-[11px] text-ink-600 font-medium">
+                    Pick the Scripture Track for this Duel
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setChallengeTargetUser(null)}
+                className="p-1.5 text-ink-400 hover:text-ink-800 rounded-lg hover:bg-parchment-200"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
 
             <div className="flex-1 overflow-y-auto space-y-2 pr-1">
               {journeys.map((j) => {
@@ -582,21 +747,21 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
                   <div
                     key={j.id}
                     onClick={() => setSelectedCategory(j.id)}
-                    className={`p-3 rounded-2xl border cursor-pointer transition flex items-center justify-between ${
+                    className={`p-3 rounded-xl border cursor-pointer transition flex items-center justify-between ${
                       isSelected
-                        ? 'bg-blue-50/90 border-blue-600 shadow-sm ring-1 ring-blue-500'
-                        : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                        ? 'bg-sanctuary-50 border-sanctuary-600 shadow-sm'
+                        : 'bg-white border-parchment-300 hover:border-sanctuary-500/50'
                     }`}
                   >
                     <div className="flex items-center gap-2.5">
                       <span className="text-base">{j.category?.includes('Soul') ? '✝' : '📜'}</span>
                       <div>
-                        <span className="text-xs font-black text-slate-900 block leading-tight">{j.title}</span>
-                        <span className="text-[10px] text-slate-500 font-medium">{j.category}</span>
+                        <span className="text-xs font-extrabold text-ink-900 block leading-tight">{j.title}</span>
+                        <span className="text-[10px] text-ink-400 font-medium">{j.category}</span>
                       </div>
                     </div>
                     {isSelected && (
-                      <div className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center text-xs font-bold">
+                      <div className="w-5 h-5 rounded-full bg-sanctuary-700 text-parchment-50 flex items-center justify-center text-xs font-bold">
                         ✓
                       </div>
                     )}
@@ -608,13 +773,13 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
             <div className="pt-2 flex gap-2">
               <button
                 onClick={handleConfirmSendChallenge}
-                className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-xs uppercase tracking-wider btn-3d shadow-md flex items-center justify-center gap-2"
+                className="flex-1 py-3 btn-sanctuary rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2"
               >
-                <Swords className="w-4 h-4 text-yellow-300" /> Send Challenge
+                <Swords className="w-4 h-4 text-brass-200" /> Send Challenge
               </button>
               <button
                 onClick={() => setChallengeTargetUser(null)}
-                className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-bold text-xs"
+                className="px-4 py-3 bg-parchment-200 text-ink-800 rounded-xl font-bold text-xs"
               >
                 Cancel
               </button>

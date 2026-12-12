@@ -4,68 +4,61 @@
 
 @layer base {
   body {
-    @apply bg-slate-50 text-slate-900 font-sans antialiased select-none;
+    background-color: #F6F1E6;
+    color: #181614;
+    @apply font-sans antialiased select-none;
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* Ensure inputs are ALWAYS crisp dark text on light backgrounds regardless of OS Dark Mode */
+  /* Ensure inputs are ALWAYS crisp dark ink on clean paper regardless of OS Dark Mode */
   input, textarea, select {
-    color: #0f172a !important; /* slate-900 */
-    background-color: #ffffff;
+    color: #181614 !important;
+    background-color: #FFFDF8;
   }
   input::placeholder, textarea::placeholder {
-    color: #94a3b8 !important; /* slate-400 */
+    color: #8A8177 !important;
   }
 }
 
-/* Duolingo-style 3D tactile push buttons */
+/* Heirloom Manuscript Cards & Refined Press Controls */
+.card-heirloom {
+  background-color: #FFFDF8;
+  border: 1px solid #E2D7C3;
+  box-shadow: 0 2px 10px -2px rgba(27, 67, 50, 0.06), 0 1px 2px rgba(24, 22, 20, 0.04);
+}
+
+.btn-sanctuary {
+  background: linear-gradient(180deg, #245741 0%, #1B4332 100%);
+  color: #FFFDF8;
+  box-shadow: 0 4px 12px -2px rgba(27, 67, 50, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+.btn-sanctuary:active {
+  transform: scale(0.98);
+  filter: brightness(0.95);
+}
+
+.btn-brass {
+  background: linear-gradient(180deg, #D9A441 0%, #B8801C 100%);
+  color: #181614;
+  box-shadow: 0 4px 12px -2px rgba(184, 128, 28, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+.btn-brass:active {
+  transform: scale(0.98);
+}
+
+/* Subtle compatibility alias for refined tactile press */
 .btn-3d {
-  transition: all 0.1s ease-in-out;
-  box-shadow: 0 4px 0 0 rgba(0, 0, 0, 0.15);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+  box-shadow: 0 4px 12px -3px rgba(24, 22, 20, 0.18);
 }
-
 .btn-3d:active {
-  transform: translateY(3px);
-  box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.15);
+  transform: scale(0.98);
+  box-shadow: 0 1px 4px -1px rgba(24, 22, 20, 0.16);
 }
 
-.btn-3d-green {
-  background-color: #58cc02;
-  box-shadow: 0 4px 0 0 #46a302;
-}
-.btn-3d-green:active {
-  transform: translateY(3px);
-  box-shadow: 0 1px 0 0 #46a302;
-}
-
-.btn-3d-blue {
-  background-color: #1cb0f6;
-  box-shadow: 0 4px 0 0 #1899d6;
-}
-.btn-3d-blue:active {
-  transform: translateY(3px);
-  box-shadow: 0 1px 0 0 #1899d6;
-}
-
-.btn-3d-gold {
-  background-color: #ffc800;
-  box-shadow: 0 4px 0 0 #e5b400;
-}
-.btn-3d-gold:active {
-  transform: translateY(3px);
-  box-shadow: 0 1px 0 0 #e5b400;
-}
-
-.btn-3d-white {
-  background-color: #ffffff;
-  box-shadow: 0 4px 0 0 #e2e8f0;
-}
-.btn-3d-white:active {
-  transform: translateY(3px);
-  box-shadow: 0 1px 0 0 #e2e8f0;
-}
-
-/* Custom scrollbars */
+/* Custom warm scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -74,6 +67,55 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #D4C7AE;
   border-radius: 9999px;
+}
+
+/* Reward count-up & celebration animations */
+@keyframes rewardPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes bankPulse {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.1); }
+  100% { transform: scale(1); }
+}
+
+@keyframes floatDeltaUp {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.85);
+  }
+  25% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-26px) scale(0.95);
+  }
+}
+
+.animate-gem-pop {
+  animation: rewardPopIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-bank-pulse {
+  animation: bankPulse 0.32s ease-out;
+}
+
+.animate-float-gem {
+  animation: floatDeltaUp 0.85s ease-out forwards;
 }

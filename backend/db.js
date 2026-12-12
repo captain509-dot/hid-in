@@ -43,9 +43,263 @@ function writeDb(data) {
   }
 }
 
+const STREAK_KEEP_COST = 100;
+
+function getEffectiveDate(localDate) {
+  if (typeof localDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(localDate.trim())) {
+    return localDate.trim();
+  }
+  return new Date().toISOString().split('T')[0];
+}
+
+function getYesterdayDate(dateStr) {
+  const match = String(dateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return getEffectiveDate();
+  const prev = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) - 1));
+  return `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, '0')}-${String(prev.getUTCDate()).padStart(2, '0')}`;
+}
+
+function normalizeIsoToDate(val) {
+  if (!val || typeof val !== 'string') return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return val.trim();
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().split('T')[0];
+}
+
+function getUserCoins(user) {
+  if (!user) return 0;
+  if (typeof user.coins === 'number') return user.coins;
+  if (typeof user.gems === 'number') return user.gems;
+  return 0;
+}
+
+function calculateLessonRewards({
+  isFirstLessonOfDay = false,
+  wasAlreadyCompleted = false,
+  elapsedSeconds = 60,
+  accuracy = 100,
+  isUnitCompletion = false,
+  isSectionFinal = false
+} = {}) {
+  const sectionFinal = !!(isSectionFinal || isUnitCompletion);
+
+  // XP (replaces old Diamonds performance formula — adds up forever to rank vs Friends)
+  let baseXp = 5;
+  let baseLabel = 'Lesson Complete';
+  if (wasAlreadyCompleted) {
+    baseXp = 3;
+    baseLabel = 'Lesson Replay';
+  } else if (isFirstLessonOfDay) {
+    baseXp = 10;
+    baseLabel = 'First Lesson Today';
+  }
+
+  let speedBonus = 0;
+  let speedLabel = null;
+  const safeSec = typeof elapsedSeconds === 'number' && elapsedSeconds >= 0 ? elapsedSeconds : 300;
+  if (safeSec < 60) {
+    speedBonus = 10;
+    speedLabel = 'Speed Bonus (< 1 min)';
+  } else if (safeSec < 120) {
+    speedBonus = 5;
+    speedLabel = 'Speed Bonus (< 2 min)';
+  } else if (safeSec < 300) {
+    speedBonus = 1;
+    speedLabel = 'Speed Bonus (< 5 min)';
+  }
+
+  let accuracyBonus = 0;
+  let accuracyLabel = null;
+  const safeAcc = typeof accuracy === 'number' ? accuracy : 0;
+  if (safeAcc >= 100) {
+    accuracyBonus = 10;
+    accuracyLabel = 'Perfect 100% Accuracy';
+  } else if (safeAcc >= 90) {
+    accuracyBonus = 5;
+    accuracyLabel = '90%+ Accuracy Bonus';
+  } else if (safeAcc >= 80) {
+    accuracyBonus = 3;
+    accuracyLabel = '80%+ Accuracy Bonus';
+  }
+
+  const subtotal = baseXp + speedBonus + accuracyBonus;
+  const multiplier = sectionFinal ? 2 : 1;
+  const unitPrizeBonus = sectionFinal ? subtotal : 0;
+  const totalXp = subtotal * multiplier;
+
+  // Coins (separate rule: 1 per lesson, 5 for first of day, 10 for final in section, 15 if both)
+  const firstOfDayCoins = isFirstLessonOfDay ? 5 : 0;
+  const sectionFinalCoins = sectionFinal ? 10 : 0;
+  const specialSum = firstOfDayCoins + sectionFinalCoins;
+  const totalCoins = specialSum > 0 ? specialSum : 1;
+
+  let coinLabel = 'Lesson Completed';
+  if (isFirstLessonOfDay && sectionFinal) {
+    coinLabel = 'First Lesson Today + Section Final';
+  } else if (sectionFinal) {
+    coinLabel = 'Section Final Lesson';
+  } else if (isFirstLessonOfDay) {
+    coinLabel = 'First Lesson Today';
+  }
+
+  return {
+    baseXp,
+    baseLabel,
+    speedBonus,
+    speedLabel,
+    accuracyBonus,
+    accuracyLabel,
+    subtotal,
+    isUnitCompletion: sectionFinal,
+    isSectionFinal: sectionFinal,
+    multiplier,
+    unitPrizeBonus,
+    totalXp,
+    baseCoins: specialSum > 0 ? 0 : 1,
+    firstOfDayCoins,
+    sectionFinalCoins,
+    totalCoins,
+    coinLabel
+  };
+}
+
+function diffCalendarDays(earlierDateStr, laterDateStr) {
+  if (!earlierDateStr || !laterDateStr) return null;
+  const eMatch = String(earlierDateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const lMatch = String(laterDateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!eMatch || !lMatch) return null;
+  const utc1 = Date.UTC(Number(eMatch[1]), Number(eMatch[2]) - 1, Number(eMatch[3]));
+  const utc2 = Date.UTC(Number(lMatch[1]), Number(lMatch[2]) - 1, Number(lMatch[3]));
+  return Math.round((utc2 - utc1) / (1000 * 60 * 60 * 24));
+}
+
+function applyStreakExpiration(user, localDate) {
+  if (!user) return false;
+  const today = getEffectiveDate(localDate);
+  if (!user.last_active_date) return false;
+  const diffDays = diffCalendarDays(user.last_active_date, today);
+  if (diffDays !== null && diffDays > 1 && (user.streak || 0) > 0) {
+    const missedDays = diffDays - 1;
+    const freezes = user.streak_freezes || 0;
+    if (freezes >= missedDays) {
+      user.streak_freezes = freezes - missedDays;
+      user.last_active_date = getYesterdayDate(today);
+      user.streak_saved_date = today;
+      return true;
+    }
+    // Preserve expired streak so user can restore it for 100 coins
+    user.lost_streak = user.streak;
+    user.lost_streak_date = user.last_active_date;
+    user.streak = 0;
+    return true;
+  }
+  return false;
+}
+
+function applyDailyActivity(user, localDate) {
+  if (!user) return false;
+  const today = getEffectiveDate(localDate);
+  applyStreakExpiration(user, today);
+  let changed = false;
+  if (!user.last_active_date) {
+    user.streak = 1;
+    user.last_active_date = today;
+    changed = true;
+  } else {
+    const diffDays = diffCalendarDays(user.last_active_date, today);
+    if (diffDays === null || diffDays > 1) {
+      user.streak = 1;
+      user.last_active_date = today;
+      changed = true;
+    } else if (diffDays === 1) {
+      user.streak = (user.streak || 0) + 1;
+      user.last_active_date = today;
+      changed = true;
+    } else {
+      const nextStreak = Math.max(1, user.streak || 0);
+      if (user.streak !== nextStreak) {
+        user.streak = nextStreak;
+        changed = true;
+      }
+    }
+  }
+  user.longest_streak = Math.max(user.longest_streak || 0, user.streak || 0);
+  return changed;
+}
+
+function computeUserStats(data, user) {
+  if (!user) return null;
+  const userLessons = data.completed_lessons.filter(c => c.user_id === user.id);
+  const userProgress = data.user_progress.filter(p => p.user_id === user.id);
+  const userChallenges = data.challenges.filter(
+    c =>
+      c.status === 'completed' &&
+      (c.challenger_id === user.id ||
+        c.opponent_id === user.id ||
+        (user.username &&
+          ((c.challenger_username && c.challenger_username.toLowerCase() === user.username.toLowerCase()) ||
+            (c.opponent_username && c.opponent_username.toLowerCase() === user.username.toLowerCase()))))
+  );
+
+  const uniqueLessonsPassed = new Set(userLessons.map(c => c.lesson_id)).size;
+  const levels_passed = Math.max(uniqueLessonsPassed, user.levels_passed || 0);
+
+  const recordedLessonTime = userLessons.reduce(
+    (sum, c) => sum + (typeof c.elapsed_seconds === 'number' && c.elapsed_seconds > 0 ? c.elapsed_seconds : 0),
+    0
+  );
+  const total_time_seconds = Math.max(recordedLessonTime, user.total_time_seconds || 0);
+
+  let avg_accuracy = 0;
+  if ((user.accuracy_count || 0) > 0) {
+    avg_accuracy = Math.round((user.accuracy_sum || 0) / user.accuracy_count);
+  } else if (userLessons.length > 0) {
+    const sum = userLessons.reduce((acc, c) => acc + (typeof c.score === 'number' ? c.score : 0), 0);
+    avg_accuracy = Math.round(sum / userLessons.length);
+  }
+
+  const verses_practiced = userProgress.length;
+  const verses_mastered = userProgress.filter(p => p.times_correct >= 3 && p.needs_review === 0).length;
+
+  const uLower = (user.username || '').toLowerCase();
+  const duelWinsComputed = userChallenges.filter(
+    c => c.winner_username && c.winner_username.toLowerCase() === uLower
+  ).length;
+  const duel_wins = Math.max(duelWinsComputed, user.duel_wins || 0);
+  const longest_streak = Math.max(user.longest_streak || 0, user.streak || 0);
+  const coins = getUserCoins(user);
+
+  return {
+    id: user.id,
+    username: user.username,
+    streak: user.streak || 0,
+    longest_streak,
+    xp: user.xp || 0,
+    coins,
+    gems: coins, // backwards-compatible alias
+    total_time_seconds,
+    levels_passed,
+    avg_accuracy,
+    verses_practiced,
+    verses_mastered,
+    duel_wins,
+    last_active_date: user.last_active_date || null,
+    streak_freezes: user.streak_freezes || 0,
+    lost_streak: user.lost_streak || 0,
+    lost_streak_date: user.lost_streak_date || null,
+    streak_saved_date: user.streak_saved_date || null,
+    coins_updated_at: user.coins_updated_at || user.gems_updated_at || 0
+  };
+}
+
 export const db = {
   get: readDb,
   save: writeDb,
+  computeUserStats(user) {
+    const data = readDb();
+    return computeUserStats(data, user);
+  },
 
   // User queries
   findUserByUsername(username) {
@@ -67,16 +321,104 @@ export const db = {
     const data = readDb();
     const newUser = {
       id: data.users.length > 0 ? Math.max(...data.users.map(u => u.id)) + 1 : 1,
-      streak: 1,
-      last_active_date: new Date().toISOString().split('T')[0],
+      streak: 0,
+      longest_streak: 0,
+      last_active_date: null,
+      streak_freezes: 0,
+      lost_streak: 0,
+      lost_streak_date: null,
+      coins: 100,
       gems: 100,
       xp: 0,
+      total_time_seconds: 0,
+      levels_passed: 0,
+      accuracy_sum: 0,
+      accuracy_count: 0,
+      duel_wins: 0,
       created_at: new Date().toISOString(),
       ...user
     };
     data.users.push(newUser);
     writeDb(data);
     return newUser;
+  },
+
+  syncUserStreak(userId, localDate) {
+    const data = readDb();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return null;
+    let mutated = false;
+    if (typeof user.coins !== 'number') {
+      user.coins = typeof user.gems === 'number' ? user.gems : 100;
+      mutated = true;
+    }
+    if (applyStreakExpiration(user, localDate)) {
+      mutated = true;
+    }
+    if (mutated) writeDb(data);
+    return user;
+  },
+
+  repairUserStreak(userId, localDate) {
+    const data = readDb();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return { error: 'User not found' };
+
+    const today = getEffectiveDate(localDate);
+    applyStreakExpiration(user, today);
+
+    const lostStreak = user.lost_streak || 0;
+    if (lostStreak <= 0 || lostStreak <= (user.streak || 0)) {
+      return { error: 'No expired streak available to restore' };
+    }
+    const currentCoins = getUserCoins(user);
+    if (currentCoins < STREAK_KEEP_COST) {
+      return { error: `You need ${STREAK_KEEP_COST} coins to restore your streak` };
+    }
+
+    const activeToday = user.last_active_date === today && (user.streak || 0) > 0;
+    user.coins = currentCoins - STREAK_KEEP_COST;
+    user.gems = user.coins;
+    user.streak = activeToday ? lostStreak + 1 : lostStreak;
+    user.longest_streak = Math.max(user.longest_streak || 0, user.streak || 0);
+    user.last_active_date = activeToday ? today : getYesterdayDate(today);
+    user.lost_streak = 0;
+    user.lost_streak_date = null;
+    user.coins_updated_at = Date.now();
+    user.gems_updated_at = user.coins_updated_at;
+
+    writeDb(data);
+    return { user };
+  },
+
+  buyStreakFreeze(userId) {
+    const data = readDb();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return { error: 'User not found' };
+
+    const currentCoins = getUserCoins(user);
+    if (currentCoins < STREAK_KEEP_COST) {
+      return { error: `You need ${STREAK_KEEP_COST} coins to get a Streak Freeze` };
+    }
+
+    user.coins = currentCoins - STREAK_KEEP_COST;
+    user.gems = user.coins;
+    user.streak_freezes = (user.streak_freezes || 0) + 1;
+    user.coins_updated_at = Date.now();
+    user.gems_updated_at = user.coins_updated_at;
+
+    writeDb(data);
+    return { user };
+  },
+
+  dismissLostStreak(userId) {
+    const data = readDb();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return null;
+    user.lost_streak = 0;
+    user.lost_streak_date = null;
+    writeDb(data);
+    return user;
   },
 
   updateUser(id, updates) {
@@ -95,13 +437,7 @@ export const db = {
     const q = query.toLowerCase();
     return data.users
       .filter(u => u.id !== excludeUserId && u.username.toLowerCase().includes(q))
-      .map(u => ({
-        id: u.id,
-        username: u.username,
-        streak: u.streak,
-        xp: u.xp,
-        gems: u.gems
-      }));
+      .map(u => computeUserStats(data, u));
   },
 
   // User Progress
@@ -110,9 +446,9 @@ export const db = {
     return data.user_progress.filter(p => p.user_id === userId);
   },
 
-  recordVerseResult(userId, verseId, isCorrect) {
+  recordVerseResult(userId, verseId, isCorrect, localDate) {
     const data = readDb();
-    const today = new Date().toISOString().split('T')[0];
+    const today = getEffectiveDate(localDate);
     let record = data.user_progress.find(p => p.user_id === userId && p.verse_id === verseId);
 
     if (!record) {
@@ -132,19 +468,15 @@ export const db = {
       record.last_reviewed_date = today;
       if (isCorrect) {
         record.times_correct += 1;
-        // If they get it right multiple times, mark as not needing review
         if (record.times_correct >= 3 && record.times_correct > record.times_incorrect * 2) {
           record.needs_review = 0;
         }
       } else {
         record.times_incorrect += 1;
-        record.needs_review = 1; // Mark as weak verse
+        record.needs_review = 1;
       }
 
-      // Calculate days difference
-      const d1 = new Date(record.first_learned_date);
-      const d2 = new Date(today);
-      const diffDays = Math.max(1, Math.floor((d2 - d1) / (1000 * 60 * 60 * 24)) + 1);
+      const diffDays = Math.max(1, (diffCalendarDays(record.first_learned_date, today) || 0) + 1);
       record.days_learned = diffDays;
     }
 
@@ -153,42 +485,79 @@ export const db = {
   },
 
   // Completed Lessons
-  recordCompletedLesson(userId, lessonId, score) {
+  recordCompletedLesson(userId, lessonId, score, localDate, options = {}) {
     const data = readDb();
+    const today = getEffectiveDate(localDate);
+    const userCompleted = data.completed_lessons.filter(c => c.user_id === userId);
+    const wasAlreadyCompleted =
+      typeof options.wasAlreadyCompleted === 'boolean'
+        ? options.wasAlreadyCompleted
+        : userCompleted.some(c => c.lesson_id === lessonId);
+    const completedTodayCount = userCompleted.filter(
+      c => (c.local_date || normalizeIsoToDate(c.completed_at)) === today
+    ).length;
+    const isFirstLessonOfDay =
+      typeof options.isFirstLessonOfDay === 'boolean'
+        ? options.isFirstLessonOfDay
+        : completedTodayCount === 0;
+    const isSectionFinal = !!(options.isSectionFinal || options.isUnitCompletion);
+
+    const reward = calculateLessonRewards({
+      isFirstLessonOfDay,
+      wasAlreadyCompleted,
+      elapsedSeconds: options.elapsedSeconds,
+      accuracy: score,
+      isUnitCompletion: sectionFinalFlag(options),
+      isSectionFinal
+    });
+
+    const elapsedSec =
+      typeof options.elapsedSeconds === 'number' && options.elapsedSeconds > 0
+        ? Math.round(options.elapsedSeconds)
+        : 0;
+
     const entry = {
       id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
       user_id: userId,
       lesson_id: lessonId,
       score,
+      elapsed_seconds: elapsedSec,
+      xp_earned: reward.totalXp,
+      coins_earned: reward.totalCoins,
+      local_date: today,
       completed_at: new Date().toISOString()
     };
     data.completed_lessons.push(entry);
 
-    // Update streak and XP
     const user = data.users.find(u => u.id === userId);
+    const xpBefore = user ? (user.xp || 0) : 0;
+    const coinsBefore = user ? getUserCoins(user) : 0;
+
     if (user) {
-      const today = new Date().toISOString().split('T')[0];
-      if (user.last_active_date !== today) {
-        const lastActive = user.last_active_date ? new Date(user.last_active_date) : null;
-        const now = new Date(today);
-        if (lastActive) {
-          const diffDays = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
-          if (diffDays === 1) {
-            user.streak = (user.streak || 0) + 1;
-          } else if (diffDays > 1) {
-            user.streak = 1;
-          }
-        } else {
-          user.streak = 1;
-        }
-        user.last_active_date = today;
-      }
-      user.xp = (user.xp || 0) + 20;
-      user.gems = (user.gems || 0) + 5;
+      applyDailyActivity(user, localDate);
+      user.xp = xpBefore + reward.totalXp;
+      user.coins = coinsBefore + reward.totalCoins;
+      user.gems = user.coins;
+      user.coins_updated_at = Date.now();
+      user.gems_updated_at = user.coins_updated_at;
+      user.total_time_seconds = (user.total_time_seconds || 0) + elapsedSec;
+      user.accuracy_sum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
+      user.accuracy_count = (user.accuracy_count || 0) + 1;
+      const uniqueIds = new Set(data.completed_lessons.filter(c => c.user_id === userId).map(c => c.lesson_id));
+      user.levels_passed = Math.max(user.levels_passed || 0, uniqueIds.size);
     }
 
     writeDb(data);
-    return { entry, user };
+    const userStats = user ? computeUserStats(data, user) : null;
+    return {
+      entry,
+      user: userStats || user,
+      reward,
+      xpBefore,
+      xpAfter: user ? user.xp : xpBefore + reward.totalXp,
+      coinsBefore,
+      coinsAfter: user ? user.coins : coinsBefore + reward.totalCoins
+    };
   },
 
   getUserCompletedLessons(userId) {
@@ -196,11 +565,11 @@ export const db = {
     return data.completed_lessons.filter(c => c.user_id === userId);
   },
 
-  // Friends
+  // Friends & Leaderboard
   addFriend(userId, friendId) {
     const data = readDb();
-    const exists = data.friends.some(f => 
-      (f.user_id === userId && f.friend_id === friendId) || 
+    const exists = data.friends.some(f =>
+      (f.user_id === userId && f.friend_id === friendId) ||
       (f.user_id === friendId && f.friend_id === userId)
     );
     if (!exists && userId !== friendId) {
@@ -223,13 +592,23 @@ export const db = {
     const friendIds = friendRelations.map(f => f.user_id === userId ? f.friend_id : f.user_id);
     return data.users
       .filter(u => friendIds.includes(u.id))
+      .map(u => computeUserStats(data, u));
+  },
+
+  getFriendsLeaderboard(userId) {
+    const data = readDb();
+    const me = data.users.find(u => u.id === userId);
+    const friendRelations = data.friends.filter(f => f.user_id === userId || f.friend_id === userId);
+    const friendIds = new Set(friendRelations.map(f => f.user_id === userId ? f.friend_id : f.user_id));
+    if (me) friendIds.add(me.id);
+
+    return data.users
+      .filter(u => friendIds.has(u.id))
       .map(u => ({
-        id: u.id,
-        username: u.username,
-        streak: u.streak,
-        xp: u.xp,
-        gems: u.gems
-      }));
+        ...computeUserStats(data, u),
+        isCurrentUser: u.id === userId
+      }))
+      .sort((a, b) => (b.xp || 0) - (a.xp || 0));
   },
 
   // 1v1 Challenges
@@ -247,7 +626,7 @@ export const db = {
       opponent_score: null,
       opponent_time: null,
       winner_username: null,
-      status: 'pending_acceptance', // Initial status: "Pending Acception" for challenger
+      status: 'pending_acceptance',
       verses_json: versesJson,
       created_at: new Date().toISOString()
     };
@@ -287,18 +666,30 @@ export const db = {
       .reverse();
   },
 
-  updateChallengeScore(challengeId, userId, username, score, timeSeconds) {
+  updateChallengeScore(challengeId, userId, username, score, timeSeconds, localDate) {
     const data = readDb();
     const ch = data.challenges.find(c => c.id === challengeId);
     if (!ch) return null;
 
     const uLower = (username || '').toLowerCase().trim();
+    const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? Math.round(timeSeconds) : 30;
+
+    const player = data.users.find(u =>
+      (userId && u.id === userId) ||
+      (uLower && u.username && u.username.toLowerCase() === uLower)
+    );
+    if (player) {
+      applyDailyActivity(player, localDate);
+      player.total_time_seconds = (player.total_time_seconds || 0) + safeTime;
+      player.accuracy_sum = (player.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
+      player.accuracy_count = (player.accuracy_count || 0) + 1;
+      player.xp = (player.xp || 0) + 10;
+    }
+
     const isChallenger = (userId && ch.challenger_id === userId) ||
       (uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower);
     const isOpponent = (userId && ch.opponent_id === userId) ||
       (uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower);
-
-    const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? timeSeconds : 30;
 
     if (isChallenger) {
       ch.challenger_score = score;
@@ -307,7 +698,6 @@ export const db = {
       ch.opponent_score = score;
       ch.opponent_time = safeTime;
     } else {
-      // Fallback: fill first open slot
       if (ch.opponent_score === null && ch.challenger_score !== null) {
         ch.opponent_score = score;
         ch.opponent_time = safeTime;
@@ -317,19 +707,14 @@ export const db = {
       }
     }
 
-    // Lifecycle state transitions:
-    // If only one player has submitted, the duel is "ready" for the other player to respond!
     if ((ch.challenger_score !== null && ch.opponent_score === null) ||
         (ch.opponent_score !== null && ch.challenger_score === null)) {
       ch.status = 'ready';
     }
 
-    // Both players have submitted: compute winner and mark completed
     if (ch.challenger_score !== null && ch.opponent_score !== null) {
       ch.status = 'completed';
 
-      // 1. Accuracy is primary (% correct)
-      // 2. If tied in accuracy, tie-breaker is elapsed time (lower seconds wins)
       let winnerUsername = null;
       let winnerId = null;
 
@@ -340,7 +725,6 @@ export const db = {
         winnerUsername = ch.opponent_username;
         winnerId = ch.opponent_id;
       } else {
-        // Accuracy tie: check completion time
         const cTime = typeof ch.challenger_time === 'number' ? ch.challenger_time : 999;
         const oTime = typeof ch.opponent_time === 'number' ? ch.opponent_time : 999;
 
@@ -357,13 +741,18 @@ export const db = {
 
       ch.winner_username = winnerUsername;
 
-      // Award Gems to the victor
+      // Award +25 XP and +5 Coins to the victor
+      let winner = null;
       if (winnerId) {
-        const winner = data.users.find(u => u.id === winnerId);
-        if (winner) winner.gems = (winner.gems || 0) + 25;
+        winner = data.users.find(u => u.id === winnerId);
       } else if (winnerUsername && winnerUsername !== 'Tie') {
-        const winner = data.users.find(u => u.username.toLowerCase() === winnerUsername.toLowerCase());
-        if (winner) winner.gems = (winner.gems || 0) + 25;
+        winner = data.users.find(u => u.username.toLowerCase() === winnerUsername.toLowerCase());
+      }
+      if (winner) {
+        winner.xp = (winner.xp || 0) + 25;
+        winner.coins = getUserCoins(winner) + 5;
+        winner.gems = winner.coins;
+        winner.duel_wins = (winner.duel_wins || 0) + 1;
       }
     }
 
@@ -381,9 +770,9 @@ export const db = {
     }
 
     if (action === 'accept') {
-      ch.status = 'accepted'; // Accepted -> receiver immediately starts challenge; sender sees "Pending"
+      ch.status = 'accepted';
     } else if (action === 'decline') {
-      ch.status = 'declined'; // Declined -> sender notified, can challenge again
+      ch.status = 'declined';
     }
 
     writeDb(data);
@@ -417,14 +806,14 @@ export const db = {
       created_at: new Date().toISOString()
     };
     data.submitted_responses.push(newEntry);
-    
-    // Reward user for contributing scripture
+
     const user = data.users.find(u => u.id === userId);
     if (user) {
-      user.gems = (user.gems || 0) + 15;
       user.xp = (user.xp || 0) + 30;
+      user.coins = getUserCoins(user) + 5;
+      user.gems = user.coins;
     }
-    
+
     writeDb(data);
     return newEntry;
   },
@@ -436,15 +825,15 @@ export const db = {
     data.reset_tokens.push({
       contact,
       token,
-      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString() // 15 mins
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString()
     });
     writeDb(data);
   },
 
   verifyResetToken(contact, token) {
     const data = readDb();
-    const record = data.reset_tokens.find(t => 
-      t.contact.toLowerCase() === contact.toLowerCase() && 
+    const record = data.reset_tokens.find(t =>
+      t.contact.toLowerCase() === contact.toLowerCase() &&
       t.token === token &&
       new Date(t.expires_at) > new Date()
     );
@@ -457,3 +846,7 @@ export const db = {
     writeDb(data);
   }
 };
+
+function sectionFinalFlag(options) {
+  return !!(options.isSectionFinal || options.isUnitCompletion);
+}

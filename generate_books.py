@@ -119,15 +119,17 @@ JOURNEY_CONFIGS = [
 def make_verse_id(ref):
     return re.sub(r'[^a-zA-Z0-9]+', '-', ref.lower()).strip('-')
 
-def split_chapter_into_unit_chunks(verses, target=7):
+def split_chapter_into_unit_chunks(verses, target=3, min_size=2, max_size=4):
     total = len(verses)
-    if total <= 8:
+    if total <= max_size:
         return [verses]
     num_units = round(total / target)
     if num_units < 2:
         num_units = 2
-    while (total / num_units) > 8:
+    while (total / num_units) > max_size:
         num_units += 1
+    while num_units > 1 and (total // num_units) < min_size:
+        num_units -= 1
     units = []
     base_size = total // num_units
     remainder = total % num_units
@@ -168,8 +170,8 @@ for jcfg in JOURNEY_CONFIGS:
                 formatted_verses.append(v_obj)
                 all_book_verses.append(v_obj)
 
-            # Split chapter into units of 6-8 verses
-            unit_chunks = split_chapter_into_unit_chunks(formatted_verses)
+            # Split chapter into units of 2-4 verses
+            unit_chunks = split_chapter_into_unit_chunks(formatted_verses, target=3, min_size=2, max_size=4)
             num_chunks = len(unit_chunks)
 
             for chunk_idx, chunk in enumerate(unit_chunks):
@@ -189,123 +191,99 @@ for jcfg in JOURNEY_CONFIGS:
                     badge = f"{bname} {ch_num}:{v_start}-{v_end}"
                     desc = f"{bname} Chapter {ch_num} Part {part_num} ({v_range}, {len(chunk)} verses). Verse by verse memorization & biblical order."
 
-                # 8 Progressive Lessons (2 lessons per circle across 4 circles)
-                # Lessons 1-4: Phrase-based ONLY (Where found, fill in blank, fill in phrase). No whole verses!
-                # By Lesson 5: Full verse mastery unlocked for verses introduced earlier.
+                # 8 Progressive Lessons for 2-4 verses per unit:
+                # Lessons 1-3: Thirds (first_third -> second_third -> last_third)
+                # Lessons 4-6: Halves (first_half -> second_half -> mixed halves)
+                # Lessons 7-8: Entire verse (full assembly, recitation, & 80% Unit Exam)
                 lessons = []
-                total_in_chunk = len(chunk)
 
-                # Verses groupings for 6-8 verse units:
-                p1 = chunk[0:min(2, total_in_chunk)]
-                p2 = chunk[min(2, total_in_chunk):min(4, total_in_chunk)] if total_in_chunk > 2 else chunk[0:1]
-                p3 = chunk[min(4, total_in_chunk):] if total_in_chunk > 4 else chunk[max(0, total_in_chunk-2):]
-
-                l1_start = p1[0]['verseNumber']
-                l1_end = p1[-1]['verseNumber']
-                l1_range = f"v. {l1_start}" if l1_start == l1_end else f"vv. {l1_start}-{l1_end}"
-
-                l2_start = p2[0]['verseNumber']
-                l2_end = p2[-1]['verseNumber']
-                l2_range = f"v. {l2_start}" if l2_start == l2_end else f"vv. {l2_start}-{l2_end}"
-
-                l3_start = p3[0]['verseNumber']
-                l3_end = p3[-1]['verseNumber']
-                l3_range = f"v. {l3_start}" if l3_start == l3_end else f"vv. {l3_start}-{l3_end}"
-
-                # CIRCLE 1: Opening Passages (2 lessons)
-                # Lesson 1: Start with first 2 verses (Where found, fill in blank, fill in phrase)
+                # CIRCLE 1: Opening & Middle Parts (2 lessons: L1, L2)
                 lessons.append({
                     'id': f"{unit_id}-l1",
                     'lessonIndex': 1,
                     'circleIndex': 1,
-                    'title': f"{bname} {ch_num}:{l1_range} Intro",
-                    'description': f"Start with opening two verses ({l1_range}): Where found, fill in blank, and phrase completion.",
+                    'title': f"{bname} {ch_num}:{v_range} Opening Part",
+                    'description': f"Learn the opening third of {v_range} with word-by-word phrase fill-ins and recognition.",
                     'chunkMode': 'first_third',
                     'allowFullVerse': False,
                     'orderChallenge': False,
-                    'verses': p1,
+                    'verses': chunk,
                     'reviewVerses': []
                 })
 
-                # Lesson 2: Continue opening 2 verses (phrase drills, NO full verses)
                 lessons.append({
                     'id': f"{unit_id}-l2",
                     'lessonIndex': 2,
                     'circleIndex': 1,
-                    'title': f"{bname} {ch_num}:{l1_range} Phrases",
-                    'description': f"Phrase drills for {l1_range}: middle clause fill-ins and word assembly.",
+                    'title': f"{bname} {ch_num}:{v_range} Middle Part",
+                    'description': f"Build the middle third of {v_range} word by word with phrase completion drills.",
                     'chunkMode': 'second_third',
                     'allowFullVerse': False,
                     'orderChallenge': False,
-                    'verses': p1,
+                    'verses': chunk,
                     'reviewVerses': []
                 })
 
-                # CIRCLE 2: Passage Expansion (3 lessons: lessons 3, 4, 5)
-                # Lesson 3: Start next 2 verses + continue earlier 2 verses (phrase only, NO full verses)
+                # CIRCLE 2: Closing Part & Verse Halves (3 lessons: L3, L4, L5)
                 lessons.append({
                     'id': f"{unit_id}-l3",
                     'lessonIndex': 3,
                     'circleIndex': 2,
-                    'title': f"{bname} {ch_num}:{l2_range} Intro",
-                    'description': f"Start next two verses ({l2_range}) with phrase fill-ins, continuing practice on {l1_range}.",
-                    'chunkMode': 'first_third',
+                    'title': f"{bname} {ch_num}:{v_range} Closing Part",
+                    'description': f"Master the final third of {v_range} word by word before advancing to verse halves.",
+                    'chunkMode': 'last_third',
                     'allowFullVerse': False,
                     'orderChallenge': False,
-                    'verses': p2,
-                    'reviewVerses': p1
+                    'verses': chunk,
+                    'reviewVerses': []
                 })
 
-                # Lesson 4: Phrase expansion across all 4 verses (STILL NO full verses!)
                 lessons.append({
                     'id': f"{unit_id}-l4",
                     'lessonIndex': 4,
                     'circleIndex': 2,
-                    'title': f"{bname} {ch_num}:{l1_start}-{l2_end} Expansion",
-                    'description': f"Phrase expansion across {l1_range} and {l2_range} with clause completion drills.",
-                    'chunkMode': 'second_third',
+                    'title': f"{bname} {ch_num}:{v_range} First Half",
+                    'description': f"Assemble the entire first half of {v_range} word by word from memory.",
+                    'chunkMode': 'first_half',
                     'allowFullVerse': False,
                     'orderChallenge': False,
-                    'verses': p1 + p2,
+                    'verses': chunk,
                     'reviewVerses': []
                 })
 
-                # Lesson 5: Start final verses in phrases; opening verses graduate to full assembly!
                 lessons.append({
                     'id': f"{unit_id}-l5",
                     'lessonIndex': 5,
                     'circleIndex': 2,
-                    'title': f"{bname} {ch_num}:{l3_range} & Full {l1_range}",
-                    'description': f"Start final verses ({l3_range}) in phrases. Opening verses ({l1_range}) unlock full verse mastery!",
-                    'chunkMode': 'full',
-                    'allowFullVerse': True,
-                    'orderChallenge': True,
-                    'verses': p3,
-                    'reviewVerses': p1
-                })
-
-                # CIRCLE 3: Passage Completion & Synthesis (2 lessons: lessons 6, 7)
-                # Lesson 6: Middle verses unlock full verse + cumulative phrase review
-                lessons.append({
-                    'id': f"{unit_id}-l6",
-                    'lessonIndex': 6,
-                    'circleIndex': 3,
-                    'title': f"{bname} {ch_num} Cumulative Mastery",
-                    'description': f"Full verse assembly for {l2_range} with cumulative recall across all verses.",
-                    'chunkMode': 'full',
-                    'allowFullVerse': True,
+                    'title': f"{bname} {ch_num}:{v_range} Second Half",
+                    'description': f"Assemble the second half of {v_range} word by word with biblical verse ordering.",
+                    'chunkMode': 'second_half',
+                    'allowFullVerse': False,
                     'orderChallenge': True,
                     'verses': chunk,
                     'reviewVerses': []
                 })
 
-                # Lesson 7: Complete Unit Synthesis
+                # CIRCLE 3: Half Mastery & Entire Verse (2 lessons: L6, L7)
+                lessons.append({
+                    'id': f"{unit_id}-l6",
+                    'lessonIndex': 6,
+                    'circleIndex': 3,
+                    'title': f"{bname} {ch_num}:{v_range} Halves Mastery",
+                    'description': f"Mix first-half and second-half word assembly across all {len(chunk)} verses.",
+                    'chunkMode': 'halves',
+                    'allowFullVerse': False,
+                    'orderChallenge': True,
+                    'verses': chunk,
+                    'reviewVerses': []
+                })
+
                 lessons.append({
                     'id': f"{unit_id}-l7",
                     'lessonIndex': 7,
                     'circleIndex': 3,
-                    'title': f"{bname} {ch_num}:{v_start}-{v_end} Synthesis",
-                    'description': f"Complete unit synthesis: assemble full verses and recite from memory.",
+                    'title': f"{bname} {ch_num}:{v_range} Full Verse",
+                    'description': f"Assemble the entire verse word by word and recite {v_range} from memory.",
                     'chunkMode': 'full',
                     'allowFullVerse': True,
                     'orderChallenge': True,
@@ -319,14 +297,14 @@ for jcfg in JOURNEY_CONFIGS:
                     'lessonIndex': 8,
                     'circleIndex': 4,
                     'title': f"{bname} {ch_num}:{v_start}-{v_end} Unit Exam",
-                    'description': f"Comprehensive gatekeeper exam testing all {len(chunk)} verses of this unit. Score at least 80% to pass and unlock the next unit!",
+                    'description': f"Comprehensive gatekeeper exam testing all {len(chunk)} full verses of this unit. Score at least 80% to pass and unlock the next unit!",
                     'chunkMode': 'full',
                     'isUnitReview': True,
                     'isExam': True,
                     'passingScore': 80,
                     'allowFullVerse': True,
                     'orderChallenge': True,
-                    'verses': chunk, # Every single verse in this unit!
+                    'verses': chunk,
                     'reviewVerses': []
                 })
 

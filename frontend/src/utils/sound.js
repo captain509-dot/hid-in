@@ -45,6 +45,12 @@ class SoundFX {
     setTimeout(() => this.playTone(783.99, 'triangle', 0.22, 0.2), 140); // G5
   }
 
+  incorrect() {
+    // Gentle descending two-tone buzz for incorrect answers
+    this.playTone(260, 'sawtooth', 0.12, 0.09);
+    setTimeout(() => this.playTone(195, 'sawtooth', 0.2, 0.09), 110);
+  }
+
   tap() {
     this.playTone(600, 'sine', 0.05, 0.08);
   }
@@ -54,6 +60,34 @@ class SoundFX {
     const notes = [523.25, 659.25, 783.99, 1046.5];
     notes.forEach((f, i) => {
       setTimeout(() => this.playTone(f, 'triangle', 0.2, 0.2), i * 110);
+    });
+  }
+
+  gemTick(step = 0) {
+    // Crisp rising sparkle tick as diamonds count into the bank
+    const baseFreq = 740 + Math.min(step, 14) * 32;
+    this.playTone(baseFreq, 'sine', 0.06, 0.08);
+  }
+
+  bonusPop() {
+    // Bright two-note pop when a diamond bonus row lands
+    this.playTone(659.25, 'triangle', 0.09, 0.14);
+    setTimeout(() => this.playTone(987.77, 'triangle', 0.16, 0.16), 75);
+  }
+
+  doublePrize() {
+    // Triumphant golden chord for Unit Completion 2x Prize
+    const notes = [587.33, 739.99, 880, 1174.66, 1479.98];
+    notes.forEach((f, i) => {
+      setTimeout(() => this.playTone(f, 'triangle', 0.24, 0.18), i * 80);
+    });
+  }
+
+  streakSaved() {
+    // Warm shield chime for streak repair / streak shield
+    const notes = [440, 554.37, 659.25, 880];
+    notes.forEach((f, i) => {
+      setTimeout(() => this.playTone(f, 'sine', 0.18, 0.15), i * 85);
     });
   }
 }
