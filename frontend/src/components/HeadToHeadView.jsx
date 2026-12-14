@@ -29,7 +29,7 @@ const METRICS = [
   { id: 'duels', label: 'Duel Wins', icon: Swords, format: (u) => `${u.duel_wins || 0}`, value: (u) => u.duel_wins || 0 }
 ];
 
-export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) {
+export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, duelVersion = 0 }) {
   const [leaderboard, setLeaderboard] = useState([]);
   const [friends, setFriends] = useState([]);
   const [challenges, setChallenges] = useState([]);
@@ -48,10 +48,12 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
   useEffect(() => {
     if (user) {
       loadData();
+      const interval = setInterval(loadData, 8000);
+      return () => clearInterval(interval);
     } else {
       setLoading(false);
     }
-  }, [user]);
+  }, [user, duelVersion]);
 
   const loadData = async () => {
     try {
@@ -160,7 +162,12 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
   };
 
   const handlePlayMyRound = (c) => {
-    const isChallenger = c.challenger_id === user.id || c.challenger_username === user.username;
+    const myName = (user?.username || '').toLowerCase();
+    const isOpp = !!(myName && c.opponent_username?.toLowerCase() === myName);
+    const isChallenger = !isOpp && (
+      (myName && c.challenger_username?.toLowerCase() === myName) ||
+      c.challenger_id === user.id
+    );
     const opponentName = isChallenger ? c.opponent_username : c.challenger_username;
     if (onStartDuelLesson) {
       onStartDuelLesson({
@@ -464,7 +471,10 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
         ) : (
           <div className="space-y-2.5">
             {challenges.map((c) => {
-              const isChallenger = c.challenger_id === user.id || c.challenger_username?.toLowerCase() === user.username?.toLowerCase();
+              const myName = (user?.username || '').toLowerCase();
+              const isOpponentByName = !!(myName && c.opponent_username?.toLowerCase() === myName);
+              const isChallengerByName = !!(myName && c.challenger_username?.toLowerCase() === myName);
+              const isChallenger = isChallengerByName || (!isOpponentByName && c.challenger_id === user.id);
               const opponentName = isChallenger ? c.opponent_username : c.challenger_username;
               const myScore = isChallenger ? c.challenger_score : c.opponent_score;
               const myTime = isChallenger ? c.challenger_time : c.opponent_time;
@@ -478,42 +488,38 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson }) 
               let badgeColor = '';
               let canPlay = false;
 
-              if (isChallenger) {
-                if (isPendingAcceptance) {
+              if (isPendingAcceptance) {
+                if (isChallenger) {
                   statusLabel = 'Pending';
                   badgeColor = 'bg-brass-100 text-brass-700 border border-brass-300';
-                } else if (c.status === 'accepted') {
-                  statusLabel = 'In Progress';
-                  badgeColor = 'bg-sanctuary-100 text-sanctuary-800 border border-sanctuary-200';
-                } else if (c.status === 'ready') {
-                  statusLabel = 'Your Turn';
-                  badgeColor = 'bg-sanctuary-700 text-parchment-50 animate-pulse';
-                  canPlay = myScore === null;
-                } else if (c.status === 'completed') {
-                  statusLabel = 'Completed';
-                  badgeColor = 'bg-parchment-200 text-ink-800';
-                } else if (c.status === 'declined') {
-                  statusLabel = 'Declined';
-                  badgeColor = 'bg-wax-100 text-wax-700';
-                }
-              } else {
-                if (isPendingAcceptance) {
+                } else {
                   statusLabel = 'Invite';
                   badgeColor = 'bg-brass-100 text-brass-700 border border-brass-300';
-                } else if (c.status === 'accepted') {
+                }
+              } else if (c.status === 'accepted') {
+                if (!isChallenger && myScore === null) {
                   statusLabel = 'Your Turn';
                   badgeColor = 'bg-sanctuary-700 text-parchment-50 animate-pulse';
-                  canPlay = myScore === null;
-                } else if (c.status === 'ready') {
+                  canPlay = true;
+                } else {
+                  statusLabel = `Waiting on ${opponentName}`;
+                  badgeColor = 'bg-sanctuary-100 text-sanctuary-800 border border-sanctuary-200';
+                }
+              } else if (c.status === 'ready') {
+                if (myScore === null) {
+                  statusLabel = 'Your Turn';
+                  badgeColor = 'bg-sanctuary-700 text-parchment-50 animate-pulse';
+                  canPlay = true;
+                } else {
                   statusLabel = `Waiting on ${opponentName}`;
                   badgeColor = 'bg-parchment-200 text-ink-600';
-                } else if (c.status === 'completed') {
-                  statusLabel = 'Completed';
-                  badgeColor = 'bg-parchment-200 text-ink-800';
-                } else if (c.status === 'declined') {
-                  statusLabel = 'Declined';
-                  badgeColor = 'bg-wax-100 text-wax-700';
                 }
+              } else if (c.status === 'completed') {
+                statusLabel = 'Completed';
+                badgeColor = 'bg-parchment-200 text-ink-800';
+              } else if (c.status === 'declined') {
+                statusLabel = 'Declined';
+                badgeColor = 'bg-wax-100 text-wax-700';
               }
 
               const isCompleted = c.status === 'completed';

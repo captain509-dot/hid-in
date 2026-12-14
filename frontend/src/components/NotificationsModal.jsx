@@ -4,6 +4,7 @@ import { X, Swords, Check, Ban, Bell, Flame, Trophy, Play, ArrowRight } from 'lu
 export default function NotificationsModal({
   isOpen,
   onClose,
+  currentUsername = '',
   pendingInvites = [],
   readyDuels = [],
   declinedNotices = [],
@@ -110,7 +111,13 @@ export default function NotificationsModal({
                   <span className="text-[10px] font-black uppercase tracking-wider text-emerald-700 block">
                     Ready to Play ({readyDuels.length})
                   </span>
-                  {readyDuels.map((duel) => (
+                  {readyDuels.map((duel) => {
+                    const meLower = (currentUsername || '').toLowerCase();
+                    const isMeChallenger = duel.challenger_username?.toLowerCase() === meLower;
+                    const otherName = isMeChallenger ? duel.opponent_username : duel.challenger_username;
+                    const otherScore = isMeChallenger ? duel.opponent_score : duel.challenger_score;
+                    const otherTime = isMeChallenger ? duel.opponent_time : duel.challenger_time;
+                    return (
                     <div 
                       key={duel.id}
                       className="p-3.5 bg-gradient-to-r from-emerald-50/80 to-teal-50/60 border border-emerald-300 rounded-2xl space-y-2 shadow-sm"
@@ -118,14 +125,14 @@ export default function NotificationsModal({
                       <div className="flex items-start justify-between">
                         <div className="flex items-center gap-2">
                           <div className="w-8 h-8 rounded-full bg-emerald-600 text-white font-black text-xs flex items-center justify-center uppercase shadow-sm">
-                            {duel.opponent_username.charAt(0)}
+                            {(otherName || '?').charAt(0)}
                           </div>
                           <div>
                             <h4 className="text-xs font-black text-slate-900">
-                              {duel.opponent_username} completed their turn!
+                              {otherName} completed their turn!
                             </h4>
                             <p className="text-[11px] text-emerald-800 font-semibold leading-tight">
-                              Score: {duel.opponent_score}% ({duel.opponent_time || 0}s). Play in response!
+                              Score: {otherScore}% ({otherTime || 0}s). Play in response!
                             </p>
                           </div>
                         </div>
@@ -141,7 +148,8 @@ export default function NotificationsModal({
                         <Play className="w-3.5 h-3.5 fill-current" /> Play Your Turn Now
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -181,7 +189,12 @@ export default function NotificationsModal({
                   <span className="text-[10px] font-black uppercase tracking-wider text-amber-700 block">
                     Finished Duels ({completedNotices.length})
                   </span>
-                  {completedNotices.map((c) => (
+                  {completedNotices.map((c) => {
+                    const meLower = (currentUsername || '').toLowerCase();
+                    const otherName = c.challenger_username?.toLowerCase() === meLower
+                      ? c.opponent_username
+                      : c.challenger_username;
+                    return (
                     <div 
                       key={c.id}
                       className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between gap-2 shadow-sm"
@@ -190,7 +203,7 @@ export default function NotificationsModal({
                         <Trophy className="w-4 h-4 text-yellow-500 shrink-0" />
                         <div>
                           <span className="text-xs font-black text-slate-800 block">
-                            Duel vs {c.challenger_username} Finished!
+                            Duel vs {otherName} Finished!
                           </span>
                           <span className="text-[10px] text-slate-500 font-medium">
                             Winner: {c.winner_username === 'Tie' ? 'Draw' : c.winner_username}
@@ -204,7 +217,8 @@ export default function NotificationsModal({
                         View <ArrowRight className="w-3 h-3" />
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>

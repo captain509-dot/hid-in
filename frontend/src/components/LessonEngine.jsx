@@ -60,66 +60,184 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   const [rewardData, setRewardData] = useState(null);
 
   const rawVerses = customVerses || (lesson ? lesson.verses : []);
+  const chapterVerses = lesson?.chapterVerses || rawVerses;
+  const recapVerses = lesson?.recapVerses || [];
 
-  // Check if verses are consecutive in the same chapter (verse by verse "one by one")
-  function areVersesConsecutive(verses) {
+  // Parse book, chapter, and verse number from either structured fields or reference string (e.g. "1 John 1:4")
+  function parseVerseRef(verse) {
+    if (!verse) return null;
+    if (verse.book && verse.chapter != null && verse.verseNumber != null) {
+      return {
+        book: String(verse.book).trim(),
+        chapter: Number(verse.chapter),
+        verseNumber: Number(verse.verseNumber)
+      };
+    }
+    const ref = String(verse.reference || '').trim();
+    const m = ref.match(/^(.+?)\s+(\d+):(\d+)(?:-\d+)?$/);
+    if (!m) return null;
+    return {
+      book: m[1].trim(),
+      chapter: Number(m[2]),
+      verseNumber: Number(m[3])
+    };
+  }
+
+  function isSameChapter(v1, v2) {
+    const p1 = parseVerseRef(v1);
+    const p2 = parseVerseRef(v2);
+    if (!p1 || !p2) return false;
+    return p1.book.toLowerCase() === p2.book.toLowerCase() && p1.chapter === p2.chapter;
+  }
+
+  function sortVersesByOrder(list) {
+    return [...(list || [])].sort((a, b) => {
+      const pa = parseVerseRef(a);
+      const pb = parseVerseRef(b);
+      if (pa && pb && pa.book.toLowerCase() === pb.book.toLowerCase() && pa.chapter === pb.chapter) {
+        return pa.verseNumber - pb.verseNumber;
+      }
+      return 0;
+    });
+  }
+
+  // Check if verses are in ascending order within the same chapter
+  function areVersesSameChapterOrdered(verses) {
     if (!verses || verses.length < 2) return false;
-    const first = verses[0];
-    if (!first.chapter || !first.verseNumber) return false;
+    const first = parseVerseRef(verses[0]);
+    if (!first) return false;
+    let prevNum = first.verseNumber;
     for (let i = 1; i < verses.length; i++) {
-      const prev = verses[i - 1];
-      const curr = verses[i];
-      if (curr.book !== first.book || curr.chapter !== first.chapter) return false;
-      if (curr.verseNumber !== prev.verseNumber + 1) return false;
+      const curr = parseVerseRef(verses[i]);
+      if (!curr || curr.book.toLowerCase() !== first.book.toLowerCase() || curr.chapter !== first.chapter) {
+        return false;
+      }
+      if (curr.verseNumber <= prevNum) return false;
+      prevNum = curr.verseNumber;
     }
     return true;
   }
 
-  function generateReferenceDistractors(correctRef) {
-    const pool = [
-      'Romans 3:23', 'Romans 6:23', 'Romans 5:8', 'Romans 10:9', 'Romans 10:13',
-      'John 3:16', 'John 14:6', 'John 1:1', 'Ephesians 2:8', 'Titus 3:5',
-      '1 John 5:13', 'John 10:28', 'Revelation 20:12', 'Proverbs 11:30',
-      'James 2:10', 'Romans 5:12', 'Romans 4:5', 'Colossians 2:9',
-      'Galatians 2:20', 'Philippians 4:13', '2 Timothy 3:16'
-    ].filter(r => r !== correctRef);
+  // Check if verses are consecutive in the same chapter (verse by verse "one by one")
+  function areVersesConsecutive(verses) {
+    if (!verses || verses.length < 2) return false;
+    const first = parseVerseRef(verses[0]);
+    if (!first) return false;
+    let prevNum = first.verseNumber;
+    for (let i = 1; i < verses.length; i++) {
+      const curr = parseVerseRef(verses[i]);
+      if (!curr || curr.book.toLowerCase() !== first.book.toLowerCase() || curr.chapter !== first.chapter) {
+        return false;
+      }
+      if (curr.verseNumber !== prevNum + 1) return false;
+      prevNum = curr.verseNumber;
+    }
+    return true;
+  }
 
-    const distractors = shuffleArray(pool).slice(0, 3);
-    return shuffleArray([correctRef, ...distractors]);
+  // Always pick "Which verse is it?" distractors from the SAME chapter (never random other books!)
+  function generateReferenceDistractors(correctVerse, candidatePool = []) {
+    const correctRef = typeof correctVerse === 'string' ? correctVerse : correctVerse?.reference;
+    const parsedCorrect = typeof correctVerse === 'string'
+      ? parseVerseRef({ reference: correctVerse })
+      : parseVerseRef(correctVerse);
+
+    const combinedPool = [...candidatePool, ...chapterVerses, ...recapVerses, ...rawVerses].filter(Boolean);
+
+    // 1. Prefer real verses from the exact same book & chapter
+    const sameChapterRefs = Array.from(
+      new Set(
+        combinedPool
+          .filter(v => v?.reference && v.reference !== correctRef && isSameChapter(v, parsedCorrect ? { ...parsedCorrect, reference: correctRef } : correctVerse))
+          .map(v => v.reference)
+      )
+    );
+
+    const distractors = shuffleArray(sameChapterRefs).slice(0, 3);
+
+    // 2. If the chapter pool had fewer than 3 other verses (e.g. a 2-verse doctrinal unit),
+    // generate plausible nearby verse references in the EXACT SAME book & chapter
+    if (distractors.length < 3 && parsedCorrect) {
+      const offsets = shuffleArray([-3, -2, -1, 1, 2, 3, 4, 5, -4, 6]);
+      for (const off of offsets) {
+        if (distractors.length >= 3) break;
+        const candidateNum = parsedCorrect.verseNumber + off;
+        if (candidateNum < 1) continue;
+        const candidateRef = `${parsedCorrect.book} ${parsedCorrect.chapter}:${candidateNum}`;
+        if (candidateRef !== correctRef && !distractors.includes(candidateRef)) {
+          distractors.push(candidateRef);
+        }
+      }
+    }
+
+    // 3. Final fallback only if reference couldn't be parsed at all: use other verses in current lesson pool
+    if (distractors.length < 3) {
+      const otherLessonRefs = Array.from(
+        new Set(combinedPool.map(v => v.reference).filter(r => r && r !== correctRef && !distractors.includes(r)))
+      );
+      for (const r of shuffleArray(otherLessonRefs)) {
+        if (distractors.length >= 3) break;
+        distractors.push(r);
+      }
+    }
+
+    return shuffleArray([correctRef, ...distractors.slice(0, 3)]);
   }
 
   // Question Builders
-  function makeRefMatch(verse, pool) {
+  function makeRefMatch(verse, pool = [], isRecap = false) {
     if (!verse) return null;
     return {
       type: 'reference_match',
       verse,
+      isRecap,
       prompt: `Where is this verse found in the King James Bible?`,
       verseSnippet: `"${verse.text}"`,
       correctAnswer: verse.reference,
-      options: generateReferenceDistractors(verse.reference)
+      options: generateReferenceDistractors(verse, pool)
     };
   }
 
-  function makeReverseRef(verse, pool = []) {
+  function makeReverseRef(verse, pool = [], isRecap = false) {
     if (!verse) return null;
-    const otherTexts = pool.filter(v => v.reference !== verse.reference).map(v => v.text);
+    const allCandidates = [...pool, ...chapterVerses, ...recapVerses, ...rawVerses].filter(Boolean);
+    const sameChapterTexts = Array.from(
+      new Set(
+        allCandidates
+          .filter(v => v.reference !== verse.reference && v.text !== verse.text && isSameChapter(v, verse))
+          .map(v => v.text)
+      )
+    );
+    const otherPoolTexts = Array.from(
+      new Set(
+        allCandidates
+          .filter(v => v.reference !== verse.reference && v.text !== verse.text && !sameChapterTexts.includes(v.text))
+          .map(v => v.text)
+      )
+    );
     const fallbacks = [
       "For all have sinned, and come short of the glory of God;",
       "For by grace are ye saved through faith; and that not of yourselves: it is the gift of God:",
       "These things have I written unto you that believe on the name of the Son of God;"
-    ];
-    const distractors = shuffleArray([...otherTexts, ...fallbacks].filter(t => t !== verse.text)).slice(0, 2);
+    ].filter(t => t !== verse.text);
+
+    const pickedSameChapter = shuffleArray(sameChapterTexts).slice(0, 2);
+    const needed = 2 - pickedSameChapter.length;
+    const extras = needed > 0
+      ? shuffleArray(otherPoolTexts.length >= needed ? otherPoolTexts : [...otherPoolTexts, ...fallbacks]).slice(0, needed)
+      : [];
+
     return {
       type: 'reverse_reference',
       verse,
+      isRecap,
       prompt: `Which scripture text is found in ${verse.reference}?`,
       correctAnswer: verse.text,
-      options: shuffleArray([verse.text, ...distractors])
+      options: shuffleArray([verse.text, ...pickedSameChapter, ...extras])
     };
   }
 
-  function makeFillBlank(verse, blankPosition = 'middle') {
+  function makeFillBlank(verse, blankPosition = 'middle', isRecap = false) {
     if (!verse) return null;
     const words = verse.text.split(' ');
     if (words.length <= 4) {
@@ -127,6 +245,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       return {
         type: 'fill_blank',
         verse,
+        isRecap,
         prompt: `Fill in the missing words from ${verse.reference}:`,
         blankText: words.map((w, i) => i === 0 ? '___________' : w).join(' '),
         verseWords: words,
@@ -154,6 +273,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     return {
       type: 'fill_blank',
       verse,
+      isRecap,
       prompt: `Fill in the missing word from ${verse.reference}:`,
       blankText: cleanWords.join(' '),
       verseWords: words,
@@ -163,16 +283,29 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     };
   }
 
-  function makePhraseComplete(verse, pool = [], chunkSetting = 'second_half') {
+  function makePhraseComplete(verse, pool = [], chunkSetting = 'second_half', isRecap = false) {
     if (!verse) return null;
     const chunkData = getVerseChunk(verse.text, chunkSetting);
-    if (chunkData.targetWords.length < 2) return makeFillBlank(verse, 'middle');
+    if (chunkData.targetWords.length < 2) return makeFillBlank(verse, 'middle', isRecap);
 
     const targetPhrase = chunkData.targetWords.join(' ');
-    const otherPhrases = pool
-      .filter(v => v.reference !== verse.reference)
-      .map(v => getVerseChunk(v.text, chunkSetting).targetWords.join(' '))
-      .filter(p => p && p.toLowerCase() !== targetPhrase.toLowerCase());
+    const allCandidates = [...pool, ...chapterVerses, ...recapVerses, ...rawVerses].filter(Boolean);
+    const sameChapterPhrases = Array.from(
+      new Set(
+        allCandidates
+          .filter(v => v.reference !== verse.reference && isSameChapter(v, verse))
+          .map(v => getVerseChunk(v.text, chunkSetting).targetWords.join(' '))
+          .filter(p => p && p.toLowerCase() !== targetPhrase.toLowerCase())
+      )
+    );
+    const otherPhrases = Array.from(
+      new Set(
+        allCandidates
+          .filter(v => v.reference !== verse.reference && !isSameChapter(v, verse))
+          .map(v => getVerseChunk(v.text, chunkSetting).targetWords.join(' '))
+          .filter(p => p && p.toLowerCase() !== targetPhrase.toLowerCase())
+      )
+    );
 
     const fallbackClauses = [
       "that ye might believe on the name of the Son of God",
@@ -181,22 +314,27 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       "for the wages of sin is death but the gift of God"
     ].filter(p => p.toLowerCase() !== targetPhrase.toLowerCase());
 
-    const distractors = shuffleArray(Array.from(new Set([...otherPhrases, ...fallbackClauses]))).slice(0, 2);
+    const pickedSame = shuffleArray(sameChapterPhrases).slice(0, 2);
+    const needed = 2 - pickedSame.length;
+    const extras = needed > 0
+      ? shuffleArray(otherPhrases.length >= needed ? otherPhrases : [...otherPhrases, ...fallbackClauses]).slice(0, needed)
+      : [];
 
     const partLabel = CHUNK_MODE_LABELS[chunkData.chunkMode] || 'Phrase';
     return {
       type: 'clause_complete',
       verse,
+      isRecap,
       chunkMode: chunkData.chunkMode,
       prompt: `Fill in the missing ${partLabel.toLowerCase()} of ${verse.reference}:`,
       clausePrefix: chunkData.prefixText,
       clauseSuffix: chunkData.suffixText,
       correctAnswer: targetPhrase,
-      options: shuffleArray([targetPhrase, ...distractors])
+      options: shuffleArray([targetPhrase, ...pickedSame, ...extras])
     };
   }
 
-  function makeWordScramble(verse, chunkSetting = 'first_third') {
+  function makeWordScramble(verse, chunkSetting = 'first_third', isRecap = false) {
     if (!verse) return null;
     const chunkData = getVerseChunk(verse.text, chunkSetting);
 
@@ -218,6 +356,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     return {
       type: 'word_scramble',
       verse,
+      isRecap,
       chunkMode: chunkData.chunkMode,
       prompt: promptText,
       cleanWords: chunkData.targetWords,
@@ -228,7 +367,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     };
   }
 
-  function makeRecitation(verse) {
+  function makeRecitation(verse, isRecap = false) {
     if (!verse) return null;
     const pairs = tokenizeVerseText(verse.text);
     const recitationWords = pairs
@@ -242,6 +381,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     return {
       type: 'full_recitation',
       verse,
+      isRecap,
       prompt: `Recite ${verse.reference} from memory (First-letter typing):`,
       recitationWords,
       firstLetters,
@@ -249,37 +389,74 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     };
   }
 
-  function makeVerseOrder(verses) {
-    if (!verses || verses.length < 2) return null;
-    const refStart = verses[0].reference;
-    const refEnd = verses[verses.length - 1].reference;
+  function makeVerseOrder(verses, isRecap = false) {
+    const ordered = sortVersesByOrder(verses).filter(Boolean);
+    // Deduplicate by reference
+    const unique = [];
+    const seen = new Set();
+    for (const v of ordered) {
+      if (!seen.has(v.reference)) {
+        seen.add(v.reference);
+        unique.push(v);
+      }
+    }
+    if (unique.length < 2) return null;
+    const refStart = unique[0].reference;
+    const refEnd = unique[unique.length - 1].reference;
     const refRange = refStart === refEnd ? refStart : `${refStart} – ${refEnd}`;
-    const chName = verses[0].reference.split(':')[0];
+    const chName = unique[0].reference.split(':')[0];
 
     return {
       type: 'verse_order',
-      prompt: `Arrange these scriptures in their exact biblical sequence:`,
+      isRecap,
+      prompt: isRecap
+        ? `Recap: Arrange these verses from ${chName} in their exact biblical sequence:`
+        : `Arrange these scriptures in their exact biblical sequence:`,
       chapter: chName,
       referenceRange: refRange,
-      correctSequence: verses.map(v => v.reference),
-      verses: verses
+      correctSequence: unique.map(v => v.reference),
+      verses: unique
     };
   }
 
-  // Generate exercises for this lesson (2-4 verses per unit, 8 progressive lessons)
-  // Lessons 1-3: Thirds (first_third -> second_third -> last_third)
-  // Lessons 4-6: Halves (first_half -> second_half -> mixed halves)
-  // Lessons 7-8: Entire verse (full word assembly, full recitation, & 80% Unit Exam)
+  // Build a blended sequence question combining earlier verses + current verses from the same chapter
+  function buildRecapSequence(prevVerses, currVerses) {
+    const firstCurr = currVerses[0];
+    if (!firstCurr) return null;
+    const sameChPrev = sortVersesByOrder(prevVerses.filter(pv => isSameChapter(pv, firstCurr)));
+    const sameChCurr = sortVersesByOrder(currVerses.filter(cv => isSameChapter(cv, firstCurr)));
+    if (sameChPrev.length === 0 || sameChCurr.length === 0) return null;
+
+    // Take up to 2 most recent or representative earlier verses + up to 2 current verses (3-4 total)
+    const pickedPrev = sameChPrev.length <= 2
+      ? sameChPrev
+      : [sameChPrev[0], sameChPrev[sameChPrev.length - 1]];
+    const pickedCurr = sameChCurr.slice(0, Math.min(2, 4 - pickedPrev.length));
+    const combined = sortVersesByOrder([...pickedPrev, ...pickedCurr]);
+    if (!areVersesSameChapterOrdered(combined)) return null;
+    return makeVerseOrder(combined, true);
+  }
+
+  // Generate exercises for this lesson (2-4 verses per unit, 8 progressive lessons, plus optional Chapter Recaps)
+  // Every lesson includes built-in Recap drills from previously learned verses + same-chapter reference matching.
   useEffect(() => {
     if (!rawVerses || rawVerses.length === 0) return;
 
     const lessonIdx = lesson?.lessonIndex || 1;
     const isExam = !!(lesson?.isUnitReview || lesson?.isExam);
+    const isChapterRecap = !!lesson?.isChapterRecap;
     const verses = rawVerses;
-    const pool = rawVerses;
+    const pool = chapterVerses.length > 0 ? chapterVerses : rawVerses;
     const n = verses.length;
     const v = (i) => verses[i % n];
     const consecutive = areVersesConsecutive(verses);
+
+    // Pick previous verses for in-lesson recap (rotated cleanly per lesson index)
+    const prevList = Array.isArray(recapVerses) ? recapVerses.filter(Boolean) : [];
+    const pickRecapVerse = (offset = 0) => {
+      if (prevList.length === 0) return null;
+      return prevList[(lessonIdx - 1 + offset) % prevList.length];
+    };
 
     let drillList = [];
 
@@ -292,61 +469,117 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         makeWordScramble(v(0), 'first_half'),
         makeWordScramble(v(1), 'second_half')
       ];
+    } else if (isChapterRecap) {
+      // OPTIONAL CHAPTER RECAP LESSONS (unlocked after completing a chapter; never blocks next chapter)
+      const orderedChapter = sortVersesByOrder(verses);
+      const sampled = shuffleArray(orderedChapter);
+      const sv = (i) => sampled[i % sampled.length];
+      const seqSlice1 = orderedChapter.length >= 4
+        ? sortVersesByOrder(shuffleArray(orderedChapter).slice(0, 4))
+        : orderedChapter;
+      const seqSlice2 = orderedChapter.length >= 4
+        ? orderedChapter.slice(Math.max(0, orderedChapter.length - 4))
+        : orderedChapter;
+
+      const recapMode = lesson?.chapterRecapMode || 'sequence_and_ref';
+      if (recapMode === 'sequence_and_ref') {
+        drillList = [
+          makeRefMatch(sv(0), pool, true),
+          makeVerseOrder(seqSlice1, true),
+          makeReverseRef(sv(1), pool, true),
+          makeRefMatch(sv(2), pool, true),
+          makeFillBlank(sv(3), 'middle', true),
+          makeVerseOrder(seqSlice2, true),
+          makeReverseRef(sv(4), pool, true),
+          makeRefMatch(sv(5), pool, true)
+        ];
+      } else if (recapMode === 'phrases') {
+        drillList = [
+          makeFillBlank(sv(0), 'start', true),
+          makePhraseComplete(sv(1), pool, 'first_half', true),
+          makeWordScramble(sv(2), 'first_half', true),
+          makeVerseOrder(seqSlice1, true),
+          makePhraseComplete(sv(3), pool, 'second_half', true),
+          makeWordScramble(sv(4), 'second_half', true),
+          makeFillBlank(sv(5), 'end', true),
+          makeRefMatch(sv(6), pool, true)
+        ];
+      } else {
+        // 'mastery': Full Chapter Mastery Challenge
+        drillList = [
+          makeVerseOrder(seqSlice1, true),
+          makeWordScramble(sv(0), 'full', true),
+          makeRefMatch(sv(1), pool, true),
+          makeWordScramble(sv(2), 'full', true),
+          makeVerseOrder(seqSlice2, true),
+          makeRecitation(sv(3), true),
+          makeRecitation(sv(4), true),
+          makeReverseRef(sv(5), pool, true)
+        ];
+      }
     } else if (isExam) {
-      // LESSON 8: UNIT GATEKEEPER EXAM (Entire verses across all 2-4 unit verses, 80% to pass)
+      // LESSON 8: UNIT GATEKEEPER EXAM (Entire verses + previous-verse recap, 80% to pass)
+      const recapV = pickRecapVerse(0);
+      const recapSeq = prevList.length > 0 ? buildRecapSequence(prevList, verses) : null;
       drillList = [
         makeRefMatch(v(0), pool),
         makeWordScramble(v(0), 'full'),
         makeWordScramble(v(1), 'full'),
-        consecutive ? makeVerseOrder(verses) : makeReverseRef(v(1), pool),
+        recapSeq || (consecutive ? makeVerseOrder(verses) : makeReverseRef(v(1), pool)),
         n >= 3 ? makeWordScramble(v(2), 'full') : makeFillBlank(v(0), 'middle'),
-        n >= 4 ? makeWordScramble(v(3), 'full') : makePhraseComplete(v(1), pool, 'second_half'),
+        recapV ? makeRefMatch(recapV, pool, true) : (n >= 4 ? makeWordScramble(v(3), 'full') : makePhraseComplete(v(1), pool, 'second_half')),
         makeRecitation(v(0)),
         makeRecitation(v(n >= 2 ? 1 : 0))
       ];
     } else {
+      // REGULAR LESSONS 1-7: Progressive drills + built-in Recap of previously learned verses & sequence
+      const recapV1 = pickRecapVerse(0);
+      const recapV2 = pickRecapVerse(1);
+      const recapSeq = prevList.length > 0 ? buildRecapSequence(prevList, verses) : null;
+
       switch (lessonIdx) {
         case 1:
-          // Lesson 1: First Part (first_third) word-by-word + recognition & phrase fill-in
           drillList = [
             makeReverseRef(v(0), pool),
             makeWordScramble(v(0), 'first_third'),
             makeFillBlank(v(1), 'start'),
             makeWordScramble(v(1), 'first_third'),
-            makePhraseComplete(v(2), pool, 'first_third'),
-            n >= 3 ? makeWordScramble(v(2), 'first_third') : makeRefMatch(v(0), pool),
-            n >= 4 ? makeWordScramble(v(3), 'first_third') : makeRefMatch(v(1), pool)
+            n >= 3 ? makeWordScramble(v(2), 'first_third') : makePhraseComplete(v(0), pool, 'first_third'),
+            n >= 4 ? makeWordScramble(v(3), 'first_third') : makeRefMatch(v(1), pool),
+            // Built-in recap of previous verses in this chapter/track
+            recapV1 ? makeRefMatch(recapV1, pool, true) : makeRefMatch(v(0), pool),
+            recapSeq || (recapV2 ? makeFillBlank(recapV2, 'middle', true) : (consecutive ? makeVerseOrder(verses) : null))
           ];
           break;
 
         case 2:
-          // Lesson 2: Middle Part (second_third) word-by-word + phrase completion
           drillList = [
             makeRefMatch(v(0), pool),
             makeWordScramble(v(0), 'second_third'),
             makePhraseComplete(v(1), pool, 'second_third'),
             makeWordScramble(v(1), 'second_third'),
-            makeFillBlank(v(2), 'middle'),
-            n >= 3 ? makeWordScramble(v(2), 'second_third') : makeReverseRef(v(1), pool),
-            n >= 4 ? makeWordScramble(v(3), 'second_third') : makeFillBlank(v(0), 'middle')
+            n >= 3 ? makeWordScramble(v(2), 'second_third') : makeFillBlank(v(0), 'middle'),
+            n >= 4 ? makeWordScramble(v(3), 'second_third') : makeReverseRef(v(1), pool),
+            // Recap previous verses (or opening-part recap if on first section of chapter)
+            recapV1 ? makePhraseComplete(recapV1, pool, 'second_half', true) : makeWordScramble(v(0), 'first_third', true),
+            recapSeq || (consecutive ? makeVerseOrder(verses, true) : makeFillBlank(v(1), 'start', true))
           ];
           break;
 
         case 3:
-          // Lesson 3: Last Part (last_third) word-by-word — completes 3rd lesson on thirds
           drillList = [
             makeWordScramble(v(0), 'last_third'),
             makeReverseRef(v(1), pool),
             makeWordScramble(v(1), 'last_third'),
             makeFillBlank(v(0), 'end'),
-            makePhraseComplete(v(2), pool, 'last_third'),
-            n >= 3 ? makeWordScramble(v(2), 'last_third') : makeWordScramble(v(0), 'first_third'),
-            n >= 4 ? makeWordScramble(v(3), 'last_third') : makeRefMatch(v(1), pool)
+            n >= 3 ? makeWordScramble(v(2), 'last_third') : makePhraseComplete(v(1), pool, 'last_third'),
+            n >= 4 ? makeWordScramble(v(3), 'last_third') : makeRefMatch(v(1), pool),
+            recapV1 ? makeReverseRef(recapV1, pool, true) : makeWordScramble(v(1), 'second_third', true),
+            recapSeq || (consecutive ? makeVerseOrder(verses, true) : makeRefMatch(v(0), pool, true))
           ];
           break;
 
         case 4:
-          // Lesson 4 (Past Lesson 3): First Half (first_half) word-by-word across all unit verses
           drillList = [
             makeWordScramble(v(0), 'first_half'),
             makeFillBlank(v(1), 'start'),
@@ -354,53 +587,54 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             makePhraseComplete(v(0), pool, 'first_half'),
             n >= 3 ? makeWordScramble(v(2), 'first_half') : makeReverseRef(v(0), pool),
             n >= 4 ? makeWordScramble(v(3), 'first_half') : makeRefMatch(v(1), pool),
-            makePhraseComplete(v(n - 1), pool, 'first_half')
+            recapV1 ? makeWordScramble(recapV1, 'first_half', true) : makePhraseComplete(v(n - 1), pool, 'first_half'),
+            recapSeq || (consecutive ? makeVerseOrder(verses, true) : null)
           ];
           break;
 
         case 5:
-          // Lesson 5: Second Half (second_half) word-by-word across all unit verses
           drillList = [
             makeWordScramble(v(0), 'second_half'),
             makePhraseComplete(v(1), pool, 'second_half'),
             makeWordScramble(v(1), 'second_half'),
-            consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool),
+            recapSeq || (consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool)),
             n >= 3 ? makeWordScramble(v(2), 'second_half') : makeFillBlank(v(0), 'end'),
             n >= 4 ? makeWordScramble(v(3), 'second_half') : makeReverseRef(v(1), pool),
-            makeFillBlank(v(n - 1), 'end')
+            recapV1 ? makeRefMatch(recapV1, pool, true) : makeFillBlank(v(n - 1), 'end'),
+            recapV2 ? makeFillBlank(recapV2, 'middle', true) : null
           ];
           break;
 
         case 6:
-          // Lesson 6: Mixed First Half & Second Half mastery before entire-verse lessons
           drillList = [
             makeWordScramble(v(0), 'first_half'),
             makeWordScramble(v(1), 'second_half'),
             makePhraseComplete(v(0), pool, 'second_half'),
             n >= 3 ? makeWordScramble(v(2), 'first_half') : makeWordScramble(v(0), 'second_half'),
             n >= 4 ? makeWordScramble(v(3), 'second_half') : makeWordScramble(v(1), 'first_half'),
-            consecutive ? makeVerseOrder(verses) : makeReverseRef(v(n - 1), pool),
-            n >= 3 ? makeWordScramble(v(2), 'second_half') : makeRefMatch(v(0), pool)
+            recapSeq || (consecutive ? makeVerseOrder(verses) : makeReverseRef(v(n - 1), pool)),
+            recapV1 ? makeWordScramble(recapV1, 'second_half', true) : (n >= 3 ? makeWordScramble(v(2), 'second_half') : makeRefMatch(v(0), pool)),
+            recapV2 ? makeReverseRef(recapV2, pool, true) : null
           ];
           break;
 
         case 7:
         default:
-          // Lesson 7: Entire Verse (full) debut — word-by-word entire verse + recitation
           drillList = [
             makeWordScramble(v(0), 'full'),
             makeWordScramble(v(1), 'full'),
-            consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool),
+            recapSeq || (consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool)),
             n >= 3 ? makeWordScramble(v(2), 'full') : makeRecitation(v(0)),
             n >= 4 ? makeWordScramble(v(3), 'full') : makeRecitation(v(1)),
-            n >= 3 ? makeRecitation(v(0)) : makeReverseRef(v(1), pool),
+            recapV1 ? makeRefMatch(recapV1, pool, true) : makeRecitation(v(0)),
+            recapV2 ? makePhraseComplete(recapV2, pool, 'second_half', true) : null,
             makeRecitation(v(n - 1))
           ];
           break;
       }
     }
 
-    const validQuestions = drillList.filter(Boolean).slice(0, 8);
+    const validQuestions = drillList.filter(Boolean).slice(0, 9);
     setBaseQuestions(validQuestions);
     setQuestions(validQuestions);
     setCurrentIndex(0);
@@ -437,7 +671,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         }
       }
 
-      const bankTiles = buildWordBankTiles(targetWords, frozenIndices, rawVerses);
+      const bankTiles = buildWordBankTiles(targetWords, frozenIndices, [...rawVerses, ...recapVerses]);
       setScrambleSegments(segments);
       setGapSelections(initialGaps);
       setActiveGapId(firstGapId);
@@ -901,6 +1135,16 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
 
         {/* Verses Scroll Area */}
         <div className="flex-1 overflow-y-auto py-4 space-y-3.5 my-2">
+          {recapVerses.length > 0 && !lesson?.isChapterRecap && (
+            <div className="p-3 bg-brass-400/15 border border-brass-400/40 rounded-2xl flex items-center gap-2.5">
+              <RefreshCw className="w-4 h-4 text-brass-200 shrink-0" />
+              <p className="text-[11px] text-parchment-100 leading-snug">
+                <span className="font-bold text-brass-200">Includes Recap:</span>{' '}
+                Also reviews earlier verses ({recapVerses.map(rv => rv.reference).slice(0, 4).join(', ')}
+                {recapVerses.length > 4 ? ` +${recapVerses.length - 4} more` : ''}) &amp; verse sequence.
+              </p>
+            </div>
+          )}
           {rawVerses.map((verse, idx) => (
             <div
               key={verse.id || idx}
@@ -1086,11 +1330,16 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-block px-2.5 py-1 bg-blue-100 text-blue-900 rounded-lg text-xs font-bold uppercase tracking-wider">
               {currentQ.type === 'reference_match'
-                ? 'SCRIPTURE MEMORY • KJV'
+                ? 'WHICH VERSE IS IT • KJV'
                 : currentQ.type === 'verse_order'
                   ? `${currentQ.chapter} • BIBLICAL ORDER`
                   : `${currentQ.verse?.reference || 'KJV'} • KJV`}
             </div>
+            {currentQ.isRecap && (
+              <div className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-100 text-emerald-900 rounded-lg text-[11px] font-extrabold uppercase tracking-wider">
+                <RefreshCw className="w-3 h-3" /> Recap
+              </div>
+            )}
             {(currentQ.type === 'word_scramble' || currentQ.type === 'clause_complete') && currentQ.chunkMode && (
               <div className="inline-block px-2.5 py-1 bg-amber-100 text-amber-900 rounded-lg text-[11px] font-extrabold uppercase tracking-wider">
                 {CHUNK_MODE_LABELS[currentQ.chunkMode] || currentQ.chunkMode}

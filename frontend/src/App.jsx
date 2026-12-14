@@ -23,6 +23,7 @@ export default function App() {
   const [activeLesson, setActiveLesson] = useState(null);
   const [activeDuelId, setActiveDuelId] = useState(null);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [authInitialMode, setAuthInitialMode] = useState('login');
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isStreakShopOpen, setIsStreakShopOpen] = useState(false);
   const [incomingChallenges, setIncomingChallenges] = useState([]);
@@ -32,8 +33,10 @@ export default function App() {
   const [inviteToast, setInviteToast] = useState(null);
   const [weakCount, setWeakCount] = useState(0);
   const [curriculumVersion, setCurriculumVersion] = useState(0);
+  const [duelVersion, setDuelVersion] = useState(0);
 
   useEffect(() => {
+    api.wakeServer();
     const cachedUser = api.syncStreak() || api.getUser();
     if (cachedUser) {
       setUser(cachedUser);
@@ -69,12 +72,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!user || !user.username) return;
+    if (!user || !user.username) {
+      setIncomingChallenges([]);
+      setReadyChallenges([]);
+      setDeclinedNotices([]);
+      setCompletedNotices([]);
+      setInviteToast(null);
+      return;
+    }
+
+    let cancelled = false;
+    const expectedUsername = user.username.toLowerCase();
 
     const pullNotifications = async () => {
       try {
         const allChallenges = await api.getChallenges(user.username);
-        const uname = user.username?.toLowerCase();
+        if (cancelled) return;
+        const activeNow = api.getUser();
+        if (!activeNow?.username || activeNow.username.toLowerCase() !== expectedUsername) return;
+        const uname = expectedUsername;
 
         const pending = allChallenges.filter(
           c => (c.status === 'pending_acceptance' || c.status === 'pending') &&
@@ -155,11 +171,29 @@ export default function App() {
 
     pullNotifications();
     const timer = setInterval(pullNotifications, 5000);
-    return () => clearInterval(timer);
-  }, [user]);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [user?.username]);
+
+  const openAuthModal = (mode = 'login') => {
+    setAuthInitialMode(mode);
+    setIsAuthOpen(true);
+  };
 
   const handleAuthSuccess = (freshUser) => {
+    setIncomingChallenges([]);
+    setReadyChallenges([]);
+    setDeclinedNotices([]);
+    setCompletedNotices([]);
+    setInviteToast(null);
+    setActiveDuelId(null);
+    setActiveLesson(null);
+    setWeakCount(0);
     setUser(freshUser);
+    setCurriculumVersion(prev => prev + 1);
+    setDuelVersion(prev => prev + 1);
     setIsAuthOpen(false);
     api.getReviewDeck().then(deck => {
       if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
@@ -168,7 +202,17 @@ export default function App() {
 
   const handleLogout = () => {
     api.logout();
+    setIncomingChallenges([]);
+    setReadyChallenges([]);
+    setDeclinedNotices([]);
+    setCompletedNotices([]);
+    setInviteToast(null);
+    setActiveDuelId(null);
+    setActiveLesson(null);
+    setWeakCount(0);
     setUser(null);
+    setCurriculumVersion(prev => prev + 1);
+    setDuelVersion(prev => prev + 1);
     setActiveTab('journey');
   };
 
@@ -229,22 +273,33 @@ export default function App() {
 
   const handleFinishLesson = async (duelResult) => {
     if (activeDuelId) {
+      const finishedId = activeDuelId;
       try {
         const score = typeof duelResult?.accuracy === 'number' ? duelResult.accuracy : (duelResult?.score ?? 100);
         const timeSeconds = typeof duelResult?.timeSeconds === 'number' ? duelResult.timeSeconds : 30;
-        await api.completeChallenge(activeDuelId, score, timeSeconds);
+        await api.completeChallenge(finishedId, score, timeSeconds);
       } catch (err) {
         console.error('Error completing challenge:', err);
       }
+      setIncomingChallenges(prev => prev.filter(c => c.id !== finishedId));
+      setReadyChallenges(prev => prev.filter(c => c.id !== finishedId));
+      if (inviteToast?.id === finishedId) setInviteToast(null);
       setActiveDuelId(null);
+      setDuelVersion(prev => prev + 1);
     }
 
     setActiveLesson(null);
     setCurriculumVersion(prev => prev + 1);
-    const localUpdated = api.syncStreak() || api.getUser();
-    if (localUpdated) setUser(localUpdated);
+    const activeBeforeRefresh = api.syncStreak() || api.getUser();
+    if (activeBeforeRefresh) setUser(activeBeforeRefresh);
     api.getMe().then(fresh => {
-      if (fresh) setUser(fresh);
+      if (
+        fresh &&
+        (!activeBeforeRefresh?.username ||
+          fresh.username?.toLowerCase() === activeBeforeRefresh.username.toLowerCase())
+      ) {
+        setUser(fresh);
+      }
     });
     api.getReviewDeck().then(deck => {
       if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
@@ -296,14 +351,14 @@ export default function App() {
         <div className="space-y-3 pt-6">
           <IosInstallBanner variant="dark" />
           <button
-            onClick={() => setIsAuthOpen(true)}
+            onClick={() => openAuthModal('register')}
             className="w-full py-3.5 btn-brass font-black rounded-xl text-sm uppercase tracking-wider shadow-lg"
           >
             Create Your Account
           </button>
 
           <button
-            onClick={() => setIsAuthOpen(true)}
+            onClick={() => openAuthModal('login')}
             className="w-full py-3.5 bg-white/10 hover:bg-white/15 text-parchment-50 font-bold rounded-xl text-sm border border-parchment-200/25 transition"
           >
             I Already Have An Account
@@ -322,6 +377,7 @@ export default function App() {
 
         <AuthModal
           isOpen={isAuthOpen}
+          initialMode={authInitialMode}
           onClose={() => setIsAuthOpen(false)}
           onAuthSuccess={handleAuthSuccess}
         />
@@ -335,7 +391,7 @@ export default function App() {
         user={user}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onOpenAuth={() => setIsAuthOpen(true)}
+        onOpenAuth={() => openAuthModal('login')}
         onOpenNotifications={() => setIsNotificationsOpen(true)}
         onOpenStreakShop={() => setIsStreakShopOpen(true)}
         pendingNotificationCount={incomingChallenges.length + readyChallenges.length + declinedNotices.length}
@@ -443,7 +499,7 @@ export default function App() {
       <main className="flex-1 max-w-xl mx-auto w-full px-4 pt-4">
         {activeTab === 'journey' && (
           <JourneyView
-            key={`journey-${curriculumVersion}`}
+            key={`journey-${user?.username || 'anon'}-${curriculumVersion}`}
             user={user}
             onStartLesson={handleStartLesson}
             onOpenReview={() => setActiveTab('review')}
@@ -453,32 +509,37 @@ export default function App() {
 
         {activeTab === 'witness' && (
           <ResponseView
+            key={`witness-${user?.username || 'anon'}`}
             user={user}
-            onOpenAuth={() => setIsAuthOpen(true)}
+            onOpenAuth={() => openAuthModal('login')}
           />
         )}
 
         {activeTab === 'duel' && (
           <HeadToHeadView
+            key={`duel-${user?.username || 'anon'}`}
             user={user}
-            onOpenAuth={() => setIsAuthOpen(true)}
+            onOpenAuth={() => openAuthModal('login')}
             onStartDuelLesson={handleStartDuelLesson}
+            duelVersion={duelVersion}
           />
         )}
 
         {activeTab === 'review' && (
           <ReviewDeckView
+            key={`review-${user?.username || 'anon'}-${curriculumVersion}`}
             user={user}
             onStartReview={handleStartLesson}
-            onOpenAuth={() => setIsAuthOpen(true)}
+            onOpenAuth={() => openAuthModal('login')}
           />
         )}
 
         {activeTab === 'profile' && (
           <ProfileView
+            key={`profile-${user?.username || 'anon'}-${curriculumVersion}`}
             user={user}
             onLogout={handleLogout}
-            onOpenAuth={() => setIsAuthOpen(true)}
+            onOpenAuth={() => openAuthModal('login')}
             onStartDuelLesson={handleStartDuelLesson}
             onOpenStreakShop={() => setIsStreakShopOpen(true)}
           />
@@ -506,6 +567,7 @@ export default function App() {
       <NotificationsModal
         isOpen={isNotificationsOpen}
         onClose={() => setIsNotificationsOpen(false)}
+        currentUsername={user?.username || ''}
         pendingInvites={incomingChallenges}
         readyDuels={readyChallenges}
         declinedNotices={declinedNotices}
@@ -518,6 +580,7 @@ export default function App() {
 
       <AuthModal
         isOpen={isAuthOpen}
+        initialMode={authInitialMode}
         onClose={() => setIsAuthOpen(false)}
         onAuthSuccess={handleAuthSuccess}
       />

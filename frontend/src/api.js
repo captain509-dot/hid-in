@@ -19,6 +19,8 @@ const STORAGE_KEYS = {
   TOKEN: 'kjv_persistent_auth_token_v1',
   USER: 'kjv_persistent_auth_user_v1',
   OFFLINE_USERS: 'kjv_offline_users_db',
+  SAVED_ACCOUNTS: 'kjv_saved_accounts_v1',
+  LAST_USERNAME: 'kjv_last_username_v1',
   OFFLINE_PROGRESS: 'kjv_offline_progress_db',
   OFFLINE_COMPLETED: 'kjv_offline_completed_db',
   OFFLINE_SUBMISSIONS: 'kjv_offline_submissions_db',
@@ -28,6 +30,47 @@ const STORAGE_KEYS = {
   ACTIVITY_DATES: 'kjv_activity_dates_v1',
   DAILY_LESSONS: 'kjv_daily_lesson_counts_v1'
 };
+
+// Lightweight salted password verifier for offline/rehydration credential checks
+async function hashLocalPassword(username, password) {
+  const input = `hidin_kjv_v1::${String(username || '').trim().toLowerCase()}::${String(password || '')}`;
+  try {
+    if (typeof window !== 'undefined' && window.crypto?.subtle) {
+      const encoded = new TextEncoder().encode(input);
+      const buf = await window.crypto.subtle.digest('SHA-256', encoded);
+      return Array.from(new Uint8Array(buf))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {}
+  // Pure JS deterministic fallback hash when WebCrypto subtle is unavailable
+  let h1 = 0xdeadbeef ^ input.length;
+  let h2 = 0x41c6ce57 ^ input.length;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+function saveRecentAccount(username, contact = '') {
+  const cleanUser = (username || '').trim();
+  if (!cleanUser || cleanUser.toLowerCase() === 'soulwinner') return;
+  try {
+    localStorage.setItem(STORAGE_KEYS.LAST_USERNAME, cleanUser);
+  } catch {}
+  const list = getLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, []);
+  const filtered = list.filter(a => a?.username && a.username.toLowerCase() !== cleanUser.toLowerCase());
+  filtered.unshift({
+    username: cleanUser,
+    contact: (contact || '').trim(),
+    lastUsedAt: new Date().toISOString()
+  });
+  setLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, filtered.slice(0, 6));
+}
 
 function getLocalData(key, fallback = []) {
   try {
@@ -124,18 +167,285 @@ function getUserActivityKey(user) {
   return 'local';
 }
 
+function getUserKnownIds(user) {
+  const ids = new Set();
+  if (!user) return ids;
+  if (user.id !== undefined && user.id !== null) ids.add(String(user.id));
+  if (Array.isArray(user.known_ids)) {
+    user.known_ids.forEach(id => {
+      if (id !== undefined && id !== null) ids.add(String(id));
+    });
+  }
+  if (user.username) {
+    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+    const match = offlineUsers.find(
+      u => u?.username && u.username.toLowerCase() === user.username.toLowerCase()
+    );
+    if (match) {
+      if (match.id !== undefined && match.id !== null) ids.add(String(match.id));
+      if (Array.isArray(match.known_ids)) {
+        match.known_ids.forEach(id => {
+          if (id !== undefined && id !== null) ids.add(String(id));
+        });
+      }
+    }
+  }
+  return ids;
+}
+
+// Strict per-account ownership check so Account 1 and Account 2 on the same device
+// NEVER bleed completed lessons, verse progress, streaks, or friends into each other.
+function recordBelongsToUser(record, user) {
+  if (!record || !user || !user.username) return false;
+  const ownerKey = getUserActivityKey(user);
+  if (record.owner_username) {
+    return String(record.owner_username).trim().toLowerCase() === ownerKey;
+  }
+  // Legacy rows created before owner_username existed
+  if (record.user_id !== undefined && record.user_id !== null) {
+    const recUid = String(record.user_id).trim();
+    if (recUid.toLowerCase() === ownerKey) return true;
+    const knownIds = getUserKnownIds(user);
+    if (knownIds.has(recUid)) {
+      // Guard against colliding small numeric IDs when another non-guest account also has that ID
+      const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+      const claimedByOther = offlineUsers.some(
+        u =>
+          u?.username &&
+          !u.isGuest &&
+          u.username.toLowerCase() !== ownerKey &&
+          String(u.id) === recUid
+      );
+      if (!claimedByOther) return true;
+    }
+  }
+  return false;
+}
+
+// One-time safe migration & orphan recovery: relinks legacy local progress rows
+// (whose numeric user_id changed after a Render server restart) back to their owner account
+// (including recovering captain509's orphaned progress on this device!).
+function migrateAndRecoverUserLocalData(user) {
+  if (!user || !user.username || user.isGuest) return user;
+  const ownerKey = getUserActivityKey(user);
+  const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+  const allActivityMap = getLocalData(STORAGE_KEYS.ACTIVITY_DATES, {});
+  const knownIds = getUserKnownIds(user);
+
+  const otherRealAccounts = offlineUsers.filter(
+    u => u?.username && !u.isGuest && u.username.toLowerCase() !== ownerKey
+  );
+  const otherKnownIds = new Set();
+  for (const other of otherRealAccounts) {
+    if (other.id !== undefined && other.id !== null) otherKnownIds.add(String(other.id));
+    if (Array.isArray(other.known_ids)) {
+      other.known_ids.forEach(id => {
+        if (id !== undefined && id !== null) otherKnownIds.add(String(id));
+      });
+    }
+  }
+
+  // Determine whether this account should claim unowned/orphaned legacy rows on this device
+  const oldestRealAccount = [...offlineUsers]
+    .filter(u => u?.username && !u.isGuest)
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))[0];
+  const isPrimaryRecoveryTarget =
+    ownerKey === 'captain509' ||
+    otherRealAccounts.length === 0 ||
+    (oldestRealAccount && oldestRealAccount.username.toLowerCase() === ownerKey);
+
+  const myActivityDates = new Set(
+    (Array.isArray(allActivityMap[ownerKey]) ? allActivityMap[ownerKey] : [])
+      .map(normalizeDateString)
+      .filter(Boolean)
+  );
+
+  // Helper: check if a timestamp uniquely belongs to a specific account's activity dates
+  const findUniqueDateOwner = (isoTs) => {
+    const d = normalizeDateString(isoTs);
+    if (!d) return null;
+    const matchingKeys = Object.keys(allActivityMap).filter(k =>
+      k !== 'local' &&
+      k !== 'soulwinner' &&
+      Array.isArray(allActivityMap[k]) &&
+      allActivityMap[k].some(dt => normalizeDateString(dt) === d)
+    );
+    return matchingKeys.length === 1 ? matchingKeys[0].toLowerCase() : null;
+  };
+
+  let completedChanged = false;
+  const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
+  for (const row of completed) {
+    if (!row || row.owner_username) continue;
+    const recUid = row.user_id !== undefined && row.user_id !== null ? String(row.user_id).trim() : '';
+
+    if (recUid.toLowerCase() === ownerKey) {
+      row.owner_username = ownerKey;
+      completedChanged = true;
+      continue;
+    }
+
+    const uniqueDateOwner = findUniqueDateOwner(row.completed_at);
+    if (uniqueDateOwner) {
+      row.owner_username = uniqueDateOwner;
+      completedChanged = true;
+      continue;
+    }
+
+    const isOrphanedId =
+      !recUid ||
+      recUid === 'local' ||
+      recUid === 'guest-local' ||
+      !otherKnownIds.has(recUid);
+
+    if (knownIds.has(recUid) && !otherKnownIds.has(recUid)) {
+      row.owner_username = ownerKey;
+      completedChanged = true;
+    } else if (isOrphanedId && isPrimaryRecoveryTarget) {
+      row.owner_username = ownerKey;
+      completedChanged = true;
+    } else if (myActivityDates.size > 0 && myActivityDates.has(normalizeDateString(row.completed_at)) && isOrphanedId) {
+      row.owner_username = ownerKey;
+      completedChanged = true;
+    }
+  }
+  if (completedChanged) {
+    setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+  }
+
+  let progressChanged = false;
+  const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
+  for (const row of progress) {
+    if (!row || row.owner_username) continue;
+    const recUid = row.user_id !== undefined && row.user_id !== null ? String(row.user_id).trim() : '';
+
+    if (recUid.toLowerCase() === ownerKey) {
+      row.owner_username = ownerKey;
+      progressChanged = true;
+      continue;
+    }
+
+    const isOrphanedId =
+      !recUid ||
+      recUid === 'local' ||
+      recUid === 'guest-local' ||
+      !otherKnownIds.has(recUid);
+
+    if (knownIds.has(recUid) && !otherKnownIds.has(recUid)) {
+      row.owner_username = ownerKey;
+      progressChanged = true;
+    } else if (isOrphanedId && isPrimaryRecoveryTarget) {
+      row.owner_username = ownerKey;
+      progressChanged = true;
+    }
+  }
+  if (progressChanged) {
+    setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
+  }
+
+  // Scope legacy unscoped friends to primary account if none have owner_username yet
+  let friendsChanged = false;
+  const friends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+  for (const f of friends) {
+    if (!f || f.owner_username) continue;
+    if (f.username && f.username.toLowerCase() === ownerKey) continue;
+    if (isPrimaryRecoveryTarget) {
+      f.owner_username = ownerKey;
+      friendsChanged = true;
+    }
+  }
+  if (friendsChanged) {
+    setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
+  }
+
+  return user;
+}
+
+function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverVerseProgress = []) {
+  if (!user || !user.username || user.isGuest) return;
+  const ownerKey = getUserActivityKey(user);
+
+  if (Array.isArray(serverCompletedLessons) && serverCompletedLessons.length > 0) {
+    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
+    let changed = false;
+    for (const item of serverCompletedLessons) {
+      if (!item || !item.lesson_id) continue;
+      const existing = completed.find(
+        c => recordBelongsToUser(c, user) && c.lesson_id === item.lesson_id
+      );
+      if (!existing) {
+        completed.push({
+          id: item.id || Date.now() + Math.random(),
+          user_id: user.id,
+          owner_username: ownerKey,
+          lesson_id: item.lesson_id,
+          score: typeof item.score === 'number' ? item.score : 100,
+          elapsed_seconds: typeof item.elapsed_seconds === 'number' ? item.elapsed_seconds : 0,
+          completed_at: item.completed_at || new Date().toISOString()
+        });
+        changed = true;
+      } else {
+        if (!existing.owner_username) {
+          existing.owner_username = ownerKey;
+          changed = true;
+        }
+        if (typeof item.score === 'number' && item.score > (existing.score || 0)) {
+          existing.score = item.score;
+          changed = true;
+        }
+      }
+    }
+    if (changed) setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+  }
+
+  if (Array.isArray(serverVerseProgress) && serverVerseProgress.length > 0) {
+    const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
+    let changed = false;
+    for (const vp of serverVerseProgress) {
+      if (!vp || !vp.verse_id) continue;
+      const existing = progress.find(
+        p => recordBelongsToUser(p, user) && p.verse_id === vp.verse_id
+      );
+      if (!existing) {
+        progress.push({
+          id: vp.id || Date.now() + Math.random(),
+          user_id: user.id,
+          owner_username: ownerKey,
+          verse_id: vp.verse_id,
+          times_correct: vp.times_correct || 0,
+          times_incorrect: vp.times_incorrect || 0,
+          needs_review: !!(vp.needs_review === 1 || vp.needs_review === true),
+          days_learned: vp.days_learned || 1
+        });
+        changed = true;
+      } else {
+        if (!existing.owner_username) {
+          existing.owner_username = ownerKey;
+          changed = true;
+        }
+        if ((vp.times_correct || 0) > (existing.times_correct || 0)) {
+          existing.times_correct = vp.times_correct;
+          changed = true;
+        }
+        if ((vp.days_learned || 0) > (existing.days_learned || 0)) {
+          existing.days_learned = vp.days_learned;
+          changed = true;
+        }
+      }
+    }
+    if (changed) setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
+  }
+}
+
 function getHarvestedDatesForUser(user) {
   const allMap = getLocalData(STORAGE_KEYS.ACTIVITY_DATES, {});
   const userKey = getUserActivityKey(user);
   const storedDates = Array.isArray(allMap[userKey]) ? allMap[userKey] : [];
 
-  // Also include historical lesson completion timestamps stored on this device
+  // Also include historical lesson completion timestamps stored on this device for THIS account only
   const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
   const completedDates = completed
-    .filter(c => {
-      if (!user) return true;
-      return !c.user_id || c.user_id === 'local' || c.user_id === user.id || c.user_id === user.username;
-    })
+    .filter(c => recordBelongsToUser(c, user))
     .map(c => normalizeDateString(c.completed_at))
     .filter(Boolean);
 
@@ -166,16 +476,13 @@ function getCoinsValue(user) {
 
 function enrichUserWithLocalStats(user) {
   if (!user) return null;
+  migrateAndRecoverUserLocalData(user);
   const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
   const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
   const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
 
-  const userComp = completed.filter(
-    c => !c.user_id || c.user_id === 'local' || c.user_id === user.id || c.user_id === user.username
-  );
-  const userProg = progress.filter(
-    p => !p.user_id || p.user_id === 'local' || p.user_id === user.id || p.user_id === user.username
-  );
+  const userComp = completed.filter(c => recordBelongsToUser(c, user));
+  const userProg = progress.filter(p => recordBelongsToUser(p, user));
   const uniqueLessons = new Set(userComp.map(c => c.lesson_id)).size;
   const localTime = userComp.reduce(
     (sum, c) => sum + (typeof c.elapsed_seconds === 'number' && c.elapsed_seconds > 0 ? c.elapsed_seconds : 0),
@@ -208,9 +515,15 @@ function enrichUserWithLocalStats(user) {
     userProg.filter(p => p.times_correct >= 3 && !p.needs_review).length
   );
   const duel_wins = Math.max(user.duel_wins || 0, localDuelWins);
+  const recoveredMinXp = userComp.reduce(
+    (sum, c) => sum + (typeof c.xp_earned === 'number' && c.xp_earned > 0 ? c.xp_earned : 15),
+    0
+  );
+  const xp = Math.max(user.xp || 0, recoveredMinXp);
 
   return {
     ...user,
+    xp,
     coins,
     gems: coins,
     longest_streak,
@@ -225,39 +538,62 @@ function enrichUserWithLocalStats(user) {
   };
 }
 
-function syncUserToOfflineDb(user) {
+function syncUserToOfflineDb(user, extra = {}) {
   if (!user || !user.username) return;
   const coins = getCoinsValue(user);
   const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
   const idx = offlineUsers.findIndex(
     u => u.username && u.username.toLowerCase() === user.username.toLowerCase()
   );
+  const existing = idx >= 0 ? offlineUsers[idx] : {};
+  const knownIdsSet = new Set(
+    [
+      ...(Array.isArray(existing.known_ids) ? existing.known_ids : []),
+      ...(Array.isArray(user.known_ids) ? user.known_ids : []),
+      existing.id,
+      user.id
+    ]
+      .filter(v => v !== undefined && v !== null)
+      .map(v => String(v))
+  );
+  const mergedRecord = {
+    ...existing,
+    id: user.id ?? existing.id ?? Date.now(),
+    known_ids: Array.from(knownIdsSet),
+    username: user.username,
+    contact: extra.contact ?? user.contact ?? existing.contact ?? '',
+    isGuest: user.isGuest ?? existing.isGuest ?? false,
+    local_pw_hash: extra.local_pw_hash ?? existing.local_pw_hash ?? null,
+    synced_to_server: extra.synced_to_server ?? existing.synced_to_server ?? false,
+    streak: user.streak ?? existing.streak ?? 0,
+    longest_streak: Math.max(user.longest_streak || 0, existing.longest_streak || 0, user.streak || 0),
+    last_active_date: user.last_active_date ?? existing.last_active_date ?? null,
+    streak_freezes: user.streak_freezes ?? existing.streak_freezes ?? 0,
+    lost_streak: user.lost_streak ?? existing.lost_streak ?? 0,
+    lost_streak_date: user.lost_streak_date ?? existing.lost_streak_date ?? null,
+    streak_saved_date: user.streak_saved_date ?? existing.streak_saved_date ?? null,
+    coins_updated_at: user.coins_updated_at ?? user.gems_updated_at ?? existing.coins_updated_at ?? 0,
+    gems_updated_at: user.coins_updated_at ?? user.gems_updated_at ?? existing.gems_updated_at ?? 0,
+    xp: Math.max(user.xp ?? 0, existing.xp ?? 0),
+    coins,
+    gems: coins,
+    total_time_seconds: Math.max(user.total_time_seconds || 0, existing.total_time_seconds || 0),
+    levels_passed: Math.max(user.levels_passed || 0, existing.levels_passed || 0),
+    accuracy_sum: Math.max(user.accuracy_sum || 0, existing.accuracy_sum || 0),
+    accuracy_count: Math.max(user.accuracy_count || 0, existing.accuracy_count || 0),
+    avg_accuracy: user.avg_accuracy ?? existing.avg_accuracy ?? 0,
+    verses_practiced: Math.max(user.verses_practiced || 0, existing.verses_practiced || 0),
+    verses_mastered: Math.max(user.verses_mastered || 0, existing.verses_mastered || 0),
+    duel_wins: Math.max(user.duel_wins || 0, existing.duel_wins || 0),
+    created_at: user.created_at ?? existing.created_at ?? new Date().toISOString()
+  };
+
   if (idx >= 0) {
-    offlineUsers[idx] = {
-      ...offlineUsers[idx],
-      streak: user.streak,
-      longest_streak: Math.max(user.longest_streak || 0, offlineUsers[idx].longest_streak || 0, user.streak || 0),
-      last_active_date: user.last_active_date,
-      streak_freezes: user.streak_freezes ?? offlineUsers[idx].streak_freezes ?? 0,
-      lost_streak: user.lost_streak ?? 0,
-      lost_streak_date: user.lost_streak_date ?? null,
-      streak_saved_date: user.streak_saved_date ?? offlineUsers[idx].streak_saved_date ?? null,
-      coins_updated_at: user.coins_updated_at ?? user.gems_updated_at ?? offlineUsers[idx].coins_updated_at ?? 0,
-      gems_updated_at: user.coins_updated_at ?? user.gems_updated_at ?? offlineUsers[idx].gems_updated_at ?? 0,
-      xp: user.xp ?? offlineUsers[idx].xp ?? 0,
-      coins,
-      gems: coins,
-      total_time_seconds: Math.max(user.total_time_seconds || 0, offlineUsers[idx].total_time_seconds || 0),
-      levels_passed: Math.max(user.levels_passed || 0, offlineUsers[idx].levels_passed || 0),
-      accuracy_sum: Math.max(user.accuracy_sum || 0, offlineUsers[idx].accuracy_sum || 0),
-      accuracy_count: Math.max(user.accuracy_count || 0, offlineUsers[idx].accuracy_count || 0),
-      avg_accuracy: user.avg_accuracy ?? offlineUsers[idx].avg_accuracy ?? 0,
-      verses_practiced: Math.max(user.verses_practiced || 0, offlineUsers[idx].verses_practiced || 0),
-      verses_mastered: Math.max(user.verses_mastered || 0, offlineUsers[idx].verses_mastered || 0),
-      duel_wins: Math.max(user.duel_wins || 0, offlineUsers[idx].duel_wins || 0)
-    };
-    setLocalData(STORAGE_KEYS.OFFLINE_USERS, offlineUsers);
+    offlineUsers[idx] = mergedRecord;
+  } else {
+    offlineUsers.push(mergedRecord);
   }
+  setLocalData(STORAGE_KEYS.OFFLINE_USERS, offlineUsers);
 }
 
 function evaluateAndSaveStreak(user, isActivity = false, todayStr = getLocalDateString()) {
@@ -366,8 +702,43 @@ export const api = {
   },
 
   logout() {
+    const current = this.getUser();
+    if (current && !current.isGuest && current.username) {
+      saveRecentAccount(current.username, current.contact || '');
+    }
     localStorage.removeItem(STORAGE_KEYS.TOKEN);
     localStorage.removeItem(STORAGE_KEYS.USER);
+  },
+
+  getSavedAccounts() {
+    const saved = getLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, []);
+    const offline = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []).filter(
+      u => u && u.username && !u.isGuest && u.username.toLowerCase() !== 'soulwinner'
+    );
+    const seen = new Set();
+    const merged = [];
+    for (const acc of [...saved, ...offline]) {
+      const key = acc.username.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ username: acc.username, contact: acc.contact || '' });
+    }
+    return merged.slice(0, 6);
+  },
+
+  getLastUsername() {
+    try {
+      const last = localStorage.getItem(STORAGE_KEYS.LAST_USERNAME);
+      if (last) return last;
+    } catch {}
+    const saved = this.getSavedAccounts();
+    return saved.length > 0 ? saved[0].username : '';
+  },
+
+  wakeServer() {
+    try {
+      fetch(`${API_BASE}/journeys`, { method: 'GET' }).catch(() => {});
+    } catch {}
   },
 
   syncStreak(dateOverride = null) {
@@ -389,11 +760,10 @@ export const api = {
     const allCounts = getLocalData(STORAGE_KEYS.DAILY_LESSONS, {});
     const storedCount = Number(allCounts?.[userKey]?.[todayStr] || 0);
 
-    // Also count today's entries in OFFLINE_COMPLETED in case lessons were finished before DAILY_LESSONS existed
+    // Also count today's entries in OFFLINE_COMPLETED for THIS user only
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const offlineTodayCount = completed.filter(c => {
-      const matchesUser = !user || !c.user_id || c.user_id === 'local' || c.user_id === user.id || c.user_id === user.username;
-      return matchesUser && normalizeDateString(c.completed_at) === todayStr;
+      return recordBelongsToUser(c, user) && normalizeDateString(c.completed_at) === todayStr;
     }).length;
 
     return Math.max(storedCount, offlineTodayCount);
@@ -424,15 +794,35 @@ export const api = {
     };
   },
 
-  reconcileServerUser(serverUser) {
+  reconcileServerUser(serverUser, { allowAccountSwitch = false } = {}) {
     if (!serverUser) return this.syncStreak();
-    const localUser = this.getUser();
-    const isSameUser = !!(
+    let localUser = this.getUser();
+    let isSameUser = !!(
       localUser &&
       localUser.username &&
       serverUser.username &&
       localUser.username.toLowerCase() === serverUser.username.toLowerCase()
     );
+
+    // HARD IDENTITY GUARD: Background calls (getMe, duel finish, lesson sync) must NEVER
+    // silently switch the signed-in user to a different account!
+    if (!allowAccountSwitch && localUser && localUser.username && !localUser.isGuest && !isSameUser) {
+      console.warn(
+        `[Hid In] Blocked cross-account switch from "${localUser.username}" to "${serverUser.username}"`
+      );
+      return this.syncStreak();
+    }
+
+    if (!isSameUser && serverUser.username) {
+      const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+      const offlineMatch = offlineUsers.find(
+        u => u?.username && u.username.toLowerCase() === serverUser.username.toLowerCase()
+      );
+      if (offlineMatch) {
+        localUser = offlineMatch;
+        isSameUser = true;
+      }
+    }
 
     const merged = {
       ...(isSameUser ? localUser : {}),
@@ -605,22 +995,27 @@ export const api = {
 
   // Network request with automatic failover to offline database
   async request(endpoint, options = {}) {
+    const { timeoutMs, ...fetchOptions } = options;
+    const effectiveTimeout = typeof timeoutMs === 'number'
+      ? timeoutMs
+      : (endpoint.startsWith('/auth/') ? 35000 : 25000);
+
     const headers = {
       'Content-Type': 'application/json',
-      ...options.headers
+      ...fetchOptions.headers
     };
 
     const token = this.getToken();
-    if (token) {
+    if (token && !token.startsWith('local-jwt-')) {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000); // 8s timeout for cloud/cellular network latency
+      const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
 
       const res = await fetch(`${API_BASE}${endpoint}`, {
-        ...options,
+        ...fetchOptions,
         headers,
         signal: controller.signal
       });
@@ -628,25 +1023,34 @@ export const api = {
 
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        // Returned HTML (e.g. index.html) instead of API JSON response
+        // Returned HTML (e.g. index.html or Render wake page) instead of API JSON response
         return null;
       }
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Server error');
+        const err = new Error(data.error || 'Server error');
+        err.status = res.status;
+        err.code = data.code || null;
+        err.isServerError = true;
+        throw err;
       }
       return data;
     } catch (err) {
-      // If it's a JSON parse error (HTML doctype) or connection/network error, failover to offline
+      // Never swallow explicit HTTP errors from the API server
+      if (err?.isServerError) {
+        throw err;
+      }
+      // If it's a JSON parse error (HTML doctype) or connection/timeout error, failover to offline
       if (
         err instanceof SyntaxError ||
-        err.message?.includes('JSON') ||
-        err.message?.includes('doctype') ||
-        err.message?.includes('token') ||
-        err.message?.includes('fetch') ||
-        err.message?.includes('abort') ||
-        err.message?.includes('NetworkError')
+        err?.name === 'AbortError' ||
+        err?.name === 'TypeError' ||
+        err?.message?.includes('JSON') ||
+        err?.message?.includes('doctype') ||
+        err?.message?.includes('fetch') ||
+        err?.message?.includes('abort') ||
+        err?.message?.includes('NetworkError')
       ) {
         return null;
       }
@@ -657,43 +1061,63 @@ export const api = {
   // ---------------- AUTHENTICATION (Online + Complete Offline Failover) ----------------
 
   async register(username, contact, password) {
-    const trimmedUsername = username.trim();
-    const trimmedContact = contact.trim();
+    const trimmedUsername = (username || '').trim();
+    const trimmedContact = (contact || '').trim();
 
     if (!trimmedUsername || !trimmedContact || !password) {
-      throw new Error('Username, contact, and password are required');
+      throw new Error('Username, email or phone, and password are required.');
+    }
+    if (trimmedUsername.length < 3) {
+      throw new Error('Username must be at least 3 characters long.');
+    }
+    if (password.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
     }
 
     const localDate = getLocalDateString();
+    const localPwHash = await hashLocalPassword(trimmedUsername, password);
 
-    // Try server first
+    // Try server first (with extended timeout for Render free-tier cold start)
     try {
       const serverRes = await this.request('/auth/register', {
         method: 'POST',
+        timeoutMs: 35000,
         body: JSON.stringify({ username: trimmedUsername, contact: trimmedContact, password, localDate })
       });
 
-      if (serverRes && serverRes.token) {
+      if (serverRes && serverRes.token && serverRes.user) {
         this.setToken(serverRes.token);
-        const synced = this.reconcileServerUser(serverRes.user);
+        syncUserToOfflineDb(serverRes.user, {
+          contact: trimmedContact,
+          local_pw_hash: localPwHash,
+          synced_to_server: true
+        });
+        saveRecentAccount(serverRes.user.username, trimmedContact);
+        mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
+        const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
+        this.pushLocalStatsToServer(synced || serverRes.user).catch(() => {});
         return { ...serverRes, user: synced || serverRes.user };
       }
     } catch (err) {
-      // If it's an explicit taken username error from server, throw it
-      if (err.message && err.message.includes('already taken')) throw err;
+      // Surface explicit server validation/conflict errors (400, 409)
+      if (err?.isServerError && (err.status === 400 || err.status === 409)) {
+        throw err;
+      }
     }
 
-    // Offline / Local registration failover
+    // Offline / Local registration failover (when server is sleeping or offline)
     const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    const existing = offlineUsers.find(u => u.username.toLowerCase() === trimmedUsername.toLowerCase());
+    const existing = offlineUsers.find(u => u?.username?.toLowerCase() === trimmedUsername.toLowerCase());
     if (existing) {
-      throw new Error('That username is already taken. Please choose another.');
+      throw new Error('That username is already taken on this device. Try signing in instead.');
     }
 
     const newUser = {
       id: Date.now(),
       username: trimmedUsername,
       contact: trimmedContact,
+      local_pw_hash: localPwHash,
+      synced_to_server: false,
       streak: 0,
       longest_streak: 0,
       coins: 100,
@@ -711,80 +1135,132 @@ export const api = {
       created_at: new Date().toISOString()
     };
 
-    offlineUsers.push(newUser);
-    setLocalData(STORAGE_KEYS.OFFLINE_USERS, offlineUsers);
+    syncUserToOfflineDb(newUser, {
+      contact: trimmedContact,
+      local_pw_hash: localPwHash,
+      synced_to_server: false
+    });
+    saveRecentAccount(trimmedUsername, trimmedContact);
 
-    const token = 'local-jwt-' + Date.now();
+    const token = 'local-jwt-' + newUser.id;
     this.setToken(token);
     this.setUser(newUser);
 
     return {
-      message: 'Account created successfully (Local Storage)',
+      message: 'Account created and saved on this device.',
       token,
       user: newUser
     };
   },
 
   async login(username, password) {
-    const trimmedUsername = username.trim();
-    if (!trimmedUsername || !password) {
-      throw new Error('Username and password are required');
+    const trimmedIdentifier = (username || '').trim();
+    if (!trimmedIdentifier || !password) {
+      throw new Error('Username and password are required.');
     }
 
     const localDate = getLocalDateString();
+    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+    const localMatch = offlineUsers.find(
+      u =>
+        u?.username &&
+        !u.isGuest &&
+        (u.username.toLowerCase() === trimmedIdentifier.toLowerCase() ||
+          (u.contact && u.contact.toLowerCase() === trimmedIdentifier.toLowerCase()))
+    );
+    const effectiveUsername = localMatch ? localMatch.username : trimmedIdentifier;
+    const localPwHash = await hashLocalPassword(effectiveUsername, password);
 
-    // Try server first
+    // Try server first (with extended timeout for Render cold start)
     try {
       const serverRes = await this.request('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ username: trimmedUsername, password, localDate })
+        timeoutMs: 35000,
+        body: JSON.stringify({ username: effectiveUsername, password, localDate })
       });
 
-      if (serverRes) {
+      if (serverRes && serverRes.token && serverRes.user) {
         this.setToken(serverRes.token);
-        const synced = this.reconcileServerUser(serverRes.user);
+        const verifiedHash = await hashLocalPassword(serverRes.user.username, password);
+        syncUserToOfflineDb(serverRes.user, {
+          contact: serverRes.user.contact || localMatch?.contact || '',
+          local_pw_hash: verifiedHash,
+          synced_to_server: true
+        });
+        saveRecentAccount(serverRes.user.username, serverRes.user.contact || localMatch?.contact || '');
+        mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
+        const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
+        this.pushLocalStatsToServer(synced || serverRes.user).catch(() => {});
         return { ...serverRes, user: synced || serverRes.user };
       }
     } catch (err) {
-      if (!err.message.includes('fetch')) throw err;
+      if (err?.isServerError) {
+        // Server responded with 401: either wrong password, OR Render free tier wiped its ephemeral DB / user registered offline.
+        if (err.status === 401 && localMatch) {
+          const passwordMatchesLocal = !localMatch.local_pw_hash || localMatch.local_pw_hash === localPwHash;
+          if (passwordMatchesLocal) {
+            // Try transparently restoring the local account on the cloud server
+            try {
+              const rehydrateRes = await this.request('/auth/register', {
+                method: 'POST',
+                timeoutMs: 25000,
+                body: JSON.stringify({
+                  username: localMatch.username,
+                  contact: localMatch.contact || `${localMatch.username.toLowerCase()}@hidin.app`,
+                  password,
+                  localDate
+                })
+              });
+              if (rehydrateRes && rehydrateRes.token && rehydrateRes.user) {
+                this.setToken(rehydrateRes.token);
+                syncUserToOfflineDb(rehydrateRes.user, {
+                  contact: localMatch.contact || rehydrateRes.user.contact,
+                  local_pw_hash: localPwHash,
+                  synced_to_server: true
+                });
+                saveRecentAccount(localMatch.username, localMatch.contact || '');
+                mergeServerProgressIntoLocal(rehydrateRes.user, rehydrateRes.completedLessons, rehydrateRes.verseProgress);
+                const synced = this.reconcileServerUser(rehydrateRes.user, { allowAccountSwitch: true });
+                this.pushLocalStatsToServer(synced || rehydrateRes.user).catch(() => {});
+                return { ...rehydrateRes, user: synced || rehydrateRes.user };
+              }
+            } catch (reErr) {
+              // If server says username already exists (409), then the real server account has a different password!
+              if (reErr?.isServerError && reErr.status === 409) {
+                throw new Error('Incorrect password. Try again or tap "Forgot password?".');
+              }
+            }
+
+            // If re-registration wasn't possible due to network, sign in using verified local account
+            syncUserToOfflineDb(localMatch, { local_pw_hash: localPwHash });
+            saveRecentAccount(localMatch.username, localMatch.contact || '');
+            const token = 'local-jwt-' + localMatch.id;
+            this.setToken(token);
+            const refreshed = evaluateAndSaveStreak(localMatch, false);
+            return { message: 'Signed in with saved device account.', token, user: refreshed };
+          }
+        }
+        throw err;
+      }
     }
 
-    // Offline / Local login failover
-    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    let user = offlineUsers.find(u => u.username.toLowerCase() === trimmedUsername.toLowerCase());
-
-    if (!user) {
-      // Auto-create local profile if logging in locally
-      user = {
-        id: Date.now(),
-        username: trimmedUsername,
-        contact: 'offline@user',
-        streak: 0,
-        longest_streak: 0,
-        coins: 100,
-        gems: 100,
-        xp: 0,
-        total_time_seconds: 0,
-        levels_passed: 0,
-        accuracy_sum: 0,
-        accuracy_count: 0,
-        avg_accuracy: 0,
-        verses_practiced: 0,
-        verses_mastered: 0,
-        duel_wins: 0,
-        last_active_date: null,
-        created_at: new Date().toISOString()
-      };
-      offlineUsers.push(user);
-      setLocalData(STORAGE_KEYS.OFFLINE_USERS, offlineUsers);
+    // Offline / Local login failover (when server is unreachable or timed out)
+    if (!localMatch) {
+      throw new Error('Account not found on this device and the server could not be reached. Tap "Create Account" to register.');
     }
 
-    const token = 'local-jwt-' + user.id;
+    if (localMatch.local_pw_hash && localMatch.local_pw_hash !== localPwHash) {
+      throw new Error('Invalid username or password.');
+    }
+
+    syncUserToOfflineDb(localMatch, { local_pw_hash: localPwHash });
+    saveRecentAccount(localMatch.username, localMatch.contact || '');
+    const token = 'local-jwt-' + localMatch.id;
     this.setToken(token);
-    user = evaluateAndSaveStreak(user, false);
+    const user = evaluateAndSaveStreak(localMatch, false);
 
     return {
-      message: 'Login successful',
+      message: 'Signed in (Offline Mode)',
       token,
       user
     };
@@ -846,24 +1322,140 @@ export const api = {
   },
 
   async resetPassword(contact, resetCode, newPassword) {
-    const res = await this.request('/auth/reset-password', {
-      method: 'POST',
-      body: JSON.stringify({ contact, resetCode, newPassword })
-    });
-    if (res) return res;
+    const trimmedContact = (contact || '').trim();
+    if (!newPassword || newPassword.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
+    let serverRes = null;
+    try {
+      serverRes = await this.request('/auth/reset-password', {
+        method: 'POST',
+        timeoutMs: 35000,
+        body: JSON.stringify({ contact: trimmedContact, resetCode, newPassword })
+      });
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
+
+    // Keep local offline credential hash in sync for matching saved account
+    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
+    const match = offlineUsers.find(
+      u =>
+        (u.contact && u.contact.toLowerCase() === trimmedContact.toLowerCase()) ||
+        (u.username && u.username.toLowerCase() === trimmedContact.toLowerCase())
+    );
+    if (match) {
+      const updatedHash = await hashLocalPassword(match.username, newPassword);
+      syncUserToOfflineDb(match, { local_pw_hash: updatedHash });
+    }
+
+    if (serverRes) return serverRes;
     return { message: 'Password has been successfully updated.' };
   },
 
+  async pushLocalStatsToServer(userOverride = null) {
+    const token = this.getToken();
+    if (!token || token.startsWith('local-jwt-')) return null;
+
+    const current = enrichUserWithLocalStats(userOverride || this.getUser());
+    if (!current || current.isGuest) return null;
+
+    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(
+      c => recordBelongsToUser(c, current)
+    );
+    const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(
+      p => recordBelongsToUser(p, current)
+    );
+    const ownerKey = getUserActivityKey(current);
+    const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []).filter(
+      f => f && f.username && (!f.owner_username || f.owner_username.toLowerCase() === ownerKey)
+    );
+
+    try {
+      const res = await this.request('/auth/sync-stats', {
+        method: 'POST',
+        timeoutMs: 30000,
+        body: JSON.stringify({
+          localDate: getLocalDateString(),
+          stats: {
+            xp: current.xp || 0,
+            coins: getCoinsValue(current),
+            gems: getCoinsValue(current),
+            streak: current.streak || 0,
+            longest_streak: current.longest_streak || current.streak || 0,
+            last_active_date: current.last_active_date || null,
+            streak_freezes: current.streak_freezes || 0,
+            coins_updated_at: current.coins_updated_at || current.gems_updated_at || 0,
+            total_time_seconds: current.total_time_seconds || 0,
+            levels_passed: current.levels_passed || 0,
+            accuracy_sum: current.accuracy_sum || 0,
+            accuracy_count: current.accuracy_count || 0,
+            duel_wins: current.duel_wins || 0
+          },
+          completedLessons: completed.map(c => ({
+            lesson_id: c.lesson_id,
+            score: c.score,
+            elapsed_seconds: c.elapsed_seconds || 0,
+            completed_at: c.completed_at
+          })),
+          verseProgress: progress.map(p => ({
+            verse_id: p.verse_id,
+            times_correct: p.times_correct || 0,
+            times_incorrect: p.times_incorrect || 0,
+            needs_review: !!p.needs_review,
+            days_learned: p.days_learned || 1
+          })),
+          friendUsernames: localFriends.map(f => f.username)
+        })
+      });
+      if (res?.user) {
+        if (current.username.toLowerCase() === res.user.username?.toLowerCase()) {
+          mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
+        }
+        return this.reconcileServerUser(res.user);
+      }
+    } catch {}
+    return null;
+  },
+
   async getMe() {
-    if (!this.getToken()) return this.syncStreak();
+    const activeLocal = this.syncStreak();
+    if (!this.getToken()) return activeLocal;
     const localDate = getLocalDateString();
     try {
       const serverUser = await this.request(`/auth/me?localDate=${encodeURIComponent(localDate)}`);
-      if (serverUser) {
-        return this.reconcileServerUser(serverUser);
+      if (serverUser && serverUser.username) {
+        // Guard against stale JWT resolving to a different user on an outdated server
+        if (
+          activeLocal &&
+          activeLocal.username &&
+          !activeLocal.isGuest &&
+          serverUser.username.toLowerCase() !== activeLocal.username.toLowerCase()
+        ) {
+          console.warn(
+            `[Hid In] Ignored mismatched /auth/me user "${serverUser.username}" for active "${activeLocal.username}"`
+          );
+          return activeLocal;
+        }
+        mergeServerProgressIntoLocal(serverUser, serverUser.completedLessons, serverUser.verseProgress);
+        const { completedLessons: _cl, verseProgress: _vp, ...cleanServerUser } = serverUser;
+        const reconciled = this.reconcileServerUser(cleanServerUser);
+        // If this device has higher stats/progress than the cloud DB, push them up so other players see them!
+        const localAhead = reconciled && (
+          (reconciled.xp || 0) > (cleanServerUser.xp || 0) ||
+          (reconciled.streak || 0) > (cleanServerUser.streak || 0) ||
+          (reconciled.levels_passed || 0) > (cleanServerUser.levels_passed || 0) ||
+          (reconciled.verses_practiced || 0) > (cleanServerUser.verses_practiced || 0) ||
+          (reconciled.total_time_seconds || 0) > (cleanServerUser.total_time_seconds || 0)
+        );
+        if (localAhead) {
+          this.pushLocalStatsToServer(reconciled).catch(() => {});
+        }
+        return reconciled;
       }
     } catch {}
-    return this.syncStreak();
+    return activeLocal || this.syncStreak();
   },
 
   // ---------------- CURRICULUM, JOURNEYS & LESSONS (Instant Local Access) ----------------
@@ -922,8 +1514,9 @@ export const api = {
       }
     } catch {}
 
-    // Always merge offline/local progress so completed lessons never reset or lag
+    // Always merge offline/local progress strictly for the currently signed-in account
     const currentUser = this.getUser();
+    if (currentUser) migrateAndRecoverUserLocalData(currentUser);
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
 
@@ -931,8 +1524,8 @@ export const api = {
       ...unit,
       lessons: (unit.lessons || []).map(lesson => {
         const completedRecord = currentUser
-          ? completed.find(c => (!c.user_id || c.user_id === currentUser.id || c.user_id === currentUser.username) && c.lesson_id === lesson.id)
-          : completed.find(c => c.lesson_id === lesson.id);
+          ? completed.find(c => recordBelongsToUser(c, currentUser) && c.lesson_id === lesson.id)
+          : null;
         const serverRecord = serverLessonStatus.get(lesson.id);
         const isLocallyCompleted = !!completedRecord;
         const isCompleted = !!(lesson.isCompleted || serverRecord?.isCompleted || isLocallyCompleted);
@@ -942,7 +1535,7 @@ export const api = {
           isCompleted,
           score,
           verses: (lesson.verses || []).map(verse => {
-            const p = currentUser ? progress.find(item => item.verse_id === verse.id) : null;
+            const p = currentUser ? progress.find(item => recordBelongsToUser(item, currentUser) && item.verse_id === verse.id) : null;
             const sv = serverVerseProgress.get(verse.id);
             return {
               ...verse,
@@ -961,19 +1554,20 @@ export const api = {
 
   isLessonAlreadyCompleted(lessonId) {
     const user = this.getUser();
+    if (!user) return false;
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
-    return completed.some(
-      c => c.lesson_id === lessonId && (!user || !c.user_id || c.user_id === 'local' || c.user_id === user.id || c.user_id === user.username)
-    );
+    return completed.some(c => c.lesson_id === lessonId && recordBelongsToUser(c, user));
   },
 
   async completeLesson(lessonId, score, verseResults, options = {}) {
     let user = this.getUser();
+    if (user) migrateAndRecoverUserLocalData(user);
+    const ownerKey = getUserActivityKey(user);
     const localDate = getLocalDateString();
 
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const existingIdx = completed.findIndex(
-      c => c.lesson_id === lessonId && (!user || !c.user_id || c.user_id === 'local' || c.user_id === user.id || c.user_id === user.username)
+      c => c.lesson_id === lessonId && recordBelongsToUser(c, user)
     );
     const wasAlreadyCompleted =
       typeof options.wasAlreadyCompleted === 'boolean'
@@ -1003,6 +1597,7 @@ export const api = {
 
     // 1. Instantly record locally so progress, XP, coins, study time, accuracy, and streak update in real time
     if (existingIdx >= 0) {
+      completed[existingIdx].owner_username = ownerKey;
       completed[existingIdx].score = Math.max(completed[existingIdx].score, score);
       completed[existingIdx].elapsed_seconds = (completed[existingIdx].elapsed_seconds || 0) + elapsedSec;
       completed[existingIdx].completed_at = new Date().toISOString();
@@ -1010,8 +1605,10 @@ export const api = {
       completed.push({
         id: Date.now(),
         user_id: user ? user.id : 'local',
+        owner_username: ownerKey,
         lesson_id: lessonId,
         score,
+        xp_earned: reward.totalXp,
         elapsed_seconds: elapsedSec,
         completed_at: new Date().toISOString()
       });
@@ -1047,11 +1644,12 @@ export const api = {
     if (Array.isArray(verseResults)) {
       const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
       for (const vr of verseResults) {
-        let p = progress.find(item => item.verse_id === vr.verseId);
+        let p = progress.find(item => recordBelongsToUser(item, user) && item.verse_id === vr.verseId);
         if (!p) {
           p = {
             id: Date.now() + Math.random(),
             user_id: user ? user.id : 'local',
+            owner_username: ownerKey,
             verse_id: vr.verseId,
             times_correct: vr.isCorrect ? 1 : 0,
             times_incorrect: vr.isCorrect ? 0 : 1,
@@ -1060,6 +1658,7 @@ export const api = {
           };
           progress.push(p);
         } else {
+          p.owner_username = ownerKey;
           if (vr.isCorrect) {
             p.times_correct += 1;
             if (p.times_correct >= 3) p.needs_review = false;
@@ -1095,7 +1694,13 @@ export const api = {
         })
       });
       if (res && res.user && user) {
-        const reconciled = this.reconcileServerUser({ ...user, ...res.user });
+        // Only merge server user if it matches the currently signed-in username
+        const serverMatchesActive =
+          !res.user.username ||
+          res.user.username.toLowerCase() === user.username.toLowerCase();
+        const reconciled = serverMatchesActive
+          ? this.reconcileServerUser({ ...user, ...res.user })
+          : user;
         return {
           ...res,
           reward,
@@ -1132,12 +1737,13 @@ export const api = {
     if (!user) return { weakVerses: [], totalCount: 0 };
 
     const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
-    const weakVerseIds = progress
-      .filter(p => p.user_id === user.id && p.needs_review)
+    const userProg = progress.filter(p => recordBelongsToUser(p, user));
+    const weakVerseIds = userProg
+      .filter(p => p.needs_review)
       .map(p => p.verse_id);
 
     const weakVerses = ALL_VERSES.filter(v => weakVerseIds.includes(v.id)).map(v => {
-      const p = progress.find(item => item.verse_id === v.id);
+      const p = userProg.find(item => item.verse_id === v.id);
       return {
         ...v,
         timesCorrect: p ? p.times_correct : 0,
@@ -1268,8 +1874,8 @@ export const api = {
       const enriched = enrichUserWithLocalStats(currUser);
       const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
       const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
-      const userProg = progress.filter(p => p.user_id === currUser.id || !p.user_id);
-      const userComp = completed.filter(c => c.user_id === currUser.id || !c.user_id);
+      const userProg = progress.filter(p => recordBelongsToUser(p, currUser));
+      const userComp = completed.filter(c => recordBelongsToUser(c, currUser));
       const currentStreak = enriched.streak || 0;
 
       return {
@@ -1332,21 +1938,32 @@ export const api = {
   // ---------------- FRIENDS & 1v1 CHALLENGES ----------------
 
   async getFriends() {
+    const currUser = this.getUser();
+    const ownerKey = getUserActivityKey(currUser);
     let serverFriends = [];
     try {
       const res = await this.request('/friends');
       if (res && Array.isArray(res)) {
-        serverFriends = res.map(f => ({ ...f, coins: getCoinsValue(f) }));
+        serverFriends = res
+          .filter(f => f && f.username && f.username.toLowerCase() !== ownerKey)
+          .map(f => ({ ...f, coins: getCoinsValue(f) }));
       }
     } catch {}
 
-    const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+    const allLocalFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+    const localFriends = allLocalFriends.filter(
+      lf =>
+        lf &&
+        lf.username &&
+        lf.username.toLowerCase() !== ownerKey &&
+        lf.owner_username &&
+        lf.owner_username.toLowerCase() === ownerKey
+    );
 
     const combined = [...serverFriends];
     for (const lf of localFriends) {
       if (!combined.some(f =>
-        (f.id && lf.id && f.id === lf.id) ||
-        (f.username && lf.username && f.username.toLowerCase() === lf.username.toLowerCase())
+        f.username && lf.username && f.username.toLowerCase() === lf.username.toLowerCase()
       )) {
         combined.push({
           ...lf,
@@ -1430,13 +2047,25 @@ export const api = {
   async addFriend(friendUsername) {
     const trimmed = (friendUsername || '').trim();
     if (!trimmed) throw new Error('Username is required');
+    const currUser = this.getUser();
+    const ownerKey = getUserActivityKey(currUser);
+    if (currUser && trimmed.toLowerCase() === ownerKey) {
+      throw new Error('You cannot add yourself as a friend.');
+    }
 
     const friends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
-    let existing = friends.find(f => f.username && f.username.toLowerCase() === trimmed.toLowerCase());
+    let existing = friends.find(
+      f =>
+        f.username &&
+        f.username.toLowerCase() === trimmed.toLowerCase() &&
+        f.owner_username &&
+        f.owner_username.toLowerCase() === ownerKey
+    );
 
     if (!existing) {
       existing = {
         id: Date.now(),
+        owner_username: ownerKey,
         username: trimmed,
         streak: 0,
         longest_streak: 0,
@@ -1459,7 +2088,7 @@ export const api = {
         body: JSON.stringify({ friendUsername: trimmed })
       });
       if (res && res.friend) {
-        Object.assign(existing, res.friend, { coins: getCoinsValue(res.friend) });
+        Object.assign(existing, res.friend, { owner_username: ownerKey, coins: getCoinsValue(res.friend) });
         setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
         return res;
       }
@@ -1471,13 +2100,20 @@ export const api = {
   },
 
   async getChallenges(username = null) {
-    const uname = username || (this.getUser() ? this.getUser().username : '');
+    const uname = (username || (this.getUser() ? this.getUser().username : '')).trim();
     try {
       const endpoint = uname ? `/challenges?username=${encodeURIComponent(uname)}` : '/challenges';
       const res = await this.request(endpoint);
       if (res && Array.isArray(res)) return res;
     } catch {}
-    return getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
+    const allLocal = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
+    if (!uname) return [];
+    const uLower = uname.toLowerCase();
+    return allLocal.filter(
+      c =>
+        (c.challenger_username && c.challenger_username.toLowerCase() === uLower) ||
+        (c.opponent_username && c.opponent_username.toLowerCase() === uLower)
+    );
   },
 
   async createChallenge(opponentUsername, category = 'soulwinning') {
@@ -1526,10 +2162,11 @@ export const api = {
   },
 
   async respondToChallenge(challengeId, action) {
+    const currUser = this.getUser();
     try {
       const res = await this.request(`/challenges/${challengeId}/respond`, {
         method: 'POST',
-        body: JSON.stringify({ action })
+        body: JSON.stringify({ action, username: currUser ? currUser.username : '' })
       });
       if (res) return res;
     } catch {}
@@ -1573,13 +2210,17 @@ export const api = {
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
     const ch = challenges.find(c => c.id === challengeId);
     if (ch) {
-      const isChallenger = ch.challenger_username === username;
-      if (isChallenger) {
-        ch.challenger_score = score;
-        ch.challenger_time = timeSeconds;
-      } else {
+      const uLower = (username || '').toLowerCase().trim();
+      const matchesOpp = !!(uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower);
+      const matchesChal = !!(uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower);
+      const isOpponentTurn = matchesOpp || (!matchesChal && ch.opponent_score === null);
+
+      if (isOpponentTurn) {
         ch.opponent_score = score;
-        ch.opponent_time = timeSeconds;
+        ch.opponent_time = safeTime;
+      } else {
+        ch.challenger_score = score;
+        ch.challenger_time = safeTime;
       }
 
       if ((ch.challenger_score !== null && ch.opponent_score === null) ||

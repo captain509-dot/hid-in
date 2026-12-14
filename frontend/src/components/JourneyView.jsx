@@ -11,7 +11,8 @@ import {
   Coins,
   Zap,
   ChevronRight,
-  ScrollText
+  ScrollText,
+  RefreshCw
 } from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
@@ -61,8 +62,131 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
     );
   }
 
+  // Helper: collect unique verses from a list of units
+  function collectUniqueVerses(unitsList) {
+    const out = [];
+    const seen = new Set();
+    for (const u of unitsList || []) {
+      const firstLesson = u?.lessons?.[0];
+      const verses = firstLesson?.verses || [];
+      for (const v of verses) {
+        const key = v?.id || v?.reference;
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          out.push(v);
+        }
+      }
+    }
+    return out;
+  }
+
+  function isUnitMastered(unit) {
+    if (!unit?.lessons || unit.lessons.length === 0) return false;
+    const rev = unit.lessons.find(l => l.isUnitReview);
+    if (rev) {
+      return !!(rev.isCompleted && (rev.score == null || rev.score >= 80));
+    }
+    return unit.lessons.every(l => l.isCompleted);
+  }
+
+  // Enrich any lesson with same-chapter distractor pool & earlier-in-chapter recap verses
+  function enrichLessonContext(lesson, unit, uIdx) {
+    if (!lesson) return lesson;
+    if (unit?.chapter != null) {
+      const sameChapterUnits = curriculum.filter(
+        u => u.book === unit.book && u.chapter === unit.chapter
+      );
+      const priorSameChapterUnits = curriculum.filter(
+        (u, idx) => idx < uIdx && u.book === unit.book && u.chapter === unit.chapter
+      );
+      return {
+        ...lesson,
+        chapterVerses: collectUniqueVerses(sameChapterUnits),
+        recapVerses: collectUniqueVerses(priorSameChapterUnits)
+      };
+    }
+
+    // Doctrinal / non-book tracks (e.g. Soul Winning): pull same-chapter verses if any + prior unit verses for recap
+    const currentUnitVerses = collectUniqueVerses([unit]);
+    const prevUnitVerses = uIdx > 0 ? collectUniqueVerses([curriculum[uIdx - 1]]) : [];
+    const allTrackVerses = collectUniqueVerses(curriculum);
+    return {
+      ...lesson,
+      chapterVerses: allTrackVerses.length > 0 ? allTrackVerses : currentUnitVerses,
+      recapVerses: prevUnitVerses
+    };
+  }
+
+  // Build the 3 optional Chapter Recap lessons unlocked after completing a chapter
+  function buildOptionalChapterRecaps(unit, uIdx) {
+    if (unit?.chapter == null) return null;
+    const isLastOfChapter =
+      uIdx === curriculum.length - 1 ||
+      curriculum[uIdx + 1]?.chapter !== unit.chapter ||
+      curriculum[uIdx + 1]?.book !== unit.book;
+    if (!isLastOfChapter) return null;
+
+    const chapterUnits = curriculum.filter(
+      u => u.book === unit.book && u.chapter === unit.chapter
+    );
+    const allChapterVerses = collectUniqueVerses(chapterUnits);
+    if (allChapterVerses.length < 2) return null;
+
+    const isChapterMastered = chapterUnits.every(u => isUnitMastered(u));
+    const journeyId = activeJourney?.id || 'book';
+    const chapterLabel = `${unit.book || activeJourney?.shortName || 'Chapter'} Chapter ${unit.chapter}`;
+
+    const recapLessons = [
+      {
+        id: `chapter-recap-${journeyId}-ch${unit.chapter}-1`,
+        title: `${chapterLabel}: Verses & Sequence`,
+        subtitle: 'Which verse is it & biblical order across the whole chapter',
+        chapterRecapMode: 'sequence_and_ref',
+        isChapterRecap: true,
+        isOptional: true,
+        verses: allChapterVerses,
+        chapterVerses: allChapterVerses,
+        recapVerses: allChapterVerses,
+        isCompleted: api.isLessonAlreadyCompleted(`chapter-recap-${journeyId}-ch${unit.chapter}-1`)
+      },
+      {
+        id: `chapter-recap-${journeyId}-ch${unit.chapter}-2`,
+        title: `${chapterLabel}: Phrases & Recall`,
+        subtitle: 'Fill-in-the-blank, phrase completion & half-verse drills',
+        chapterRecapMode: 'phrases',
+        isChapterRecap: true,
+        isOptional: true,
+        verses: allChapterVerses,
+        chapterVerses: allChapterVerses,
+        recapVerses: allChapterVerses,
+        isCompleted: api.isLessonAlreadyCompleted(`chapter-recap-${journeyId}-ch${unit.chapter}-2`)
+      },
+      {
+        id: `chapter-recap-${journeyId}-ch${unit.chapter}-3`,
+        title: `${chapterLabel}: Full Chapter Mastery`,
+        subtitle: 'Entire-verse assembly, sequence & recitation across the chapter',
+        chapterRecapMode: 'mastery',
+        isChapterRecap: true,
+        isOptional: true,
+        verses: allChapterVerses,
+        chapterVerses: allChapterVerses,
+        recapVerses: allChapterVerses,
+        isCompleted: api.isLessonAlreadyCompleted(`chapter-recap-${journeyId}-ch${unit.chapter}-3`)
+      }
+    ];
+
+    return {
+      chapterNumber: unit.chapter,
+      chapterLabel,
+      verseCount: allChapterVerses.length,
+      isUnlocked: isChapterMastered,
+      lessons: recapLessons,
+      completedCount: recapLessons.filter(l => l.isCompleted).length
+    };
+  }
+
   // Group a section's lessons into 3 study stages + 1 Section Final capstone
-  function getSectionPlan(unit, isUnitUnlocked) {
+  function getSectionPlan(unit, isUnitUnlocked, uIdx) {
     const lessons = unit.lessons || [];
     if (lessons.length === 0) return { stages: [], finalStage: null, completedLessons: 0, totalLessons: 0 };
 
@@ -88,10 +212,16 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
       }
       if (stageLessons.length === 0) continue;
 
-      const enrichedLessons = stageLessons.map(l => ({
-        ...l,
-        isSectionFinal: l.id === lastLessonId
-      }));
+      const enrichedLessons = stageLessons.map(l =>
+        enrichLessonContext(
+          {
+            ...l,
+            isSectionFinal: l.id === lastLessonId
+          },
+          unit,
+          uIdx
+        )
+      );
 
       const completedCount = enrichedLessons.filter(l => l.isCompleted).length;
       const totalCount = enrichedLessons.length;
@@ -124,7 +254,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
       const isPassed = reviewLesson.isCompleted && (reviewLesson.score == null || reviewLesson.score >= 80);
       const isLocked = !isUnitUnlocked || !allRegularDone;
       const isActive = isUnitUnlocked && allRegularDone && !isPassed;
-      const finalLesson = { ...reviewLesson, isSectionFinal: true };
+      const finalLesson = enrichLessonContext({ ...reviewLesson, isSectionFinal: true }, unit, uIdx);
 
       finalStage = {
         id: `${unit.id}-final`,
@@ -219,13 +349,14 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
               : (prevUnit?.lessons?.every(l => l.isCompleted) ?? false)
           );
 
-          const { stages, finalStage, completedLessons, totalLessons } = getSectionPlan(unit, isUnitUnlocked);
+          const { stages, finalStage, completedLessons, totalLessons } = getSectionPlan(unit, isUnitUnlocked, uIdx);
           const sectionPct = totalLessons > 0 ? Math.round((completedLessons / totalLessons) * 100) : 0;
           const isSectionMastered = finalStage ? finalStage.isCompleted : (totalLessons > 0 && completedLessons === totalLessons);
+          const optionalChapterRecap = buildOptionalChapterRecaps(unit, uIdx);
 
           return (
+            <React.Fragment key={unit.id}>
             <section
-              key={unit.id}
               className={`card-heirloom rounded-2xl overflow-hidden transition-opacity ${
                 isUnitUnlocked ? 'opacity-100' : 'opacity-75'
               }`}
@@ -430,6 +561,89 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
                 )}
               </div>
             </section>
+
+            {/* Optional Chapter Recap Block (Unlocks when chapter completes; never blocks next chapter or other books) */}
+            {optionalChapterRecap && (
+              <section
+                className={`rounded-2xl border-2 border-dashed overflow-hidden transition ${
+                  optionalChapterRecap.isUnlocked
+                    ? 'bg-sanctuary-50/75 border-sanctuary-500/45 shadow-sm'
+                    : 'bg-parchment-100/60 border-parchment-300 opacity-75'
+                }`}
+              >
+                <div className="px-4 py-3 border-b border-parchment-200/80 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                      optionalChapterRecap.isUnlocked
+                        ? 'bg-sanctuary-700 text-brass-200'
+                        : 'bg-parchment-200 text-ink-400'
+                    }`}>
+                      {optionalChapterRecap.isUnlocked ? (
+                        <RefreshCw className="w-4 h-4" />
+                      ) : (
+                        <Lock className="w-3.5 h-3.5" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[10px] font-black uppercase tracking-[0.14em] text-sanctuary-700">
+                          {optionalChapterRecap.chapterLabel} Recap
+                        </span>
+                        <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-parchment-200 text-ink-700">
+                          Optional
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-ink-600 mt-0.5">
+                        {optionalChapterRecap.isUnlocked
+                          ? `Review all ${optionalChapterRecap.verseCount} verses anytime — won't block the next chapter.`
+                          : `Finish Chapter ${optionalChapterRecap.chapterNumber} to unlock optional review drills.`}
+                      </p>
+                    </div>
+                  </div>
+                  {optionalChapterRecap.isUnlocked && (
+                    <span className="text-[11px] font-black text-sanctuary-700 tabular-nums shrink-0">
+                      {optionalChapterRecap.completedCount}/{optionalChapterRecap.lessons.length}
+                    </span>
+                  )}
+                </div>
+
+                {optionalChapterRecap.isUnlocked && (
+                  <div className="p-3 space-y-2">
+                    {optionalChapterRecap.lessons.map((recapLesson, rIdx) => (
+                      <button
+                        key={recapLesson.id}
+                        type="button"
+                        onClick={() => {
+                          sound.tap();
+                          onStartLesson(recapLesson);
+                        }}
+                        className="w-full text-left p-2.5 rounded-xl border bg-parchment-50 border-parchment-300 hover:border-sanctuary-600 transition flex items-center justify-between gap-2.5 active:scale-[0.99]"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-xs font-black ${
+                            recapLesson.isCompleted
+                              ? 'bg-brass-100 border border-brass-400 text-brass-700'
+                              : 'bg-sanctuary-100 text-sanctuary-800'
+                          }`}>
+                            {recapLesson.isCompleted ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : rIdx + 1}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-ink-900 truncate">
+                              {recapLesson.title}
+                            </p>
+                            <p className="text-[10px] text-ink-500 truncate">
+                              {recapLesson.subtitle}
+                            </p>
+                          </div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-ink-400 shrink-0" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+            </React.Fragment>
           );
         })}
       </div>

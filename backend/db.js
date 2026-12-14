@@ -314,7 +314,9 @@ export const db = {
 
   findUserByContact(contact) {
     const data = readDb();
-    return data.users.find(u => u.contact.toLowerCase() === contact.toLowerCase());
+    const q = (contact || '').trim().toLowerCase();
+    if (!q) return undefined;
+    return data.users.find(u => u.contact && u.contact.toLowerCase() === q);
   },
 
   createUser(user) {
@@ -337,6 +339,38 @@ export const db = {
       duel_wins: 0,
       created_at: new Date().toISOString(),
       ...user
+    };
+    data.users.push(newUser);
+    writeDb(data);
+    return newUser;
+  },
+
+  rehydrateUserFromJwt({ username, contact = '', password_hash = '' }) {
+    const cleanName = (username || '').trim();
+    if (!cleanName || !password_hash) return null;
+    const data = readDb();
+    const existing = data.users.find(u => u.username && u.username.toLowerCase() === cleanName.toLowerCase());
+    if (existing) return existing;
+    const newUser = {
+      id: data.users.length > 0 ? Math.max(...data.users.map(u => u.id)) + 1 : 1,
+      username: cleanName,
+      contact: (contact || '').trim(),
+      password_hash,
+      streak: 0,
+      longest_streak: 0,
+      last_active_date: null,
+      streak_freezes: 0,
+      lost_streak: 0,
+      lost_streak_date: null,
+      coins: 100,
+      gems: 100,
+      xp: 0,
+      total_time_seconds: 0,
+      levels_passed: 0,
+      accuracy_sum: 0,
+      accuracy_count: 0,
+      duel_wins: 0,
+      created_at: new Date().toISOString()
     };
     data.users.push(newUser);
     writeDb(data);
@@ -430,6 +464,169 @@ export const db = {
       return data.users[idx];
     }
     return null;
+  },
+
+  // Merge higher client-side stats, completed lessons, and verse progress into the cloud DB
+  // so other accounts on other devices always see up-to-date stats, streaks, XP, and progress.
+  syncClientStats(userId, payload = {}) {
+    const data = readDb();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return null;
+
+    const stats = payload.stats || {};
+    const localDate = getEffectiveDate(payload.localDate);
+    let changed = false;
+
+    const numMax = (field, incoming) => {
+      if (typeof incoming === 'number' && Number.isFinite(incoming) && incoming > (user[field] || 0)) {
+        user[field] = incoming;
+        changed = true;
+      }
+    };
+
+    numMax('xp', stats.xp);
+    numMax('longest_streak', Math.max(stats.longest_streak || 0, stats.streak || 0));
+    numMax('total_time_seconds', stats.total_time_seconds);
+    numMax('levels_passed', stats.levels_passed);
+    numMax('duel_wins', stats.duel_wins);
+
+    if (typeof stats.accuracy_count === 'number' && stats.accuracy_count > (user.accuracy_count || 0)) {
+      user.accuracy_count = stats.accuracy_count;
+      user.accuracy_sum = typeof stats.accuracy_sum === 'number'
+        ? Math.max(user.accuracy_sum || 0, stats.accuracy_sum)
+        : (user.accuracy_sum || 0);
+      changed = true;
+    }
+
+    // Preserve active streak if client's streak is valid for today/yesterday and higher or newer
+    if (typeof stats.streak === 'number' && stats.streak > 0) {
+      const clientLast = normalizeIsoToDate(stats.last_active_date) || localDate;
+      const clientGap = diffCalendarDays(clientLast, localDate);
+      const serverLast = normalizeIsoToDate(user.last_active_date);
+      const serverGap = diffCalendarDays(serverLast, localDate);
+      const clientValid = clientGap !== null && clientGap <= 1;
+      const serverValid = serverGap !== null && serverGap <= 1;
+
+      if (clientValid && (!serverValid || stats.streak > (user.streak || 0) || (clientLast > (serverLast || '')))) {
+        user.streak = Math.max(user.streak || 0, stats.streak);
+        user.last_active_date = clientLast;
+        user.longest_streak = Math.max(user.longest_streak || 0, user.streak);
+        changed = true;
+      }
+    }
+
+    // Respect newer coin / streak freeze timestamp
+    const incomingCoins = typeof stats.coins === 'number' ? stats.coins : stats.gems;
+    const incomingTs = stats.coins_updated_at || stats.gems_updated_at || 0;
+    const serverTs = user.coins_updated_at || user.gems_updated_at || 0;
+    if (typeof incomingCoins === 'number' && Number.isFinite(incomingCoins)) {
+      if (incomingTs > serverTs || (serverTs === 0 && incomingCoins > getUserCoins(user))) {
+        user.coins = incomingCoins;
+        user.gems = incomingCoins;
+        user.coins_updated_at = Math.max(incomingTs, Date.now());
+        user.gems_updated_at = user.coins_updated_at;
+        if (typeof stats.streak_freezes === 'number') {
+          user.streak_freezes = Math.max(user.streak_freezes || 0, stats.streak_freezes);
+        }
+        changed = true;
+      }
+    }
+
+    // Merge completed lessons missing from server
+    if (Array.isArray(payload.completedLessons) && payload.completedLessons.length > 0) {
+      let nextLessonRowId = data.completed_lessons.length > 0
+        ? Math.max(...data.completed_lessons.map(c => c.id || 0)) + 1
+        : 1;
+      for (const item of payload.completedLessons) {
+        if (!item || !item.lesson_id) continue;
+        const existing = data.completed_lessons.find(
+          c => c.user_id === userId && c.lesson_id === item.lesson_id
+        );
+        if (!existing) {
+          data.completed_lessons.push({
+            id: nextLessonRowId++,
+            user_id: userId,
+            lesson_id: item.lesson_id,
+            score: typeof item.score === 'number' ? item.score : 100,
+            elapsed_seconds: typeof item.elapsed_seconds === 'number' ? item.elapsed_seconds : 0,
+            local_date: normalizeIsoToDate(item.completed_at) || localDate,
+            completed_at: item.completed_at || new Date().toISOString()
+          });
+          changed = true;
+        } else if (typeof item.score === 'number' && item.score > (existing.score || 0)) {
+          existing.score = item.score;
+          changed = true;
+        }
+      }
+      const uniqueIds = new Set(data.completed_lessons.filter(c => c.user_id === userId).map(c => c.lesson_id));
+      if (uniqueIds.size > (user.levels_passed || 0)) {
+        user.levels_passed = uniqueIds.size;
+        changed = true;
+      }
+    }
+
+    // Merge verse progress missing from server
+    if (Array.isArray(payload.verseProgress) && payload.verseProgress.length > 0) {
+      let nextProgId = data.user_progress.length > 0
+        ? Math.max(...data.user_progress.map(p => p.id || 0)) + 1
+        : 1;
+      for (const vp of payload.verseProgress) {
+        if (!vp || !vp.verse_id) continue;
+        const existing = data.user_progress.find(
+          p => p.user_id === userId && p.verse_id === vp.verse_id
+        );
+        if (!existing) {
+          data.user_progress.push({
+            id: nextProgId++,
+            user_id: userId,
+            verse_id: vp.verse_id,
+            first_learned_date: localDate,
+            last_reviewed_date: localDate,
+            times_correct: vp.times_correct || 1,
+            times_incorrect: vp.times_incorrect || 0,
+            needs_review: vp.needs_review ? 1 : 0,
+            days_learned: vp.days_learned || 1
+          });
+          changed = true;
+        } else {
+          if ((vp.times_correct || 0) > (existing.times_correct || 0)) {
+            existing.times_correct = vp.times_correct;
+            changed = true;
+          }
+          if ((vp.days_learned || 0) > (existing.days_learned || 0)) {
+            existing.days_learned = vp.days_learned;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // Restore friendships if friend usernames are provided and exist on server
+    if (Array.isArray(payload.friendUsernames) && payload.friendUsernames.length > 0) {
+      let nextFriendId = data.friends.length > 0 ? Math.max(...data.friends.map(f => f.id || 0)) + 1 : 1;
+      for (const fname of payload.friendUsernames) {
+        if (!fname || typeof fname !== 'string') continue;
+        const target = data.users.find(u => u.username && u.username.toLowerCase() === fname.trim().toLowerCase());
+        if (!target || target.id === userId) continue;
+        const exists = data.friends.some(
+          f => (f.user_id === userId && f.friend_id === target.id) || (f.user_id === target.id && f.friend_id === userId)
+        );
+        if (!exists) {
+          data.friends.push({
+            id: nextFriendId++,
+            user_id: userId,
+            friend_id: target.id,
+            created_at: new Date().toISOString()
+          });
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      writeDb(data);
+    }
+    return computeUserStats(data, user);
   },
 
   searchUsers(query, excludeUserId) {
@@ -640,12 +837,13 @@ export const db = {
     const uLower = (username || '').toLowerCase().trim();
     return data.challenges
       .filter(c => {
-        const matchUser = uLower && (
-          (c.opponent_username && c.opponent_username.toLowerCase() === uLower) ||
-          (c.challenger_username && c.challenger_username.toLowerCase() === uLower)
-        );
-        const matchId = userId && (c.challenger_id === userId || c.opponent_id === userId);
-        return matchUser || matchId;
+        if (uLower) {
+          return (
+            (c.opponent_username && c.opponent_username.toLowerCase() === uLower) ||
+            (c.challenger_username && c.challenger_username.toLowerCase() === uLower)
+          );
+        }
+        return !!(userId && (c.challenger_id === userId || c.opponent_id === userId));
       })
       .map(c => {
         const challenger = data.users.find(u => u.id === c.challenger_id);
@@ -674,10 +872,11 @@ export const db = {
     const uLower = (username || '').toLowerCase().trim();
     const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? Math.round(timeSeconds) : 30;
 
-    const player = data.users.find(u =>
-      (userId && u.id === userId) ||
-      (uLower && u.username && u.username.toLowerCase() === uLower)
-    );
+    // Resolve player strictly by username first so stale numeric IDs across server restarts
+    // can NEVER credit XP/stats or assign a duel turn to another account.
+    const player =
+      (uLower ? data.users.find(u => u.username && u.username.toLowerCase() === uLower) : null) ||
+      (!uLower && userId ? data.users.find(u => u.id === userId) : null);
     if (player) {
       applyDailyActivity(player, localDate);
       player.total_time_seconds = (player.total_time_seconds || 0) + safeTime;
@@ -686,25 +885,37 @@ export const db = {
       player.xp = (player.xp || 0) + 10;
     }
 
-    const isChallenger = (userId && ch.challenger_id === userId) ||
-      (uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower);
-    const isOpponent = (userId && ch.opponent_id === userId) ||
-      (uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower);
+    const matchesOpponentName = !!(
+      uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower
+    );
+    const matchesChallengerName = !!(
+      uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower
+    );
 
-    if (isChallenger) {
-      ch.challenger_score = score;
-      ch.challenger_time = safeTime;
-    } else if (isOpponent) {
+    // Match by username FIRST so stale numeric IDs across server restarts can never assign
+    // the opponent's score to the challenger (or vice versa).
+    let role = null;
+    if (matchesOpponentName && !matchesChallengerName) {
+      role = 'opponent';
+    } else if (matchesChallengerName && !matchesOpponentName) {
+      role = 'challenger';
+    } else if (userId && ch.opponent_id === userId && ch.challenger_id !== userId) {
+      role = 'opponent';
+    } else if (userId && ch.challenger_id === userId && ch.opponent_id !== userId) {
+      role = 'challenger';
+    } else {
+      // Opponent always plays first after accepting; challenger plays second once opponent_score is set
+      role = (ch.opponent_score === null || ch.opponent_score === undefined) ? 'opponent' : 'challenger';
+    }
+
+    if (role === 'opponent') {
       ch.opponent_score = score;
       ch.opponent_time = safeTime;
+      if (player) ch.opponent_id = player.id;
     } else {
-      if (ch.opponent_score === null && ch.challenger_score !== null) {
-        ch.opponent_score = score;
-        ch.opponent_time = safeTime;
-      } else {
-        ch.challenger_score = score;
-        ch.challenger_time = safeTime;
-      }
+      ch.challenger_score = score;
+      ch.challenger_time = safeTime;
+      if (player) ch.challenger_id = player.id;
     }
 
     if ((ch.challenger_score !== null && ch.opponent_score === null) ||
@@ -741,12 +952,12 @@ export const db = {
 
       ch.winner_username = winnerUsername;
 
-      // Award +25 XP and +5 Coins to the victor
+      // Award +25 XP and +5 Coins to the victor (resolve strictly by username first)
       let winner = null;
-      if (winnerId) {
+      if (winnerUsername && winnerUsername !== 'Tie') {
+        winner = data.users.find(u => u.username && u.username.toLowerCase() === winnerUsername.toLowerCase());
+      } else if (winnerId) {
         winner = data.users.find(u => u.id === winnerId);
-      } else if (winnerUsername && winnerUsername !== 'Tie') {
-        winner = data.users.find(u => u.username.toLowerCase() === winnerUsername.toLowerCase());
       }
       if (winner) {
         winner.xp = (winner.xp || 0) + 25;
@@ -760,12 +971,19 @@ export const db = {
     return ch;
   },
 
-  respondToChallenge(challengeId, userId, action) {
+  respondToChallenge(challengeId, userId, action, username = '') {
     const data = readDb();
     const ch = data.challenges.find(c => c.id === challengeId);
     if (!ch) return null;
 
-    if (userId && ch.opponent_id && ch.opponent_id !== userId) {
+    const uLower = (username || '').toLowerCase().trim();
+    const isOpponentByName = !!(uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower);
+    const isChallengerByName = !!(uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower);
+
+    if (isChallengerByName && !isOpponentByName) {
+      return { error: 'Only the challenged opponent can accept or decline' };
+    }
+    if (!isOpponentByName && userId && ch.opponent_id && ch.opponent_id !== userId) {
       return { error: 'Only the challenged opponent can accept or decline' };
     }
 

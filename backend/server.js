@@ -21,6 +21,35 @@ app.use(express.json());
 const frontendDist = path.join(__dirname, '../frontend/dist');
 app.use(express.static(frontendDist));
 
+function signUserToken(user) {
+  return jwt.sign(
+    {
+      id: user.id,
+      username: user.username,
+      contact: user.contact || '',
+      ph: user.password_hash || ''
+    },
+    JWT_SECRET,
+    { expiresIn: '365d' } // Long-lived token so user doesn't need to sign in every day
+  );
+}
+
+// Resolve a verified JWT strictly by username (never blindly by numeric id, which can
+// shift across ephemeral restarts and otherwise cause cross-account hijacking).
+function resolveJwtUser(decoded) {
+  if (!decoded || !decoded.username) return null;
+  let actual = db.findUserByUsername(decoded.username);
+  if (!actual && decoded.ph) {
+    actual = db.rehydrateUserFromJwt({
+      username: decoded.username,
+      contact: decoded.contact || '',
+      password_hash: decoded.ph
+    });
+  }
+  if (!actual) return null;
+  return { id: actual.id, username: actual.username };
+}
+
 // Auth Middleware
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -30,9 +59,16 @@ function authenticateToken(req, res, next) {
     return res.status(401).json({ error: 'Access token required' });
   }
 
-  jwt.verify(token, JWT_SECRET, (err, user) => {
+  jwt.verify(token, JWT_SECRET, (err, decoded) => {
     if (err) return res.status(403).json({ error: 'Invalid or expired token' });
-    req.user = user;
+    const resolved = resolveJwtUser(decoded);
+    if (!resolved) {
+      return res.status(401).json({
+        error: 'Account session needs to re-sync with the server. Please sign in again.',
+        code: 'USER_NOT_ON_SERVER'
+      });
+    }
+    req.user = resolved;
     next();
   });
 }
@@ -42,8 +78,11 @@ function optionalAuth(req, res, next) {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
   if (token) {
-    jwt.verify(token, JWT_SECRET, (err, user) => {
-      if (!err) req.user = user;
+    jwt.verify(token, JWT_SECRET, (err, decoded) => {
+      if (!err) {
+        const resolved = resolveJwtUser(decoded);
+        if (resolved) req.user = resolved;
+      }
       next();
     });
   } else {
@@ -89,11 +128,7 @@ app.post('/api/auth/register', async (req, res) => {
       password_hash
     });
 
-    const token = jwt.sign(
-      { id: newUser.id, username: newUser.username },
-      JWT_SECRET,
-      { expiresIn: '365d' } // Long-lived token so user doesn't need to sign in every day
-    );
+    const token = signUserToken(newUser);
 
     const stats = db.computeUserStats(newUser);
     res.status(201).json({
@@ -102,7 +137,9 @@ app.post('/api/auth/register', async (req, res) => {
       user: {
         ...stats,
         contact: newUser.contact
-      }
+      },
+      completedLessons: [],
+      verseProgress: []
     });
   } catch (err) {
     console.error('Registration error:', err);
@@ -119,7 +156,8 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Username and password are required' });
     }
 
-    const user = db.findUserByUsername(username.trim());
+    const identifier = username.trim();
+    const user = db.findUserByUsername(identifier) || db.findUserByContact(identifier);
     if (!user) {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
@@ -132,11 +170,7 @@ app.post('/api/auth/login', async (req, res) => {
     // Sync streak expiration without artificially incrementing on login alone
     const syncedUser = db.syncUserStreak(user.id, req.body.localDate) || user;
 
-    const token = jwt.sign(
-      { id: syncedUser.id, username: syncedUser.username },
-      JWT_SECRET,
-      { expiresIn: '365d' }
-    );
+    const token = signUserToken(syncedUser);
 
     const stats = db.computeUserStats(syncedUser);
     res.json({
@@ -145,7 +179,9 @@ app.post('/api/auth/login', async (req, res) => {
       user: {
         ...stats,
         contact: syncedUser.contact
-      }
+      },
+      completedLessons: db.getUserCompletedLessons(syncedUser.id),
+      verseProgress: db.getUserProgress(syncedUser.id)
     });
   } catch (err) {
     console.error('Login error:', err);
@@ -227,8 +263,33 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
   const stats = db.computeUserStats(user);
   res.json({
     ...stats,
-    contact: user.contact
+    contact: user.contact,
+    completedLessons: db.getUserCompletedLessons(user.id),
+    verseProgress: db.getUserProgress(user.id)
   });
+});
+
+// Sync client-side stats, completed lessons & verse progress up to the cloud DB
+app.post('/api/auth/sync-stats', authenticateToken, (req, res) => {
+  try {
+    const synced = db.syncClientStats(req.user.id, req.body || {});
+    if (!synced) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const rawUser = db.findUserById(req.user.id);
+    res.json({
+      message: 'Stats synced to cloud',
+      user: {
+        ...synced,
+        contact: rawUser ? rawUser.contact : ''
+      },
+      completedLessons: db.getUserCompletedLessons(req.user.id),
+      verseProgress: db.getUserProgress(req.user.id)
+    });
+  } catch (err) {
+    console.error('Sync stats error:', err);
+    res.status(500).json({ error: 'Error syncing stats' });
+  }
 });
 
 // ------------------- STREAK PROTECTION (100 COINS) -------------------
@@ -374,7 +435,7 @@ app.post('/api/challenges/create', optionalAuth, (req, res) => {
 
   const opponent = db.findUserByUsername(oppName);
   const currentUserId = req.user ? req.user.id : null;
-  const cUsername = (challengerUsername || (req.user ? req.user.username : 'Challenger')).trim();
+  const cUsername = (req.user ? req.user.username : (challengerUsername || 'Challenger')).trim();
 
   if (cUsername.toLowerCase() === oppName.toLowerCase()) {
     return res.status(400).json({ error: 'You cannot challenge yourself' });
@@ -427,7 +488,7 @@ app.post('/api/challenges/create', optionalAuth, (req, res) => {
 
 // Get user challenges (Pull Notifications)
 app.get('/api/challenges', optionalAuth, (req, res) => {
-  const username = (req.query.username || (req.user ? req.user.username : '')).trim();
+  const username = (req.user ? req.user.username : (req.query.username || '')).trim();
   const userId = req.user ? req.user.id : null;
   if (!username && !userId) return res.json([]);
   const challenges = db.getUserChallenges(username, userId);
@@ -437,13 +498,14 @@ app.get('/api/challenges', optionalAuth, (req, res) => {
 // Respond to Challenge (Accept / Decline)
 app.post('/api/challenges/:id/respond', optionalAuth, (req, res) => {
   const challengeId = parseInt(req.params.id);
-  const { action } = req.body; // 'accept' or 'decline'
+  const { action, username } = req.body; // 'accept' or 'decline'
   if (!['accept', 'decline'].includes(action)) {
     return res.status(400).json({ error: 'Action must be accept or decline' });
   }
 
   const userId = req.user ? req.user.id : null;
-  const result = db.respondToChallenge(challengeId, userId, action);
+  const uname = (req.user ? req.user.username : (username || '')).trim();
+  const result = db.respondToChallenge(challengeId, userId, action, uname);
   if (!result || result.error) {
     return res.status(400).json({ error: result?.error || 'Challenge not found' });
   }
@@ -461,7 +523,7 @@ app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
   }
 
   const userId = req.user ? req.user.id : null;
-  const uname = username || (req.user ? req.user.username : '');
+  const uname = (req.user ? req.user.username : (username || '')).trim();
   const updated = db.updateChallengeScore(challengeId, userId, uname, score, timeSeconds, localDate);
   if (!updated) {
     return res.status(404).json({ error: 'Challenge not found' });
