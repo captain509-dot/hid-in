@@ -49,6 +49,7 @@ export default function App() {
     }
     setIsInitialized(true);
 
+    let lastCloudSyncAt = Date.now();
     const handleResume = () => {
       if (document.visibilityState === 'hidden') return;
       const refreshed = api.syncStreak();
@@ -60,6 +61,19 @@ export default function App() {
           }
           return prev;
         });
+      }
+      // Keep cloud server synced with this device when returning to the app
+      if (Date.now() - lastCloudSyncAt > 30000 && api.getToken()) {
+        lastCloudSyncAt = Date.now();
+        api.getMe().then(fresh => {
+          if (fresh) {
+            setUser(prev => {
+              if (!prev) return fresh;
+              if (prev.username?.toLowerCase() !== fresh.username?.toLowerCase()) return prev;
+              return fresh;
+            });
+          }
+        }).catch(() => {});
       }
     };
 
@@ -542,6 +556,9 @@ export default function App() {
             onOpenAuth={() => openAuthModal('login')}
             onStartDuelLesson={handleStartDuelLesson}
             onOpenStreakShop={() => setIsStreakShopOpen(true)}
+            onUserUpdated={(updatedUser) => {
+              if (updatedUser) setUser(updatedUser);
+            }}
           />
         )}
       </main>

@@ -1,31 +1,40 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Lock, User, Mail, Eye, EyeOff } from 'lucide-react';
+import { X, Lock, User, Mail, Eye, EyeOff, Smartphone } from 'lucide-react';
 import { api } from '../api';
 
 export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAuthSuccess }) {
-  const [mode, setMode] = useState(initialMode); // 'login' | 'register' | 'forgot'
+  const [mode, setMode] = useState(initialMode); // 'login' | 'register' | 'forgot' | 'transfer'
   const [username, setUsername] = useState('');
   const [contact, setContact] = useState(''); // email or phone
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [resetCode, setResetCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [transferCode, setTransferCode] = useState('');
+  const [transferPassword, setTransferPassword] = useState('');
   const [generatedCodeNotice, setGeneratedCodeNotice] = useState(null);
   const [savedAccounts, setSavedAccounts] = useState([]);
 
   const [loading, setLoading] = useState(false);
   const [slowNotice, setSlowNotice] = useState(false);
   const [error, setError] = useState(null);
+  const [errorCode, setErrorCode] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
   const slowTimerRef = useRef(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    const nextMode = initialMode === 'register' || initialMode === 'forgot' ? initialMode : 'login';
+    const nextMode =
+      initialMode === 'register' || initialMode === 'forgot' || initialMode === 'transfer'
+        ? initialMode
+        : 'login';
     setMode(nextMode);
     setError(null);
+    setErrorCode(null);
     setSuccessMsg(null);
     setGeneratedCodeNotice(null);
+    setTransferCode('');
+    setTransferPassword('');
     setShowPassword(false);
     setSlowNotice(false);
 
@@ -57,6 +66,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
 
   const resetForm = () => {
     setError(null);
+    setErrorCode(null);
     setSuccessMsg(null);
     setGeneratedCodeNotice(null);
     setSlowNotice(false);
@@ -66,7 +76,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
     setMode(nextMode);
     resetForm();
     setPassword('');
-    if (nextMode === 'login' && !username) {
+    if ((nextMode === 'login' || nextMode === 'transfer') && !username) {
       const lastUser = api.getLastUsername();
       if (lastUser) setUsername(lastUser);
     }
@@ -108,6 +118,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
   const handleLogin = async (e) => {
     e.preventDefault();
     setError(null);
+    setErrorCode(null);
     startLoading();
     try {
       const data = await api.login(username, password);
@@ -115,6 +126,23 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
       onClose();
     } catch (err) {
       setError(err.message || 'Could not sign in.');
+      setErrorCode(err.code || null);
+    } finally {
+      stopLoading();
+    }
+  };
+
+  const handleClaimTransfer = async (e) => {
+    e.preventDefault();
+    setError(null);
+    setErrorCode(null);
+    startLoading();
+    try {
+      const data = await api.claimDeviceTransfer(username, transferCode, transferPassword);
+      onAuthSuccess(data.user);
+      onClose();
+    } catch (err) {
+      setError(err.message || 'Could not sign in with that code.');
     } finally {
       stopLoading();
     }
@@ -176,15 +204,17 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
             {mode === 'login' && 'Welcome Back'}
             {mode === 'register' && 'Create Your Account'}
             {mode === 'forgot' && 'Reset Password'}
+            {mode === 'transfer' && 'Sign In from Phone'}
           </h2>
           <p className="text-xs text-sanctuary-200 mt-1">
             {mode === 'login' && 'Sign in to restore your streaks, XP & progress'}
             {mode === 'register' && 'Create your unique Hid In profile'}
             {mode === 'forgot' && 'Enter your registered email or SMS number'}
+            {mode === 'transfer' && 'Enter the 6-digit code from Profile on your phone'}
           </p>
 
           {/* Clear Mode Switcher (Sign In / Create Account) */}
-          {mode !== 'forgot' && (
+          {mode !== 'forgot' && mode !== 'transfer' && (
             <div className="mt-4 grid grid-cols-2 bg-sanctuary-800/90 p-1 rounded-xl border border-white/10">
               <button
                 type="button"
@@ -215,8 +245,18 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
         {/* Content Body */}
         <div className="p-6">
           {error && (
-            <div className="mb-4 p-3 bg-wax-50 border border-wax-500/30 text-wax-700 text-xs rounded-xl font-semibold">
-              {error}
+            <div className="mb-4 p-3 bg-wax-50 border border-wax-500/30 text-wax-700 text-xs rounded-xl font-semibold space-y-2">
+              <p>{error}</p>
+              {mode === 'login' && (errorCode === 'USER_NOT_FOUND' || errorCode === 'NEEDS_PASSWORD_SYNC') && (
+                <button
+                  type="button"
+                  onClick={() => switchMode('transfer')}
+                  className="w-full py-2 px-3 rounded-lg bg-sanctuary-700 text-parchment-50 font-extrabold text-xs flex items-center justify-center gap-1.5 hover:bg-sanctuary-800 transition"
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Use 6-Digit Code from Phone &rarr;</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -334,6 +374,15 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                 {loading ? 'Signing in...' : 'Sign In'}
               </button>
 
+              <button
+                type="button"
+                onClick={() => switchMode('transfer')}
+                className="w-full py-2.5 px-3 rounded-xl bg-parchment-100 hover:bg-parchment-200 border border-parchment-300 text-sanctuary-800 font-bold text-xs flex items-center justify-center gap-1.5 transition"
+              >
+                <Smartphone className="w-3.5 h-3.5 text-sanctuary-700" />
+                <span>Sign in with 6-Digit Code from Phone</span>
+              </button>
+
               <div className="text-center pt-1">
                 <button
                   type="button"
@@ -341,6 +390,100 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                   className="text-xs text-ink-600"
                 >
                   Don't have an account? <span className="font-bold text-sanctuary-700">Create one</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* CROSS-DEVICE 6-DIGIT CODE SIGN-IN FORM */}
+          {mode === 'transfer' && (
+            <form onSubmit={handleClaimTransfer} className="space-y-3.5">
+              <div className="p-3 bg-brass-50 border border-brass-300/70 rounded-xl text-[11px] text-ink-800 leading-relaxed">
+                On your phone, open <strong>Profile</strong> &rarr; tap <strong>Sign In on Another Device</strong> to sync your progress and get a 6-digit code.
+              </div>
+
+              <div>
+                <label htmlFor="hidin-transfer-username" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                  Username
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 absolute left-3 top-3 text-ink-400" />
+                  <input
+                    id="hidin-transfer-username"
+                    name="username"
+                    type="text"
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. captain509"
+                    className="w-full pl-9 pr-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="hidin-transfer-code" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                  6-Digit Code from Phone
+                </label>
+                <input
+                  id="hidin-transfer-code"
+                  name="one-time-code"
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  maxLength={8}
+                  value={transferCode}
+                  onChange={(e) => setTransferCode(e.target.value.replace(/[^\d\s]/g, ''))}
+                  placeholder="123456"
+                  className="w-full px-3 py-2.5 bg-white text-ink-900 font-mono font-black text-center text-lg tracking-[0.25em] border-2 border-parchment-300 rounded-xl focus:border-sanctuary-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hidin-transfer-password" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                  Set / Confirm Password <span className="text-ink-400 font-normal normal-case">(optional)</span>
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 absolute left-3 top-3 text-ink-400" />
+                  <input
+                    id="hidin-transfer-password"
+                    name="new-password"
+                    type={showPassword ? 'text' : 'password'}
+                    minLength={6}
+                    value={transferPassword}
+                    onChange={(e) => setTransferPassword(e.target.value)}
+                    placeholder="Min 6 chars (so password login works too)"
+                    className="w-full pl-9 pr-10 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(v => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2.5 p-1 text-ink-400 hover:text-ink-800"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-3 rounded-2xl btn-brass font-black text-sm shadow-md disabled:opacity-50 transition"
+              >
+                {loading ? 'Syncing & Signing In...' : 'Sign In & Sync Progress'}
+              </button>
+
+              <div className="text-center pt-1">
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className="text-xs text-ink-600 hover:underline"
+                >
+                  Back to Password Sign In
                 </button>
               </div>
             </form>

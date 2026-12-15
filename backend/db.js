@@ -18,7 +18,8 @@ const defaultData = {
   friends: [],
   challenges: [],
   submitted_responses: [],
-  reset_tokens: []
+  reset_tokens: [],
+  device_transfers: []
 };
 
 function readDb() {
@@ -28,7 +29,10 @@ function readDb() {
       return defaultData;
     }
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.device_transfers)) parsed.device_transfers = [];
+    if (!Array.isArray(parsed.reset_tokens)) parsed.reset_tokens = [];
+    return parsed;
   } catch (err) {
     console.error('Error reading database file, resetting to default:', err);
     return defaultData;
@@ -347,15 +351,27 @@ export const db = {
 
   rehydrateUserFromJwt({ username, contact = '', password_hash = '' }) {
     const cleanName = (username || '').trim();
-    if (!cleanName || !password_hash) return null;
+    if (!cleanName) return null;
     const data = readDb();
     const existing = data.users.find(u => u.username && u.username.toLowerCase() === cleanName.toLowerCase());
-    if (existing) return existing;
+    if (existing) {
+      let updated = false;
+      if (!existing.password_hash && password_hash) {
+        existing.password_hash = password_hash;
+        updated = true;
+      }
+      if (!existing.contact && contact && contact.trim()) {
+        existing.contact = contact.trim();
+        updated = true;
+      }
+      if (updated) writeDb(data);
+      return existing;
+    }
     const newUser = {
       id: data.users.length > 0 ? Math.max(...data.users.map(u => u.id)) + 1 : 1,
       username: cleanName,
       contact: (contact || '').trim(),
-      password_hash,
+      password_hash: password_hash || '',
       streak: 0,
       longest_streak: 0,
       last_active_date: null,
@@ -511,6 +527,10 @@ export const db = {
         user.streak = Math.max(user.streak || 0, stats.streak);
         user.last_active_date = clientLast;
         user.longest_streak = Math.max(user.longest_streak || 0, user.streak);
+        if (user.streak > 0 && (user.lost_streak || 0) > 0) {
+          user.lost_streak = 0;
+          user.lost_streak_date = null;
+        }
         changed = true;
       }
     }
@@ -1062,6 +1082,59 @@ export const db = {
     const data = readDb();
     data.reset_tokens = data.reset_tokens.filter(t => t.contact.toLowerCase() !== contact.toLowerCase());
     writeDb(data);
+  },
+
+  // Cross-device 6-digit Sign-In / Transfer Codes (15-minute expiry, single-use)
+  createDeviceTransferCode(userId, username, code, ttlMinutes = 15) {
+    const data = readDb();
+    const now = Date.now();
+    const cleanUser = (username || '').trim();
+    data.device_transfers = (data.device_transfers || []).filter(
+      t =>
+        t &&
+        new Date(t.expires_at).getTime() > now &&
+        t.username &&
+        t.username.toLowerCase() !== cleanUser.toLowerCase()
+    );
+    const entry = {
+      user_id: userId,
+      username: cleanUser,
+      code: String(code).trim(),
+      expires_at: new Date(now + ttlMinutes * 60 * 1000).toISOString(),
+      created_at: new Date(now).toISOString()
+    };
+    data.device_transfers.push(entry);
+    writeDb(data);
+    return entry;
+  },
+
+  consumeDeviceTransferCode(username, code) {
+    const data = readDb();
+    const now = Date.now();
+    const cleanUser = (username || '').trim().toLowerCase();
+    const cleanCode = String(code || '').replace(/\s+/g, '').trim();
+    if (!cleanUser || !cleanCode) return null;
+
+    const transfers = data.device_transfers || [];
+    const matchIdx = transfers.findIndex(
+      t =>
+        t &&
+        t.username &&
+        t.username.toLowerCase() === cleanUser &&
+        String(t.code) === cleanCode &&
+        new Date(t.expires_at).getTime() > now
+    );
+    if (matchIdx === -1) return null;
+
+    const match = transfers[matchIdx];
+    data.device_transfers = transfers.filter((_, idx) => idx !== matchIdx);
+    writeDb(data);
+
+    return (
+      data.users.find(u => u.username && u.username.toLowerCase() === match.username.toLowerCase()) ||
+      data.users.find(u => u.id === match.user_id) ||
+      null
+    );
   }
 };
 

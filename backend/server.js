@@ -39,11 +39,11 @@ function signUserToken(user) {
 function resolveJwtUser(decoded) {
   if (!decoded || !decoded.username) return null;
   let actual = db.findUserByUsername(decoded.username);
-  if (!actual && decoded.ph) {
+  if (!actual || (!actual.password_hash && decoded.ph)) {
     actual = db.rehydrateUserFromJwt({
       username: decoded.username,
       contact: decoded.contact || '',
-      password_hash: decoded.ph
+      password_hash: decoded.ph || ''
     });
   }
   if (!actual) return null;
@@ -159,12 +159,25 @@ app.post('/api/auth/login', async (req, res) => {
     const identifier = username.trim();
     const user = db.findUserByUsername(identifier) || db.findUserByContact(identifier);
     if (!user) {
-      return res.status(401).json({ error: 'Invalid username or password' });
+      return res.status(401).json({
+        error: 'Account not found on the cloud server (the free server resets after sleep). Open Hid In on your phone to sync, or use a 6-digit Sign-In Code from your phone.',
+        code: 'USER_NOT_FOUND'
+      });
+    }
+
+    if (!user.password_hash) {
+      return res.status(401).json({
+        error: 'Your account synced from your phone, but your password has not been synced yet. Open Profile on your phone and tap "Sign In on Another Device" to sync your password or get a 6-digit code.',
+        code: 'NEEDS_PASSWORD_SYNC'
+      });
     }
 
     const validPassword = await bcrypt.compare(password, user.password_hash);
     if (!validPassword) {
-      return res.status(401).json({ error: 'Invalid username or password' });
+      return res.status(401).json({
+        error: 'Incorrect password. Please try again or tap "Forgot password?".',
+        code: 'INVALID_PASSWORD'
+      });
     }
 
     // Sync streak expiration without artificially incrementing on login alone
@@ -178,10 +191,12 @@ app.post('/api/auth/login', async (req, res) => {
       token,
       user: {
         ...stats,
-        contact: syncedUser.contact
+        contact: syncedUser.contact,
+        needsPasswordSync: !syncedUser.password_hash
       },
       completedLessons: db.getUserCompletedLessons(syncedUser.id),
-      verseProgress: db.getUserProgress(syncedUser.id)
+      verseProgress: db.getUserProgress(syncedUser.id),
+      friends: db.getFriends(syncedUser.id)
     });
   } catch (err) {
     console.error('Login error:', err);
@@ -264,9 +279,155 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
   res.json({
     ...stats,
     contact: user.contact,
+    needsPasswordSync: !user.password_hash,
+    refreshedToken: user.password_hash ? signUserToken(user) : undefined,
     completedLessons: db.getUserCompletedLessons(user.id),
-    verseProgress: db.getUserProgress(user.id)
+    verseProgress: db.getUserProgress(user.id),
+    friends: db.getFriends(user.id)
   });
+});
+
+// Sync active device account to cloud & generate a 6-digit single-use Sign-In Code for another device
+app.post('/api/auth/device-transfer/create', optionalAuth, async (req, res) => {
+  try {
+    const {
+      username,
+      contact = '',
+      password = '',
+      localDate,
+      stats = {},
+      completedLessons = [],
+      verseProgress = [],
+      friendUsernames = []
+    } = req.body || {};
+
+    const requestedUsername = (req.user ? req.user.username : (username || '')).trim();
+    if (!requestedUsername || requestedUsername.length < 3) {
+      return res.status(400).json({ error: 'A valid username (at least 3 characters) is required.' });
+    }
+
+    if (password && password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    }
+
+    let user = db.findUserByUsername(requestedUsername);
+
+    // Security guard: never allow unauthenticated callers to touch an existing password-protected user
+    if (user && user.password_hash) {
+      if (!req.user || req.user.username.toLowerCase() !== user.username.toLowerCase()) {
+        return res.status(401).json({
+          error: 'Please sign in on your phone first to generate a transfer code for this account.'
+        });
+      }
+    }
+
+    let passwordHashToSet = null;
+    if (password) {
+      const salt = await bcrypt.genSalt(10);
+      passwordHashToSet = await bcrypt.hash(password, salt);
+    }
+
+    if (!user) {
+      user = db.rehydrateUserFromJwt({
+        username: requestedUsername,
+        contact: (contact || '').trim(),
+        password_hash: passwordHashToSet || ''
+      });
+    } else {
+      const updates = {};
+      if (passwordHashToSet) updates.password_hash = passwordHashToSet;
+      if (contact && contact.trim() && !user.contact) updates.contact = contact.trim();
+      if (Object.keys(updates).length > 0) {
+        user = db.updateUser(user.id, updates) || user;
+      }
+    }
+
+    // Push all local stats, completed lessons, verse progress, and friends up to the server
+    db.syncClientStats(user.id, {
+      localDate,
+      stats,
+      completedLessons,
+      verseProgress,
+      friendUsernames
+    });
+
+    const refreshedRaw = db.findUserById(user.id) || user;
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const ttlMinutes = 15;
+    db.createDeviceTransferCode(refreshedRaw.id, refreshedRaw.username, code, ttlMinutes);
+
+    const token = signUserToken(refreshedRaw);
+    const computed = db.computeUserStats(refreshedRaw);
+
+    res.json({
+      message: 'Account synced to cloud! Use this 6-digit code on your other device within 15 minutes.',
+      code,
+      expiresInMinutes: ttlMinutes,
+      hasPassword: !!refreshedRaw.password_hash,
+      token,
+      user: {
+        ...computed,
+        contact: refreshedRaw.contact,
+        needsPasswordSync: !refreshedRaw.password_hash
+      },
+      completedLessons: db.getUserCompletedLessons(refreshedRaw.id),
+      verseProgress: db.getUserProgress(refreshedRaw.id),
+      friends: db.getFriends(refreshedRaw.id)
+    });
+  } catch (err) {
+    console.error('Device transfer create error:', err);
+    res.status(500).json({ error: 'Could not create transfer code.' });
+  }
+});
+
+// Claim a 6-digit Device Sign-In Code on another device/browser
+app.post('/api/auth/device-transfer/claim', async (req, res) => {
+  try {
+    const { username, code, newPassword = '', localDate } = req.body || {};
+    const cleanUsername = (username || '').trim();
+    const cleanCode = String(code || '').replace(/\s+/g, '').trim();
+
+    if (!cleanUsername || !cleanCode) {
+      return res.status(400).json({ error: 'Username and 6-digit code are required.' });
+    }
+
+    if (newPassword && newPassword.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    }
+
+    let user = db.consumeDeviceTransferCode(cleanUsername, cleanCode);
+    if (!user) {
+      return res.status(401).json({
+        error: 'Invalid or expired 6-digit code. Generate a fresh code on your phone in Profile → Sign In on Another Device.'
+      });
+    }
+
+    if (newPassword) {
+      const salt = await bcrypt.genSalt(10);
+      const password_hash = await bcrypt.hash(newPassword, salt);
+      user = db.updateUser(user.id, { password_hash }) || user;
+    }
+
+    const syncedUser = db.syncUserStreak(user.id, localDate) || user;
+    const token = signUserToken(syncedUser);
+    const stats = db.computeUserStats(syncedUser);
+
+    res.json({
+      message: `Signed in as ${syncedUser.username}! All your progress has been synced.`,
+      token,
+      user: {
+        ...stats,
+        contact: syncedUser.contact,
+        needsPasswordSync: !syncedUser.password_hash
+      },
+      completedLessons: db.getUserCompletedLessons(syncedUser.id),
+      verseProgress: db.getUserProgress(syncedUser.id),
+      friends: db.getFriends(syncedUser.id)
+    });
+  } catch (err) {
+    console.error('Device transfer claim error:', err);
+    res.status(500).json({ error: 'Could not complete device sign-in.' });
+  }
 });
 
 // Sync client-side stats, completed lessons & verse progress up to the cloud DB

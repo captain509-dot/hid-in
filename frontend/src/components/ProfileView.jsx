@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   User,
   Flame,
@@ -13,12 +13,18 @@ import {
   X,
   Clock,
   Target,
-  Award
+  Award,
+  Smartphone,
+  Copy,
+  Check,
+  Lock,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { api } from '../api';
 import { formatStudyTime, STREAK_KEEP_COST } from '../utils/rewards';
 
-export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLesson, onOpenStreakShop }) {
+export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLesson, onOpenStreakShop, onUserUpdated }) {
   const [profileData, setProfileData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [searchedUser, setSearchedUser] = useState(null);
@@ -28,6 +34,23 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
   const [challengeTargetUser, setChallengeTargetUser] = useState(null);
   const [selectedCategory, setSelectedCategory] = useState('soulwinning');
   const [journeys, setJourneys] = useState([]);
+
+  // Cross-Device Cloud Sync & 6-Digit Sign-In Code Modal
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [syncPassword, setSyncPassword] = useState('');
+  const [showSyncPassword, setShowSyncPassword] = useState(false);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [syncSlowNotice, setSyncSlowNotice] = useState(false);
+  const [syncError, setSyncError] = useState(null);
+  const [transferResult, setTransferResult] = useState(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const syncSlowTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (syncSlowTimerRef.current) clearTimeout(syncSlowTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (user) {
@@ -87,6 +110,53 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     } catch (err) {
       alert(err.message || 'Unable to add friend');
     }
+  };
+
+  const openSyncModal = () => {
+    api.wakeServer();
+    setSyncPassword('');
+    setShowSyncPassword(false);
+    setSyncError(null);
+    setTransferResult(null);
+    setCopiedCode(false);
+    setSyncSlowNotice(false);
+    setIsSyncModalOpen(true);
+  };
+
+  const handleGenerateTransferCode = async (e) => {
+    e.preventDefault();
+    setSyncError(null);
+    setSyncLoading(true);
+    setSyncSlowNotice(false);
+    if (syncSlowTimerRef.current) clearTimeout(syncSlowTimerRef.current);
+    syncSlowTimerRef.current = setTimeout(() => setSyncSlowNotice(true), 3500);
+
+    try {
+      const res = await api.createDeviceTransfer({ password: syncPassword.trim() });
+      setTransferResult(res);
+      setSyncPassword('');
+      if (res.user && onUserUpdated) {
+        onUserUpdated(res.user);
+      }
+    } catch (err) {
+      setSyncError(err.message || 'Could not sync to cloud. Please try again.');
+    } finally {
+      setSyncLoading(false);
+      setSyncSlowNotice(false);
+      if (syncSlowTimerRef.current) {
+        clearTimeout(syncSlowTimerRef.current);
+        syncSlowTimerRef.current = null;
+      }
+    }
+  };
+
+  const handleCopyTransferCode = () => {
+    if (!transferResult?.code) return;
+    try {
+      navigator.clipboard?.writeText(transferResult.code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2500);
+    } catch {}
   };
 
   if (!user && !searchedUser) {
@@ -263,19 +333,36 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
             )}
 
             {/* Streak Freeze / Restore Treasury Action (own profile) */}
-            {!searchedUser && user && onOpenStreakShop && (
-              <div className="mt-4 pt-4 border-t border-parchment-200">
-                <button
-                  onClick={onOpenStreakShop}
-                  className="w-full py-2.5 px-4 btn-brass rounded-xl font-black text-xs flex items-center justify-center gap-2"
-                >
-                  <Shield className="w-4 h-4" />
-                  <span>
-                    {(user.lost_streak || 0) > 0 && (user.streak || 0) === 0
-                      ? `Restore ${user.lost_streak}-Day Streak (${STREAK_KEEP_COST} Coins)`
-                      : `Streak Freeze Treasury (${STREAK_KEEP_COST} Coins)${(user.streak_freezes || 0) > 0 ? ` • ${user.streak_freezes} Equipped` : ''}`}
-                  </span>
-                </button>
+            {!searchedUser && user && (
+              <div className="mt-4 pt-4 border-t border-parchment-200 space-y-2">
+                {onOpenStreakShop && (
+                  <button
+                    onClick={onOpenStreakShop}
+                    className="w-full py-2.5 px-4 btn-brass rounded-xl font-black text-xs flex items-center justify-center gap-2"
+                  >
+                    <Shield className="w-4 h-4" />
+                    <span>
+                      {(user.lost_streak || 0) > 0 && (user.streak || 0) === 0
+                        ? `Restore ${user.lost_streak}-Day Streak (${STREAK_KEEP_COST} Coins)`
+                        : `Streak Freeze Treasury (${STREAK_KEEP_COST} Coins)${(user.streak_freezes || 0) > 0 ? ` • ${user.streak_freezes} Equipped` : ''}`}
+                    </span>
+                  </button>
+                )}
+
+                {!user.isGuest && (
+                  <button
+                    onClick={openSyncModal}
+                    className="w-full py-2.5 px-4 btn-sanctuary rounded-xl font-bold text-xs flex items-center justify-center gap-2"
+                  >
+                    <Smartphone className="w-4 h-4 text-brass-200" />
+                    <span>Sign In on Another Device / Sync to Cloud</span>
+                    {user.needsPasswordSync && (
+                      <span className="px-1.5 py-0.5 bg-brass-400 text-ink-900 rounded text-[9px] font-black uppercase">
+                        Sync
+                      </span>
+                    )}
+                  </button>
+                )}
               </div>
             )}
 
@@ -410,6 +497,134 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
               >
                 Cancel
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cross-Device Cloud Sync & 6-Digit Sign-In Code Modal */}
+      {isSyncModalOpen && user && !user.isGuest && (
+        <div className="fixed inset-0 z-50 bg-ink-900/65 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-[#FFFDF8] w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-parchment-300 animate-in zoom-in-95">
+            <div className="bg-sanctuary-900 text-parchment-50 p-5 relative">
+              <button
+                type="button"
+                onClick={() => setIsSyncModalOpen(false)}
+                aria-label="Close"
+                className="absolute top-4 right-4 p-1.5 rounded-full hover:bg-white/10 text-parchment-100/80"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-sanctuary-700 border border-brass-400 text-brass-200 flex items-center justify-center shrink-0">
+                  <Smartphone className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-display font-bold leading-tight">Sign In on Another Device</h3>
+                  <p className="text-[11px] text-sanctuary-200">Account: @{user.username}</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {syncError && (
+                <div className="p-3 bg-wax-50 border border-wax-500/30 text-wax-700 text-xs rounded-xl font-semibold">
+                  {syncError}
+                </div>
+              )}
+
+              {syncSlowNotice && syncLoading && (
+                <div className="p-3 bg-brass-50 border border-brass-400/50 text-ink-800 text-xs rounded-xl font-medium">
+                  Waking up the cloud server — this can take a few seconds...
+                </div>
+              )}
+
+              {!transferResult ? (
+                <form onSubmit={handleGenerateTransferCode} className="space-y-4">
+                  <p className="text-xs text-ink-700 leading-relaxed">
+                    This uploads your latest <strong>XP, streak, coins, completed lessons, and verse progress</strong> to the cloud and creates a <strong>6-digit code</strong> so you can sign in on your computer or another device right away.
+                  </p>
+
+                  <div>
+                    <label htmlFor="hidin-sync-password" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                      Confirm / Set Password <span className="text-ink-400 font-normal normal-case">(optional)</span>
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 absolute left-3 top-3 text-ink-400" />
+                      <input
+                        id="hidin-sync-password"
+                        type={showSyncPassword ? 'text' : 'password'}
+                        minLength={6}
+                        value={syncPassword}
+                        onChange={(e) => setSyncPassword(e.target.value)}
+                        placeholder="Min 6 chars (lets password sign-in work too)"
+                        className="w-full pl-9 pr-10 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:border-sanctuary-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSyncPassword(v => !v)}
+                        aria-label={showSyncPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-2.5 p-1 text-ink-400 hover:text-ink-800"
+                      >
+                        {showSyncPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-ink-500 mt-1">
+                      Entering your password once also enables automatic cloud re-sync whenever you open Hid In on this phone.
+                    </p>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={syncLoading}
+                    className="w-full py-3 rounded-2xl btn-brass font-black text-sm shadow-md disabled:opacity-50 transition"
+                  >
+                    {syncLoading ? 'Syncing Progress...' : 'Sync Now & Get 6-Digit Code'}
+                  </button>
+                </form>
+              ) : (
+                <div className="space-y-4">
+                  <div className="p-3 bg-sanctuary-50 border border-sanctuary-200 rounded-xl text-xs text-sanctuary-900 font-semibold">
+                    ✓ Your progress is synced to the cloud!
+                    {transferResult.hasPassword && ' You can now sign in with your password OR the 6-digit code below.'}
+                  </div>
+
+                  <div className="p-4 bg-brass-50 border-2 border-brass-400 rounded-2xl text-center space-y-2">
+                    <span className="block text-[10px] font-black uppercase tracking-widest text-ink-600">
+                      6-Digit Sign-In Code
+                    </span>
+                    <div className="text-3xl font-mono font-black tracking-[0.25em] text-ink-900 select-all">
+                      {transferResult.code}
+                    </div>
+                    <p className="text-[10px] text-ink-600 font-semibold">
+                      Valid for {transferResult.expiresInMinutes || 15} minutes • Single use
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleCopyTransferCode}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sanctuary-700 text-parchment-50 text-xs font-bold hover:bg-sanctuary-800 transition"
+                    >
+                      {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedCode ? 'Copied!' : 'Copy Code'}</span>
+                    </button>
+                  </div>
+
+                  <div className="p-3 bg-parchment-100 rounded-xl text-[11px] text-ink-700 leading-relaxed space-y-1">
+                    <p className="font-bold text-ink-900">On your other device:</p>
+                    <p>1. Open Hid In &rarr; tap <strong>I Already Have An Account</strong></p>
+                    <p>2. Tap <strong>Sign in with 6-Digit Code from Phone</strong></p>
+                    <p>3. Enter <strong>{user.username}</strong> and code <strong>{transferResult.code}</strong></p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsSyncModalOpen(false)}
+                    className="w-full py-2.5 rounded-xl bg-parchment-200 hover:bg-parchment-300 text-ink-900 font-bold text-xs"
+                  >
+                    Done
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

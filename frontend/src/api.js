@@ -297,14 +297,20 @@ function migrateAndRecoverUserLocalData(user) {
       recUid === 'local' ||
       recUid === 'guest-local' ||
       !otherKnownIds.has(recUid);
+    const isCollidingPrimaryId = isPrimaryRecoveryTarget && knownIds.has(recUid);
 
     if (knownIds.has(recUid) && !otherKnownIds.has(recUid)) {
       row.owner_username = ownerKey;
       completedChanged = true;
-    } else if (isOrphanedId && isPrimaryRecoveryTarget) {
+    } else if ((isOrphanedId || isCollidingPrimaryId) && isPrimaryRecoveryTarget) {
       row.owner_username = ownerKey;
       completedChanged = true;
-    } else if (myActivityDates.size > 0 && myActivityDates.has(normalizeDateString(row.completed_at)) && isOrphanedId) {
+    } else if (
+      myActivityDates.size > 0 &&
+      myActivityDates.has(normalizeDateString(row.completed_at)) &&
+      isOrphanedId &&
+      !otherRealAccounts.some(o => o.username.toLowerCase() === 'captain509')
+    ) {
       row.owner_username = ownerKey;
       completedChanged = true;
     }
@@ -330,11 +336,12 @@ function migrateAndRecoverUserLocalData(user) {
       recUid === 'local' ||
       recUid === 'guest-local' ||
       !otherKnownIds.has(recUid);
+    const isCollidingPrimaryId = isPrimaryRecoveryTarget && knownIds.has(recUid);
 
     if (knownIds.has(recUid) && !otherKnownIds.has(recUid)) {
       row.owner_username = ownerKey;
       progressChanged = true;
-    } else if (isOrphanedId && isPrimaryRecoveryTarget) {
+    } else if ((isOrphanedId || isCollidingPrimaryId) && isPrimaryRecoveryTarget) {
       row.owner_username = ownerKey;
       progressChanged = true;
     }
@@ -435,6 +442,40 @@ function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverV
     }
     if (changed) setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
   }
+}
+
+function mergeServerFriendsIntoLocal(user, serverFriends = []) {
+  if (!user || !user.username || user.isGuest || !Array.isArray(serverFriends) || serverFriends.length === 0) {
+    return;
+  }
+  const ownerKey = getUserActivityKey(user);
+  const friends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
+  let changed = false;
+
+  for (const sf of serverFriends) {
+    if (!sf || !sf.username || sf.username.toLowerCase() === ownerKey) continue;
+    const existing = friends.find(
+      f =>
+        f &&
+        f.username &&
+        f.username.toLowerCase() === sf.username.toLowerCase() &&
+        f.owner_username &&
+        f.owner_username.toLowerCase() === ownerKey
+    );
+    if (!existing) {
+      friends.push({
+        ...sf,
+        owner_username: ownerKey,
+        coins: getCoinsValue(sf)
+      });
+      changed = true;
+    } else {
+      Object.assign(existing, sf, { owner_username: ownerKey, coins: getCoinsValue(sf) });
+      changed = true;
+    }
+  }
+
+  if (changed) setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
 }
 
 function getHarvestedDatesForUser(user) {
@@ -839,6 +880,10 @@ export const api = {
       if (localValid && (!serverValid || (localUser.streak || 0) >= (serverUser.streak || 0))) {
         merged.streak = localUser.streak;
         merged.last_active_date = localUser.last_active_date;
+        if (merged.streak > 0) {
+          merged.lost_streak = 0;
+          merged.lost_streak_date = null;
+        }
       }
       if ((localUser.xp || 0) > (serverUser.xp || 0)) {
         merged.xp = localUser.xp;
@@ -1189,6 +1234,7 @@ export const api = {
         });
         saveRecentAccount(serverRes.user.username, serverRes.user.contact || localMatch?.contact || '');
         mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
+        mergeServerFriendsIntoLocal(serverRes.user, serverRes.friends);
         const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
         this.pushLocalStatsToServer(synced || serverRes.user).catch(() => {});
         return { ...serverRes, user: synced || serverRes.user };
@@ -1196,7 +1242,7 @@ export const api = {
     } catch (err) {
       if (err?.isServerError) {
         // Server responded with 401: either wrong password, OR Render free tier wiped its ephemeral DB / user registered offline.
-        if (err.status === 401 && localMatch) {
+        if (err.status === 401 && err.code !== 'INVALID_PASSWORD' && localMatch) {
           const passwordMatchesLocal = !localMatch.local_pw_hash || localMatch.local_pw_hash === localPwHash;
           if (passwordMatchesLocal) {
             // Try transparently restoring the local account on the cloud server
@@ -1354,6 +1400,140 @@ export const api = {
     return { message: 'Password has been successfully updated.' };
   },
 
+  async createDeviceTransfer({ password = '' } = {}) {
+    const current = enrichUserWithLocalStats(this.syncStreak() || this.getUser());
+    if (!current || !current.username || current.isGuest) {
+      throw new Error('Sign in with a real account on this device first.');
+    }
+    if (password && password.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
+    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(
+      c => recordBelongsToUser(c, current)
+    );
+    const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(
+      p => recordBelongsToUser(p, current)
+    );
+    const ownerKey = getUserActivityKey(current);
+    const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []).filter(
+      f => f && f.username && (!f.owner_username || f.owner_username.toLowerCase() === ownerKey)
+    );
+
+    const res = await this.request('/auth/device-transfer/create', {
+      method: 'POST',
+      timeoutMs: 40000,
+      body: JSON.stringify({
+        username: current.username,
+        contact: current.contact || '',
+        password: password || '',
+        localDate: getLocalDateString(),
+        stats: {
+          xp: current.xp || 0,
+          coins: getCoinsValue(current),
+          gems: getCoinsValue(current),
+          streak: current.streak || 0,
+          longest_streak: current.longest_streak || current.streak || 0,
+          last_active_date: current.last_active_date || null,
+          streak_freezes: current.streak_freezes || 0,
+          coins_updated_at: current.coins_updated_at || current.gems_updated_at || 0,
+          total_time_seconds: current.total_time_seconds || 0,
+          levels_passed: current.levels_passed || 0,
+          accuracy_sum: current.accuracy_sum || 0,
+          accuracy_count: current.accuracy_count || 0,
+          duel_wins: current.duel_wins || 0
+        },
+        completedLessons: completed.map(c => ({
+          lesson_id: c.lesson_id,
+          score: c.score,
+          elapsed_seconds: c.elapsed_seconds || 0,
+          completed_at: c.completed_at
+        })),
+        verseProgress: progress.map(p => ({
+          verse_id: p.verse_id,
+          times_correct: p.times_correct || 0,
+          times_incorrect: p.times_incorrect || 0,
+          needs_review: !!p.needs_review,
+          days_learned: p.days_learned || 1
+        })),
+        friendUsernames: localFriends.map(f => f.username)
+      })
+    });
+
+    if (!res || !res.code) {
+      throw new Error('Could not reach the cloud server to sync. Please check your internet connection and try again.');
+    }
+
+    if (res.token) {
+      this.setToken(res.token);
+    }
+
+    let syncedUser = current;
+    if (res.user) {
+      const extra = {
+        contact: res.user.contact || current.contact || '',
+        synced_to_server: true
+      };
+      if (password) {
+        extra.local_pw_hash = await hashLocalPassword(res.user.username, password);
+      }
+      syncUserToOfflineDb(res.user, extra);
+      saveRecentAccount(res.user.username, extra.contact);
+      mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
+      mergeServerFriendsIntoLocal(res.user, res.friends);
+      syncedUser = this.reconcileServerUser(res.user) || res.user;
+    }
+
+    return {
+      ...res,
+      user: syncedUser
+    };
+  },
+
+  async claimDeviceTransfer(username, code, newPassword = '') {
+    const cleanUsername = (username || '').trim();
+    const cleanCode = String(code || '').replace(/\s+/g, '').trim();
+    if (!cleanUsername || !cleanCode) {
+      throw new Error('Username and 6-digit code are required.');
+    }
+    if (newPassword && newPassword.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
+    const res = await this.request('/auth/device-transfer/claim', {
+      method: 'POST',
+      timeoutMs: 40000,
+      body: JSON.stringify({
+        username: cleanUsername,
+        code: cleanCode,
+        newPassword: newPassword || '',
+        localDate: getLocalDateString()
+      })
+    });
+
+    if (!res || !res.token || !res.user) {
+      throw new Error('Could not reach the cloud server. Please try again in a moment.');
+    }
+
+    this.setToken(res.token);
+    const extra = {
+      contact: res.user.contact || '',
+      synced_to_server: true
+    };
+    if (newPassword) {
+      extra.local_pw_hash = await hashLocalPassword(res.user.username, newPassword);
+    }
+    syncUserToOfflineDb(res.user, extra);
+    saveRecentAccount(res.user.username, extra.contact);
+    mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
+    mergeServerFriendsIntoLocal(res.user, res.friends);
+    const synced = this.reconcileServerUser(res.user, { allowAccountSwitch: true });
+    return {
+      ...res,
+      user: synced || res.user
+    };
+  },
+
   async pushLocalStatsToServer(userOverride = null) {
     const token = this.getToken();
     if (!token || token.startsWith('local-jwt-')) return null;
@@ -1438,16 +1618,36 @@ export const api = {
           );
           return activeLocal;
         }
+        if (serverUser.refreshedToken) {
+          this.setToken(serverUser.refreshedToken);
+        }
         mergeServerProgressIntoLocal(serverUser, serverUser.completedLessons, serverUser.verseProgress);
-        const { completedLessons: _cl, verseProgress: _vp, ...cleanServerUser } = serverUser;
+        mergeServerFriendsIntoLocal(serverUser, serverUser.friends);
+        const {
+          completedLessons: serverCompletedList,
+          verseProgress: serverProgressList,
+          friends: _serverFriends,
+          refreshedToken: _refreshedToken,
+          ...cleanServerUser
+        } = serverUser;
         const reconciled = this.reconcileServerUser(cleanServerUser);
+        const localCompletedCount = reconciled
+          ? getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(c => recordBelongsToUser(c, reconciled)).length
+          : 0;
+        const localProgressCount = reconciled
+          ? getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(p => recordBelongsToUser(p, reconciled)).length
+          : 0;
+        const serverCompletedCount = Array.isArray(serverCompletedList) ? serverCompletedList.length : 0;
+        const serverProgressCount = Array.isArray(serverProgressList) ? serverProgressList.length : 0;
         // If this device has higher stats/progress than the cloud DB, push them up so other players see them!
         const localAhead = reconciled && (
           (reconciled.xp || 0) > (cleanServerUser.xp || 0) ||
           (reconciled.streak || 0) > (cleanServerUser.streak || 0) ||
           (reconciled.levels_passed || 0) > (cleanServerUser.levels_passed || 0) ||
           (reconciled.verses_practiced || 0) > (cleanServerUser.verses_practiced || 0) ||
-          (reconciled.total_time_seconds || 0) > (cleanServerUser.total_time_seconds || 0)
+          (reconciled.total_time_seconds || 0) > (cleanServerUser.total_time_seconds || 0) ||
+          localCompletedCount > serverCompletedCount ||
+          localProgressCount > serverProgressCount
         );
         if (localAhead) {
           this.pushLocalStatsToServer(reconciled).catch(() => {});
