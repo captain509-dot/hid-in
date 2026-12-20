@@ -435,7 +435,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
             </div>
             <div>
               <h3 className="text-xs font-display font-bold text-ink-900">1v1 Scripture Duel</h3>
-              <p className="text-[11px] text-ink-600">Win +25 XP &amp; +5 Coins in a speed &amp; accuracy match</p>
+              <p className="text-[11px] text-ink-600">Win +40 XP &amp; +14 Coins • Earn +25 XP &amp; +8 Coins even in defeat</p>
             </div>
           </div>
           <select
@@ -554,7 +554,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                       {isIWon ? (
                         <div className="p-2.5 bg-sanctuary-50 border border-sanctuary-200 rounded-xl flex items-center justify-between">
                           <span className="font-black text-sanctuary-900 text-xs flex items-center gap-1.5">
-                            <Trophy className="w-4 h-4 text-brass-500" /> Victory! +25 XP &amp; +5 Coins
+                            <Trophy className="w-4 h-4 text-brass-500" /> Victory! +40 XP &amp; +14 Coins
                           </span>
                           <span className="text-[10px] text-sanctuary-700 font-bold">
                             {myScore === theirScore ? 'Faster time' : 'Higher accuracy'}
@@ -562,14 +562,14 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                         </div>
                       ) : isTie ? (
                         <div className="p-2 bg-parchment-100 border border-parchment-200 rounded-xl text-center text-xs font-bold text-ink-700">
-                          Draw — Identical Accuracy &amp; Speed
+                          Draw — +30 XP &amp; +10 Coins each!
                         </div>
                       ) : (
-                        <div className="p-2.5 bg-wax-50 border border-wax-500/30 rounded-xl flex items-center justify-between">
+                        <div className="p-2.5 bg-wax-50 border border-wax-500/30 rounded-xl flex items-center justify-between gap-2">
                           <span className="font-bold text-wax-700 text-xs">
-                            {opponentName} won this duel
+                            {opponentName} won — +25 XP &amp; +8 Coins for competing!
                           </span>
-                          <span className="text-[10px] text-wax-600 font-semibold">
+                          <span className="text-[10px] text-wax-600 font-semibold shrink-0">
                             {myScore === theirScore ? 'Faster speed' : 'Higher accuracy'}
                           </span>
                         </div>

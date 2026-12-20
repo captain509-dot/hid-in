@@ -1,5 +1,14 @@
 import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES, ALL_JOURNEYS, SOULWINNING_JOURNEY } from './data/seedCurriculum';
-import { calculateLessonRewards, STREAK_KEEP_COST } from './utils/rewards';
+import {
+  calculateLessonRewards,
+  STREAK_KEEP_COST,
+  DAILY_STUDY_GOAL_SECONDS,
+  DAILY_STUDY_GOAL_BONUS_XP,
+  DAILY_LESSON_MILESTONE_STEP,
+  DUEL_REWARDS,
+  RESPONSE_SUBMISSION_XP,
+  RESPONSE_SUBMISSION_COINS
+} from './utils/rewards';
 
 // Detect Capacitor Native environment vs Web
 const IS_CAPACITOR = !!(
@@ -28,7 +37,9 @@ const STORAGE_KEYS = {
   OFFLINE_CHALLENGES: 'kjv_offline_challenges_db',
   ACTIVE_JOURNEY: 'kjv_active_journey_v1',
   ACTIVITY_DATES: 'kjv_activity_dates_v1',
-  DAILY_LESSONS: 'kjv_daily_lesson_counts_v1'
+  DAILY_LESSONS: 'kjv_daily_lesson_counts_v1',
+  DAILY_STUDY_TIME: 'kjv_daily_study_time_v1',
+  UNIT_EXAM_ATTEMPTS: 'kjv_unit_exam_attempts_v1'
 };
 
 // Lightweight salted password verifier for offline/rehydration credential checks
@@ -387,6 +398,8 @@ function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverV
           owner_username: ownerKey,
           lesson_id: item.lesson_id,
           score: typeof item.score === 'number' ? item.score : 100,
+          passed: item.passed !== false,
+          passed_by_attempts: !!(item.passed_by_attempts || item.passedByAttempts),
           elapsed_seconds: typeof item.elapsed_seconds === 'number' ? item.elapsed_seconds : 0,
           completed_at: item.completed_at || new Date().toISOString()
         });
@@ -394,6 +407,15 @@ function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverV
       } else {
         if (!existing.owner_username) {
           existing.owner_username = ownerKey;
+          changed = true;
+        }
+        if (item.passed !== false && existing.passed === false) {
+          existing.passed = true;
+          changed = true;
+        }
+        if ((item.passed_by_attempts || item.passedByAttempts) && !existing.passed_by_attempts) {
+          existing.passed_by_attempts = true;
+          existing.passed = true;
           changed = true;
         }
         if (typeof item.score === 'number' && item.score > (existing.score || 0)) {
@@ -523,8 +545,9 @@ function enrichUserWithLocalStats(user) {
   const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
 
   const userComp = completed.filter(c => recordBelongsToUser(c, user));
+  const userPassedComp = userComp.filter(c => c.passed !== false && c.lesson_id !== 'review-session');
   const userProg = progress.filter(p => recordBelongsToUser(p, user));
-  const uniqueLessons = new Set(userComp.map(c => c.lesson_id)).size;
+  const uniqueLessons = new Set(userPassedComp.map(c => c.lesson_id)).size;
   const localTime = userComp.reduce(
     (sum, c) => sum + (typeof c.elapsed_seconds === 'number' && c.elapsed_seconds > 0 ? c.elapsed_seconds : 0),
     0
@@ -801,7 +824,7 @@ export const api = {
     const allCounts = getLocalData(STORAGE_KEYS.DAILY_LESSONS, {});
     const storedCount = Number(allCounts?.[userKey]?.[todayStr] || 0);
 
-    // Also count today's entries in OFFLINE_COMPLETED for THIS user only
+    // Also count today's entries in OFFLINE_COMPLETED for THIS user only as a baseline
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const offlineTodayCount = completed.filter(c => {
       return recordBelongsToUser(c, user) && normalizeDateString(c.completed_at) === todayStr;
@@ -820,7 +843,8 @@ export const api = {
       prevCount >= 1 ||
       (user && normalizeDateString(user.last_active_date) === todayStr && (user.streak || 0) > 0);
 
-    const nextCount = alreadyActiveToday ? Math.max(prevCount + 1, 2) : Math.max(prevCount + 1, 1);
+    // Increment accurately by 1 for every lesson completed today (including review lessons & retries)
+    const nextCount = prevCount + 1;
 
     const allCounts = getLocalData(STORAGE_KEYS.DAILY_LESSONS, {});
     if (!allCounts[userKey] || typeof allCounts[userKey] !== 'object') {
@@ -829,10 +853,163 @@ export const api = {
     allCounts[userKey][todayStr] = nextCount;
     setLocalData(STORAGE_KEYS.DAILY_LESSONS, allCounts);
 
+    const hitThreeLessonBonus = nextCount > 0 && nextCount % DAILY_LESSON_MILESTONE_STEP === 0;
+
     return {
       lessonsToday: nextCount,
-      streakContinuedEarlierToday: alreadyActiveToday
+      streakContinuedEarlierToday: alreadyActiveToday,
+      hitThreeLessonBonus
     };
+  },
+
+  getDailyStudyStatus(dateOverride = null) {
+    const user = this.getUser();
+    const todayStr = dateOverride || getLocalDateString();
+    const userKey = getUserActivityKey(user);
+    const allStudy = getLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, {});
+    const dayRec = allStudy?.[userKey]?.[todayStr] || { seconds: 0, tenMinBonusClaimed: false };
+    const secondsToday = Math.max(0, Math.round(Number(dayRec.seconds) || 0));
+    const tenMinBonusClaimed = !!dayRec.tenMinBonusClaimed;
+    return {
+      secondsToday,
+      tenMinBonusClaimed,
+      goalSeconds: DAILY_STUDY_GOAL_SECONDS,
+      remainingSeconds: Math.max(0, DAILY_STUDY_GOAL_SECONDS - secondsToday)
+    };
+  },
+
+  previewDailyMilestones(addSeconds = 0, { includeLesson = true, dateOverride = null } = {}) {
+    const todayStr = dateOverride || getLocalDateString();
+    const studyStatus = this.getDailyStudyStatus(todayStr);
+    const safeAdd = typeof addSeconds === 'number' && addSeconds > 0 ? Math.round(addSeconds) : 0;
+    const projectedSeconds = studyStatus.secondsToday + safeAdd;
+    const hitDailyTenMinBonus = !studyStatus.tenMinBonusClaimed && projectedSeconds >= DAILY_STUDY_GOAL_SECONDS;
+    const prevLessons = this.getLessonsCompletedToday(todayStr);
+    const projectedLessons = includeLesson ? prevLessons + 1 : prevLessons;
+    const hitThreeLessonBonus =
+      includeLesson && projectedLessons > 0 && projectedLessons % DAILY_LESSON_MILESTONE_STEP === 0;
+
+    return {
+      hitDailyTenMinBonus,
+      hitThreeLessonBonus,
+      projectedSeconds,
+      projectedLessons,
+      isFirstLessonOfDay: prevLessons === 0
+    };
+  },
+
+  recordDailyStudyTime(addSeconds = 0, dateOverride = null) {
+    const user = this.getUser();
+    const todayStr = dateOverride || getLocalDateString();
+    const userKey = getUserActivityKey(user);
+    const safeAdd = typeof addSeconds === 'number' && addSeconds > 0 ? Math.round(addSeconds) : 0;
+
+    const allStudy = getLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, {});
+    if (!allStudy[userKey] || typeof allStudy[userKey] !== 'object') {
+      allStudy[userKey] = {};
+    }
+    const prevRec = allStudy[userKey][todayStr] || { seconds: 0, tenMinBonusClaimed: false };
+    const prevSeconds = Math.max(0, Math.round(Number(prevRec.seconds) || 0));
+    const totalSeconds = prevSeconds + safeAdd;
+    const hitTenMinBonus = !prevRec.tenMinBonusClaimed && totalSeconds >= DAILY_STUDY_GOAL_SECONDS;
+    const tenMinBonusClaimed = !!(prevRec.tenMinBonusClaimed || hitTenMinBonus);
+
+    allStudy[userKey][todayStr] = {
+      seconds: totalSeconds,
+      tenMinBonusClaimed
+    };
+    setLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, allStudy);
+
+    return {
+      prevSeconds,
+      totalSeconds,
+      hitTenMinBonus,
+      tenMinBonusClaimed
+    };
+  },
+
+  getUnitExamFailedAttempts(lessonId) {
+    if (!lessonId) return 0;
+    const user = this.getUser();
+    const userKey = getUserActivityKey(user);
+    const allAttempts = getLocalData(STORAGE_KEYS.UNIT_EXAM_ATTEMPTS, {});
+    return Math.max(0, Number(allAttempts?.[userKey]?.[lessonId] || 0));
+  },
+
+  recordUnitExamFailedAttempt(lessonId) {
+    if (!lessonId) return 0;
+    const user = this.getUser();
+    const userKey = getUserActivityKey(user);
+    const allAttempts = getLocalData(STORAGE_KEYS.UNIT_EXAM_ATTEMPTS, {});
+    if (!allAttempts[userKey] || typeof allAttempts[userKey] !== 'object') {
+      allAttempts[userKey] = {};
+    }
+    const next = Math.max(0, Number(allAttempts[userKey][lessonId] || 0)) + 1;
+    allAttempts[userKey][lessonId] = next;
+    setLocalData(STORAGE_KEYS.UNIT_EXAM_ATTEMPTS, allAttempts);
+    return next;
+  },
+
+  clearUnitExamFailedAttempts(lessonId) {
+    if (!lessonId) return;
+    const user = this.getUser();
+    const userKey = getUserActivityKey(user);
+    const allAttempts = getLocalData(STORAGE_KEYS.UNIT_EXAM_ATTEMPTS, {});
+    if (allAttempts?.[userKey]?.[lessonId]) {
+      delete allAttempts[userKey][lessonId];
+      setLocalData(STORAGE_KEYS.UNIT_EXAM_ATTEMPTS, allAttempts);
+    }
+  },
+
+  async passUnitExamByAttempts(lessonId, score = 0) {
+    let user = this.getUser();
+    if (user) migrateAndRecoverUserLocalData(user);
+    const ownerKey = getUserActivityKey(user);
+    const localDate = getLocalDateString();
+
+    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
+    const existingIdx = completed.findIndex(
+      c => c.lesson_id === lessonId && recordBelongsToUser(c, user)
+    );
+    if (existingIdx >= 0) {
+      completed[existingIdx].owner_username = ownerKey;
+      completed[existingIdx].passed = true;
+      completed[existingIdx].passed_by_attempts = true;
+      completed[existingIdx].score = Math.max(completed[existingIdx].score || 0, score);
+      completed[existingIdx].completed_at = new Date().toISOString();
+    } else {
+      completed.push({
+        id: Date.now(),
+        user_id: user ? user.id : 'local',
+        owner_username: ownerKey,
+        lesson_id: lessonId,
+        score,
+        passed: true,
+        passed_by_attempts: true,
+        xp_earned: 0,
+        elapsed_seconds: 0,
+        completed_at: new Date().toISOString()
+      });
+    }
+    setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+    this.clearUnitExamFailedAttempts(lessonId);
+
+    if (user) {
+      user = enrichUserWithLocalStats(user);
+      setLocalData(STORAGE_KEYS.USER, user);
+      syncUserToOfflineDb(user);
+    }
+
+    try {
+      await this.request('/lessons/pass-by-attempts', {
+        method: 'POST',
+        body: JSON.stringify({ lessonId, score, localDate })
+      });
+    } catch (e) {
+      console.warn('Syncing pass-by-attempts to cloud deferred:', e);
+    }
+
+    return { passed: true, passedByAttempts: true, user };
   },
 
   reconcileServerUser(serverUser, { allowAccountSwitch = false } = {}) {
@@ -1443,12 +1620,16 @@ export const api = {
           accuracy_count: current.accuracy_count || 0,
           duel_wins: current.duel_wins || 0
         },
-        completedLessons: completed.map(c => ({
-          lesson_id: c.lesson_id,
-          score: c.score,
-          elapsed_seconds: c.elapsed_seconds || 0,
-          completed_at: c.completed_at
-        })),
+        completedLessons: completed
+          .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
+          .map(c => ({
+            lesson_id: c.lesson_id,
+            score: c.score,
+            passed: c.passed !== false,
+            passed_by_attempts: !!c.passed_by_attempts,
+            elapsed_seconds: c.elapsed_seconds || 0,
+            completed_at: c.completed_at
+          })),
         verseProgress: progress.map(p => ({
           verse_id: p.verse_id,
           times_correct: p.times_correct || 0,
@@ -1573,12 +1754,16 @@ export const api = {
             accuracy_count: current.accuracy_count || 0,
             duel_wins: current.duel_wins || 0
           },
-          completedLessons: completed.map(c => ({
-            lesson_id: c.lesson_id,
-            score: c.score,
-            elapsed_seconds: c.elapsed_seconds || 0,
-            completed_at: c.completed_at
-          })),
+          completedLessons: completed
+            .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
+            .map(c => ({
+              lesson_id: c.lesson_id,
+              score: c.score,
+              passed: c.passed !== false,
+              passed_by_attempts: !!c.passed_by_attempts,
+              elapsed_seconds: c.elapsed_seconds || 0,
+              completed_at: c.completed_at
+            })),
           verseProgress: progress.map(p => ({
             verse_id: p.verse_id,
             times_correct: p.times_correct || 0,
@@ -1701,8 +1886,12 @@ export const api = {
       if (res && Array.isArray(res.units)) {
         for (const u of res.units) {
           for (const l of (u.lessons || [])) {
-            if (l.isCompleted || l.score != null) {
-              serverLessonStatus.set(l.id, { isCompleted: !!l.isCompleted, score: l.score ?? null });
+            if (l.isCompleted || l.score != null || l.passedByAttempts) {
+              serverLessonStatus.set(l.id, {
+                isCompleted: !!l.isCompleted,
+                score: l.score ?? null,
+                passedByAttempts: !!l.passedByAttempts
+              });
             }
             for (const v of (l.verses || [])) {
               if (v && v.id && (v.daysLearned || v.timesCorrect || v.timesIncorrect || v.needsReview)) {
@@ -1727,12 +1916,18 @@ export const api = {
           ? completed.find(c => recordBelongsToUser(c, currentUser) && c.lesson_id === lesson.id)
           : null;
         const serverRecord = serverLessonStatus.get(lesson.id);
-        const isLocallyCompleted = !!completedRecord;
-        const isCompleted = !!(lesson.isCompleted || serverRecord?.isCompleted || isLocallyCompleted);
+        const isLocallyCompleted = !!(completedRecord && completedRecord.passed !== false);
+        const passedByAttempts = !!(
+          completedRecord?.passed_by_attempts ||
+          serverRecord?.passedByAttempts ||
+          lesson.passedByAttempts
+        );
+        const isCompleted = !!(lesson.isCompleted || serverRecord?.isCompleted || isLocallyCompleted || passedByAttempts);
         const score = completedRecord ? completedRecord.score : (serverRecord?.score ?? lesson.score ?? null);
         return {
           ...lesson,
           isCompleted,
+          passedByAttempts,
           score,
           verses: (lesson.verses || []).map(verse => {
             const p = currentUser ? progress.find(item => recordBelongsToUser(item, currentUser) && item.verse_id === verse.id) : null;
@@ -1753,10 +1948,13 @@ export const api = {
   },
 
   isLessonAlreadyCompleted(lessonId) {
+    if (!lessonId || lessonId === 'review-session') return false;
     const user = this.getUser();
     if (!user) return false;
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
-    return completed.some(c => c.lesson_id === lessonId && recordBelongsToUser(c, user));
+    return completed.some(
+      c => c.lesson_id === lessonId && c.passed !== false && recordBelongsToUser(c, user)
+    );
   },
 
   async completeLesson(lessonId, score, verseResults, options = {}) {
@@ -1765,55 +1963,102 @@ export const api = {
     const ownerKey = getUserActivityKey(user);
     const localDate = getLocalDateString();
 
+    const isPassed = options.passed !== false;
+    const passedByAttempts = !!options.passedByAttempts;
+    const isReviewLesson = !!(options.isReviewLesson || lessonId === 'review-session');
+
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const existingIdx = completed.findIndex(
       c => c.lesson_id === lessonId && recordBelongsToUser(c, user)
     );
-    const wasAlreadyCompleted =
-      typeof options.wasAlreadyCompleted === 'boolean'
+    const wasAlreadyCompleted = isReviewLesson
+      ? false
+      : typeof options.wasAlreadyCompleted === 'boolean'
         ? options.wasAlreadyCompleted
-        : existingIdx >= 0;
+        : (existingIdx >= 0 && completed[existingIdx].passed !== false);
+
     const isFirstLessonOfDay =
       typeof options.isFirstLessonOfDay === 'boolean'
         ? options.isFirstLessonOfDay
         : this.getLessonsCompletedToday(localDate) === 0;
 
-    const isSectionFinal = !!(options.isSectionFinal || options.isUnitCompletion);
-    const reward = calculateLessonRewards({
-      isFirstLessonOfDay,
-      wasAlreadyCompleted,
-      elapsedSeconds: options.elapsedSeconds,
-      accuracy: score,
-      isUnitCompletion: isSectionFinal,
-      isSectionFinal
-    });
-
-    const xpBefore = user ? (user.xp || 0) : 0;
-    const coinsBefore = user ? getCoinsValue(user) : 0;
     const elapsedSec =
       typeof options.elapsedSeconds === 'number' && options.elapsedSeconds > 0
         ? Math.round(options.elapsedSeconds)
         : 0;
 
-    // 1. Instantly record locally so progress, XP, coins, study time, accuracy, and streak update in real time
-    if (existingIdx >= 0) {
-      completed[existingIdx].owner_username = ownerKey;
-      completed[existingIdx].score = Math.max(completed[existingIdx].score, score);
-      completed[existingIdx].elapsed_seconds = (completed[existingIdx].elapsed_seconds || 0) + elapsedSec;
-      completed[existingIdx].completed_at = new Date().toISOString();
-    } else {
-      completed.push({
-        id: Date.now(),
-        user_id: user ? user.id : 'local',
-        owner_username: ownerKey,
-        lesson_id: lessonId,
-        score,
-        xp_earned: reward.totalXp,
-        elapsed_seconds: elapsedSec,
-        completed_at: new Date().toISOString()
-      });
+    // Record daily active learning time & check for 10-minute daily milestone bonus
+    const studyResult = options.skipDailyTimeRecord
+      ? {
+          totalSeconds: this.getDailyStudyStatus(localDate).secondsToday,
+          hitTenMinBonus: !!options.hitDailyTenMinBonus
+        }
+      : this.recordDailyStudyTime(elapsedSec, localDate);
+
+    const hitDailyTenMinBonus =
+      typeof options.hitDailyTenMinBonus === 'boolean'
+        ? options.hitDailyTenMinBonus
+        : !!studyResult.hitTenMinBonus;
+
+    // Record daily lesson count if caller hasn't already incremented it
+    const dailyLessonResult = options.dailyCompletionSummary || this.recordLessonCompletedToday(localDate);
+    const lessonsTodayCount = dailyLessonResult?.lessonsToday || this.getLessonsCompletedToday(localDate);
+    const hitThreeLessonBonus =
+      typeof options.hitThreeLessonBonus === 'boolean'
+        ? options.hitThreeLessonBonus
+        : !!dailyLessonResult?.hitThreeLessonBonus;
+
+    const isSectionFinal = !!(options.isSectionFinal || options.isUnitCompletion);
+    const reward = calculateLessonRewards({
+      isFirstLessonOfDay,
+      wasAlreadyCompleted,
+      elapsedSeconds: elapsedSec,
+      accuracy: score,
+      isUnitCompletion: isSectionFinal,
+      isSectionFinal,
+      isPassed,
+      hitDailyTenMinBonus,
+      hitThreeLessonBonus,
+      lessonsTodayCount
+    });
+
+    const xpBefore = user ? (user.xp || 0) : 0;
+    const coinsBefore = user ? getCoinsValue(user) : 0;
+
+    // 1. Instantly record locally so progress, XP, coins, study time, accuracy, and streak update in real time.
+    // Even if a unit exam was failed, we still award XP & Coins while keeping passed=false until passed!
+    if (!isReviewLesson) {
+      if (existingIdx >= 0) {
+        completed[existingIdx].owner_username = ownerKey;
+        completed[existingIdx].score = Math.max(completed[existingIdx].score || 0, score);
+        completed[existingIdx].passed = completed[existingIdx].passed !== false || isPassed;
+        if (passedByAttempts) {
+          completed[existingIdx].passed_by_attempts = true;
+          completed[existingIdx].passed = true;
+        }
+        completed[existingIdx].elapsed_seconds = (completed[existingIdx].elapsed_seconds || 0) + elapsedSec;
+        completed[existingIdx].xp_earned = (completed[existingIdx].xp_earned || 0) + reward.totalXp;
+        completed[existingIdx].completed_at = new Date().toISOString();
+      } else {
+        completed.push({
+          id: Date.now(),
+          user_id: user ? user.id : 'local',
+          owner_username: ownerKey,
+          lesson_id: lessonId,
+          score,
+          passed: isPassed,
+          passed_by_attempts: passedByAttempts,
+          xp_earned: reward.totalXp,
+          elapsed_seconds: elapsedSec,
+          completed_at: new Date().toISOString()
+        });
+      }
+      setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
     }
-    setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+
+    if (isPassed && lessonId) {
+      this.clearUnitExamFailedAttempts(lessonId);
+    }
 
     if (user) {
       const nextAccCount = (user.accuracy_count || 0) + 1;
@@ -1886,11 +2131,17 @@ export const api = {
           score,
           verseResults,
           localDate,
-          elapsedSeconds: options.elapsedSeconds,
+          elapsedSeconds: elapsedSec,
           isUnitCompletion: isSectionFinal,
           isSectionFinal,
+          isPassed,
+          passedByAttempts,
+          isReviewLesson,
           wasAlreadyCompleted,
-          isFirstLessonOfDay
+          isFirstLessonOfDay,
+          hitDailyTenMinBonus,
+          hitThreeLessonBonus,
+          lessonsTodayCount
         })
       });
       if (res && res.user && user) {
@@ -1904,6 +2155,8 @@ export const api = {
         return {
           ...res,
           reward,
+          dailyStudySeconds: studyResult.totalSeconds,
+          lessonsTodayCount,
           xpBefore,
           xpAfter: reconciled?.xp ?? xpAfter,
           coinsBefore,
@@ -1918,6 +2171,8 @@ export const api = {
     return {
       message: 'Lesson completed successfully',
       reward,
+      dailyStudySeconds: studyResult.totalSeconds,
+      lessonsTodayCount,
       xpBefore,
       xpAfter,
       coinsBefore,
@@ -1997,15 +2252,20 @@ export const api = {
     setLocalData(STORAGE_KEYS.OFFLINE_SUBMISSIONS, localSubs);
 
     if (user) {
-      const nextCoins = getCoinsValue(user) + 5;
+      const nextCoins = getCoinsValue(user) + RESPONSE_SUBMISSION_COINS;
       user.coins = nextCoins;
       user.gems = nextCoins;
-      user.xp = (user.xp || 0) + 30;
+      user.coins_updated_at = Date.now();
+      user.gems_updated_at = user.coins_updated_at;
+      user.xp = (user.xp || 0) + RESPONSE_SUBMISSION_XP;
       this.setUser(user);
       syncUserToOfflineDb(user);
     }
 
-    return { message: 'Scripture response saved! +30 XP & +5 Coins awarded!', submission: newEntry };
+    return {
+      message: `Scripture response saved! +${RESPONSE_SUBMISSION_XP} XP & +${RESPONSE_SUBMISSION_COINS} Coins awarded!`,
+      submission: newEntry
+    };
   },
 
   // ---------------- POCKET WITNESS ----------------
@@ -2383,13 +2643,22 @@ export const api = {
   async completeChallenge(challengeId, score, timeSeconds = 30) {
     const localDate = getLocalDateString();
     const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? Math.round(timeSeconds) : 30;
+    const studyResult = this.recordDailyStudyTime(safeTime, localDate);
+    const dailyBonusXp = studyResult.hitTenMinBonus ? DAILY_STUDY_GOAL_BONUS_XP : 0;
+
     let user = this.recordDailyActivity(localDate) || this.getUser();
     if (user) {
       const nextAccCount = (user.accuracy_count || 0) + 1;
       const nextAccSum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
+      const nextCoins = getCoinsValue(user) + DUEL_REWARDS.PARTICIPATION_COINS;
+      const nowTs = Date.now();
       user = enrichUserWithLocalStats({
         ...user,
-        xp: (user.xp || 0) + 10,
+        xp: (user.xp || 0) + DUEL_REWARDS.PARTICIPATION_XP + dailyBonusXp,
+        coins: nextCoins,
+        gems: nextCoins,
+        coins_updated_at: nowTs,
+        gems_updated_at: nowTs,
         total_time_seconds: (user.total_time_seconds || 0) + safeTime,
         accuracy_sum: nextAccSum,
         accuracy_count: nextAccCount,
@@ -2402,9 +2671,23 @@ export const api = {
     try {
       const res = await this.request(`/challenges/${challengeId}/complete`, {
         method: 'POST',
-        body: JSON.stringify({ score, timeSeconds: safeTime, username, localDate })
+        body: JSON.stringify({
+          score,
+          timeSeconds: safeTime,
+          username,
+          localDate,
+          hitDailyTenMinBonus: studyResult.hitTenMinBonus
+        })
       });
-      if (res) return res;
+      if (res) {
+        if (res.user && user && (!res.user.username || res.user.username.toLowerCase() === user.username.toLowerCase())) {
+          this.reconcileServerUser({ ...user, ...res.user });
+        }
+        return {
+          ...res,
+          hitDailyTenMinBonus: studyResult.hitTenMinBonus
+        };
+      }
     } catch {}
 
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
@@ -2435,13 +2718,43 @@ export const api = {
         } else if (ch.opponent_score > ch.challenger_score) {
           ch.winner_username = ch.opponent_username;
         } else {
-          ch.winner_username = (ch.challenger_time || 999) <= (ch.opponent_time || 999) 
-            ? ch.challenger_username 
-            : ch.opponent_username;
+          const cTime = typeof ch.challenger_time === 'number' ? ch.challenger_time : 999;
+          const oTime = typeof ch.opponent_time === 'number' ? ch.opponent_time : 999;
+          if (cTime < oTime) ch.winner_username = ch.challenger_username;
+          else if (oTime < cTime) ch.winner_username = ch.opponent_username;
+          else ch.winner_username = 'Tie';
+        }
+
+        // Award completion bonus locally (winner, tie, OR loser competitor bonus!)
+        if (user) {
+          let bonusXp = DUEL_REWARDS.LOSER_BONUS_XP;
+          let bonusCoins = DUEL_REWARDS.LOSER_BONUS_COINS;
+          let won = false;
+          if (ch.winner_username === 'Tie') {
+            bonusXp = DUEL_REWARDS.TIE_BONUS_XP;
+            bonusCoins = DUEL_REWARDS.TIE_BONUS_COINS;
+          } else if (ch.winner_username && ch.winner_username.toLowerCase() === uLower) {
+            bonusXp = DUEL_REWARDS.WINNER_BONUS_XP;
+            bonusCoins = DUEL_REWARDS.WINNER_BONUS_COINS;
+            won = true;
+          }
+          const updatedCoins = getCoinsValue(user) + bonusCoins;
+          const nowTs = Date.now();
+          user = enrichUserWithLocalStats({
+            ...user,
+            xp: (user.xp || 0) + bonusXp,
+            coins: updatedCoins,
+            gems: updatedCoins,
+            coins_updated_at: nowTs,
+            gems_updated_at: nowTs,
+            duel_wins: (user.duel_wins || 0) + (won ? 1 : 0)
+          });
+          setLocalData(STORAGE_KEYS.USER, user);
+          syncUserToOfflineDb(user);
         }
       }
       setLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, challenges);
     }
-    return { message: 'Challenge completed!', challenge: ch };
+    return { message: 'Challenge completed!', challenge: ch, hitDailyTenMinBonus: studyResult.hitTenMinBonus };
   }
 };

@@ -472,6 +472,53 @@ export function analyzeWordScrambleError(
   };
 }
 
+export function calculateWordScrambleAccuracy(targetWords, submittedWords) {
+  const target = Array.isArray(targetWords) ? targetWords : [];
+  const submitted = Array.isArray(submittedWords) ? submittedWords : [];
+  const M = target.length;
+  const K = submitted.length;
+
+  if (M === 0) {
+    return { scoreRatio: 1, matchedWords: 0, totalWords: 0, percent: 100 };
+  }
+  if (K === 0) {
+    return { scoreRatio: 0, matchedWords: 0, totalWords: M, percent: 0 };
+  }
+
+  const T = target.map((w) => String(w || '').toLowerCase());
+  const S = submitted.map((w) => String(w || '').toLowerCase());
+  const isExact = M === K && T.every((w, i) => w === S[i]);
+  if (isExact) {
+    return { scoreRatio: 1, matchedWords: M, totalWords: M, percent: 100 };
+  }
+
+  // LCS length counts words matched in the right relative order without collapsing to 0 on a single omission
+  const dp = Array.from({ length: M + 1 }, () => new Int16Array(K + 1));
+  for (let i = 1; i <= M; i++) {
+    for (let j = 1; j <= K; j++) {
+      if (T[i - 1] === S[j - 1]) {
+        dp[i][j] = dp[i - 1][j - 1] + 1;
+      } else {
+        dp[i][j] = dp[i - 1][j] >= dp[i][j - 1] ? dp[i - 1][j] : dp[i][j - 1];
+      }
+    }
+  }
+
+  const lcsMatched = dp[M][K];
+  const denominator = Math.max(M, K);
+  const rawRatio = denominator > 0 ? lcsMatched / denominator : 0;
+  // An incorrect answer should never round up to 100%
+  const scoreRatio = Math.min(0.99, Math.max(0, rawRatio));
+  const percent = Math.min(99, Math.round(scoreRatio * 100));
+
+  return {
+    scoreRatio,
+    matchedWords: lcsMatched,
+    totalWords: denominator,
+    percent
+  };
+}
+
 /**
  * Exact full-verse grading and LCS-based error analysis for first-letter recitation.
  * Requires ALL words' first letters to match in exact order (never partial prefix).
@@ -489,6 +536,10 @@ export function analyzeRecitationError(recitationWords, rawInput) {
       isExactMatch: true,
       matchedWordIndices: Array.from({ length: N }, (_, i) => i),
       missedWordIndices: [],
+      scoreRatio: 1,
+      matchedWords: N,
+      totalWords: N,
+      percent: 100,
       errors: []
     };
   }
@@ -574,10 +625,19 @@ export function analyzeRecitationError(recitationWords, rawInput) {
     errors.push(`Missed / wrong word${missedWords.length > 1 ? 's' : ''}: ${formatWordList(missedWords, 5)}`);
   }
 
+  const denominator = Math.max(N, K, 1);
+  const rawRatio = matchedWordIndices.length / denominator;
+  const scoreRatio = Math.min(0.99, Math.max(0, rawRatio));
+  const percent = Math.min(99, Math.round(scoreRatio * 100));
+
   return {
     isExactMatch: false,
     matchedWordIndices,
     missedWordIndices,
+    scoreRatio,
+    matchedWords: matchedWordIndices.length,
+    totalWords: denominator,
+    percent,
     errors
   };
 }

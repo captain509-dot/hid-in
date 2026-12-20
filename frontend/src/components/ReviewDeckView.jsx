@@ -56,6 +56,7 @@ export default function ReviewDeckView({ user, onStartReview, onOpenAuth }) {
     const mockLesson = {
       id: 'review-session',
       title: 'Weak Verses Practice Session',
+      isReviewLesson: true,
       verses: weakVerses.slice(0, 4)
     };
     onStartReview(mockLesson);
@@ -73,7 +74,7 @@ export default function ReviewDeckView({ user, onStartReview, onOpenAuth }) {
         </div>
         <h2 className="text-xl font-display font-bold">Weak Verses &amp; Spaced Review</h2>
         <p className="text-xs text-parchment-200 mt-1">
-          Whenever you miss a verse in study, it is saved here so you can sharpen it without losing progress.
+          Whenever you miss a verse in study, it is saved here so you can sharpen it without losing progress. Review sessions also count toward your daily 3-lesson &amp; 10-minute XP bonuses!
         </p>
       </div>
 

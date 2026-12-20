@@ -12,10 +12,18 @@ import {
   Zap,
   ChevronRight,
   ScrollText,
-  RefreshCw
+  RefreshCw,
+  Clock
 } from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
+import {
+  DAILY_STUDY_GOAL_SECONDS,
+  DAILY_STUDY_GOAL_BONUS_XP,
+  DAILY_LESSON_MILESTONE_STEP,
+  DAILY_THREE_LESSON_BONUS_XP,
+  formatStudyTime
+} from '../utils/rewards';
 
 export default function JourneyView({ onStartLesson, user, onOpenReview, curriculumVersion }) {
   const [curriculum, setCurriculum] = useState([]);
@@ -84,7 +92,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
     if (!unit?.lessons || unit.lessons.length === 0) return false;
     const rev = unit.lessons.find(l => l.isUnitReview);
     if (rev) {
-      return !!(rev.isCompleted && (rev.score == null || rev.score >= 80));
+      return !!(rev.isCompleted && (rev.passedByAttempts || rev.score == null || rev.score >= 80));
     }
     return unit.lessons.every(l => l.isCompleted);
   }
@@ -164,7 +172,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
       {
         id: `chapter-recap-${journeyId}-ch${unit.chapter}-3`,
         title: `${chapterLabel}: Full Chapter Mastery`,
-        subtitle: 'Entire-verse assembly, sequence & recitation across the chapter',
+        subtitle: 'Mixed phrase, half-verse, full-verse & sequence drills across the chapter',
         chapterRecapMode: 'mastery',
         isChapterRecap: true,
         isOptional: true,
@@ -251,7 +259,9 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
     let finalStage = null;
     if (reviewLesson) {
       const allRegularDone = stages.length > 0 && stages.every(s => s.isCompleted);
-      const isPassed = reviewLesson.isCompleted && (reviewLesson.score == null || reviewLesson.score >= 80);
+      const isPassed =
+        reviewLesson.isCompleted &&
+        (reviewLesson.passedByAttempts || reviewLesson.score == null || reviewLesson.score >= 80);
       const isLocked = !isUnitUnlocked || !allRegularDone;
       const isActive = isUnitUnlocked && allRegularDone && !isPassed;
       const finalLesson = enrichLessonContext({ ...reviewLesson, isSectionFinal: true }, unit, uIdx);
@@ -264,6 +274,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
         lessons: [finalLesson],
         nextLesson: finalLesson,
         score: reviewLesson.score,
+        passedByAttempts: !!reviewLesson.passedByAttempts,
         isExamCircle: true,
         isCompleted: isPassed,
         isActive,
@@ -282,7 +293,10 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
   const overallDone = allLessonsFlat.filter(l => l.isCompleted).length;
   const overallTotal = Math.max(1, allLessonsFlat.length);
   const overallPercent = Math.round((overallDone / overallTotal) * 100);
-  const isFirstLessonTodayAvailable = api.getLessonsCompletedToday() === 0;
+  const lessonsCompletedToday = api.getLessonsCompletedToday();
+  const isFirstLessonTodayAvailable = lessonsCompletedToday === 0;
+  const dailyStudy = api.getDailyStudyStatus();
+  const lessonsIntoTriple = lessonsCompletedToday % DAILY_LESSON_MILESTONE_STEP;
 
   return (
     <div className="space-y-5 pt-2 pb-24">
@@ -331,10 +345,22 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
             <div className="flex items-center justify-between pt-1 text-[11px] text-brass-200 font-semibold">
               <span className="flex items-center gap-1.5">
                 <Coins className="w-3.5 h-3.5 text-brass-400" />
-                First lesson today earns +5 Coins (+15 on a Section Final)
+                First lesson today earns +10 Coins (+30 on a Section Final)
               </span>
             </div>
           )}
+          <div className="flex items-center justify-between gap-2 pt-1 text-[10px] text-sanctuary-100/90 font-semibold flex-wrap">
+            <span className="inline-flex items-center gap-1">
+              <Clock className="w-3 h-3 text-brass-300" />
+              Today: {dailyStudy.secondsToday >= DAILY_STUDY_GOAL_SECONDS
+                ? `10m Goal Reached (+${DAILY_STUDY_GOAL_BONUS_XP} XP ✓)`
+                : `${formatStudyTime(dailyStudy.secondsToday)} / 10m (+${DAILY_STUDY_GOAL_BONUS_XP} XP)`}
+            </span>
+            <span className="inline-flex items-center gap-1 text-brass-200">
+              <Zap className="w-3 h-3 fill-current" />
+              {lessonsCompletedToday} Done ({lessonsIntoTriple}/{DAILY_LESSON_MILESTONE_STEP} for +{DAILY_THREE_LESSON_BONUS_XP} XP)
+            </span>
+          </div>
         </div>
       </div>
 
@@ -345,7 +371,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
           const prevReview = prevUnit?.lessons?.find(l => l.isUnitReview);
           const isUnitUnlocked = uIdx === 0 || (
             prevReview
-              ? (prevReview.isCompleted && (prevReview.score == null || prevReview.score >= 80))
+              ? (prevReview.isCompleted && (prevReview.passedByAttempts || prevReview.score == null || prevReview.score >= 80))
               : (prevUnit?.lessons?.every(l => l.isCompleted) ?? false)
           );
 
@@ -492,7 +518,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
                   );
                 })}
 
-                {/* Golden Section Final Capstone Card (10 Coins — or 15 if 1st lesson today + 2x XP) */}
+                {/* Golden Section Final Capstone Card (20 Coins — or 30 if 1st lesson today + 2x XP) */}
                 {finalStage && (
                   <button
                     type="button"
@@ -535,7 +561,7 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
                         <div className="flex items-center gap-2 mt-1 flex-wrap">
                           <span className="inline-flex items-center gap-1 text-[10px] font-black text-brass-700 bg-brass-100/90 border border-brass-300 px-1.5 py-0.5 rounded-md">
                             <Coins className="w-3 h-3" />
-                            {isFirstLessonTodayAvailable ? '+15 Coins (1st today)' : '+10 Coins'}
+                            {isFirstLessonTodayAvailable ? '+30 Coins (1st today)' : '+20 Coins'}
                           </span>
                           <span className="inline-flex items-center gap-1 text-[10px] font-black text-sanctuary-800 bg-sanctuary-100 border border-sanctuary-200 px-1.5 py-0.5 rounded-md">
                             <Zap className="w-3 h-3 fill-current" /> 2× XP

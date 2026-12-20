@@ -1,9 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, ArrowRight, Check, AlertCircle, Sparkles, RefreshCw, Trophy, Flame, Coins, BookOpen, Play } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { sound } from '../utils/sound';
 import { api } from '../api';
-import { calculateLessonRewards } from '../utils/rewards';
+import {
+  calculateLessonRewards,
+  UNIT_EXAM_PASS_SCORE,
+  UNIT_EXAM_MAX_FAIL_ATTEMPTS,
+  DUEL_REWARDS,
+  DAILY_STUDY_GOAL_BONUS_XP
+} from '../utils/rewards';
 import LessonRewardScreen from './LessonRewardScreen';
 import {
   shuffleArray,
@@ -14,6 +20,7 @@ import {
   buildWordBankTiles,
   analyzeWordScrambleError,
   analyzeRecitationError,
+  calculateWordScrambleAccuracy,
   MIN_FREEZE_RUN
 } from '../utils/wordFreeze';
 
@@ -25,6 +32,32 @@ const CHUNK_MODE_LABELS = {
   second_half: 'Second Half',
   full: 'Entire Verse'
 };
+
+const LESS_THAN_HALF_MODES = ['first_third', 'second_third', 'last_third'];
+const HALF_VERSE_MODES = ['first_half', 'second_half'];
+
+function pickLessThanHalfMode() {
+  return LESS_THAN_HALF_MODES[Math.floor(Math.random() * LESS_THAN_HALF_MODES.length)];
+}
+
+function pickHalfVerseMode() {
+  return HALF_VERSE_MODES[Math.floor(Math.random() * HALF_VERSE_MODES.length)];
+}
+
+// Weighted recap chunk picker (for lessons NOT already doing full verses):
+// ~60% half of the verse, ~25% less than half (1/3), ~15% full verse
+function pickRecapChunkMode() {
+  const r = Math.random();
+  if (r < 0.60) return pickHalfVerseMode();
+  if (r < 0.85) return pickLessThanHalfMode();
+  return 'full';
+}
+
+// Partial-only recap chunk picker (used when a lesson ALREADY has full-verse drills):
+// Never full verse — ~70% half of the verse, ~30% less than half (1/3)
+function pickPartialRecapChunkMode() {
+  return Math.random() < 0.70 ? pickHalfVerseMode() : pickLessThanHalfMode();
+}
 
 export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClose, customVerses = null }) {
   const [stage, setStage] = useState('preview'); // 'preview' | 'quiz' | 'completed'
@@ -54,10 +87,102 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   const [resultsLog, setResultsLog] = useState([]);
   const [startTime, setStartTime] = useState(null);
   const [finalElapsedSec, setFinalElapsedSec] = useState(null);
+  const [finalAccuracy, setFinalAccuracy] = useState(null);
   const [finalDuelStats, setFinalDuelStats] = useState(null);
   const [completedStreak, setCompletedStreak] = useState(null);
   const [dailyCompletionSummary, setDailyCompletionSummary] = useState(null);
+  const [dailyStudySecondsToday, setDailyStudySecondsToday] = useState(0);
   const [rewardData, setRewardData] = useState(null);
+  const [unitExamFailedAttempts, setUnitExamFailedAttempts] = useState(0);
+
+  // Active screen-on stopwatch: only counts time while the app is open and screen is on
+  const activeLessonMsRef = useRef(0);
+  const activeQuizMsRef = useRef(0);
+  const lastTickMsRef = useRef(Date.now());
+  const isScreenActiveRef = useRef(
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
+
+  useEffect(() => {
+    if (stage === 'completed') return;
+
+    isScreenActiveRef.current =
+      typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+    lastTickMsRef.current = Date.now();
+
+    const flushActiveDelta = () => {
+      const now = Date.now();
+      const delta = now - lastTickMsRef.current;
+      lastTickMsRef.current = now;
+      // Ignore sleep/screen-off gaps (> 5s between ticks means the device slept or backgrounded)
+      if (isScreenActiveRef.current && delta > 0 && delta <= 5000) {
+        activeLessonMsRef.current += delta;
+        if (stageRef.current === 'quiz') {
+          activeQuizMsRef.current += delta;
+        }
+      }
+    };
+
+    const pauseTracking = () => {
+      flushActiveDelta();
+      isScreenActiveRef.current = false;
+    };
+
+    const resumeTracking = () => {
+      isScreenActiveRef.current =
+        typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+      lastTickMsRef.current = Date.now();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        pauseTracking();
+      } else {
+        resumeTracking();
+      }
+    };
+
+    const tickId = setInterval(flushActiveDelta, 1000);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('pause', pauseTracking);
+    document.addEventListener('resume', resumeTracking);
+    window.addEventListener('pagehide', pauseTracking);
+    window.addEventListener('pageshow', resumeTracking);
+
+    let capListenerHandle = null;
+    try {
+      const capApp = window?.Capacitor?.Plugins?.App;
+      if (capApp && typeof capApp.addListener === 'function') {
+        capListenerHandle = capApp.addListener('appStateChange', ({ isActive }) => {
+          if (isActive) {
+            isScreenActiveRef.current = true;
+            lastTickMsRef.current = Date.now();
+          } else {
+            pauseTracking();
+          }
+        });
+      }
+    } catch {}
+
+    return () => {
+      flushActiveDelta();
+      clearInterval(tickId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('pause', pauseTracking);
+      document.removeEventListener('resume', resumeTracking);
+      window.removeEventListener('pagehide', pauseTracking);
+      window.removeEventListener('pageshow', resumeTracking);
+      try {
+        if (capListenerHandle && typeof capListenerHandle.remove === 'function') {
+          capListenerHandle.remove();
+        } else if (capListenerHandle && typeof capListenerHandle.then === 'function') {
+          capListenerHandle.then(h => h?.remove?.()).catch(() => {});
+        }
+      } catch {}
+    };
+  }, [stage]);
 
   const rawVerses = customVerses || (lesson ? lesson.verses : []);
   const chapterVerses = lesson?.chapterVerses || rawVerses;
@@ -469,6 +594,20 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         makeWordScramble(v(0), 'first_half'),
         makeWordScramble(v(1), 'second_half')
       ];
+    } else if (lesson?.id === 'review-session') {
+      // WEAK VERSES REVIEW SESSION: Mostly half-verse, some less-than-half, at most 1 full verse
+      const firstChunk = pickRecapChunkMode();
+      const secondChunk = firstChunk === 'full' ? pickPartialRecapChunkMode() : pickRecapChunkMode();
+      drillList = [
+        makeRefMatch(v(0), pool, true),
+        makeWordScramble(v(0), firstChunk, true),
+        makePhraseComplete(v(1), pool, pickHalfVerseMode(), true),
+        makeWordScramble(v(1), secondChunk, true),
+        makeFillBlank(v(0), 'middle', true),
+        n >= 3 ? makeWordScramble(v(2), pickLessThanHalfMode(), true) : makeReverseRef(v(1), pool, true),
+        n >= 4 ? makeWordScramble(v(3), pickHalfVerseMode(), true) : makeWordScramble(v(0), pickHalfVerseMode(), true),
+        consecutive ? makeVerseOrder(verses, true) : makeRefMatch(v(n - 1), pool, true)
+      ];
     } else if (isChapterRecap) {
       // OPTIONAL CHAPTER RECAP LESSONS (unlocked after completing a chapter; never blocks next chapter)
       const orderedChapter = sortVersesByOrder(verses);
@@ -487,39 +626,40 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           makeRefMatch(sv(0), pool, true),
           makeVerseOrder(seqSlice1, true),
           makeReverseRef(sv(1), pool, true),
-          makeRefMatch(sv(2), pool, true),
+          makeWordScramble(sv(2), pickLessThanHalfMode(), true),
           makeFillBlank(sv(3), 'middle', true),
           makeVerseOrder(seqSlice2, true),
-          makeReverseRef(sv(4), pool, true),
+          makeWordScramble(sv(4), pickHalfVerseMode(), true),
           makeRefMatch(sv(5), pool, true)
         ];
       } else if (recapMode === 'phrases') {
         drillList = [
           makeFillBlank(sv(0), 'start', true),
-          makePhraseComplete(sv(1), pool, 'first_half', true),
-          makeWordScramble(sv(2), 'first_half', true),
+          makeWordScramble(sv(1), pickLessThanHalfMode(), true),
+          makePhraseComplete(sv(2), pool, 'first_half', true),
+          makeWordScramble(sv(3), 'first_half', true),
           makeVerseOrder(seqSlice1, true),
-          makePhraseComplete(sv(3), pool, 'second_half', true),
-          makeWordScramble(sv(4), 'second_half', true),
-          makeFillBlank(sv(5), 'end', true),
+          makePhraseComplete(sv(4), pool, 'second_half', true),
+          makeWordScramble(sv(5), 'second_half', true),
           makeRefMatch(sv(6), pool, true)
         ];
       } else {
-        // 'mastery': Full Chapter Mastery Challenge
+        // 'mastery': Balanced Chapter Mastery Recap (mostly half-verse, some < half, 1 full verse; no first-letter typing)
         drillList = [
           makeVerseOrder(seqSlice1, true),
-          makeWordScramble(sv(0), 'full', true),
+          makeWordScramble(sv(0), 'first_half', true),
           makeRefMatch(sv(1), pool, true),
-          makeWordScramble(sv(2), 'full', true),
+          makeWordScramble(sv(2), pickLessThanHalfMode(), true),
+          makeWordScramble(sv(3), 'second_half', true),
           makeVerseOrder(seqSlice2, true),
-          makeRecitation(sv(3), true),
-          makeRecitation(sv(4), true),
+          makeWordScramble(sv(4), 'full', true),
           makeReverseRef(sv(5), pool, true)
         ];
       }
     } else if (isExam) {
-      // LESSON 8: UNIT GATEKEEPER EXAM (Entire verses + previous-verse recap, 80% to pass)
+      // LESSON 8: UNIT GATEKEEPER EXAM (2-3 full verses from this section max, NO full-verse recaps, 80% to pass)
       const recapV = pickRecapVerse(0);
+      const recapV2 = pickRecapVerse(1);
       const recapSeq = prevList.length > 0 ? buildRecapSequence(prevList, verses) : null;
       drillList = [
         makeRefMatch(v(0), pool),
@@ -527,9 +667,9 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         makeWordScramble(v(1), 'full'),
         recapSeq || (consecutive ? makeVerseOrder(verses) : makeReverseRef(v(1), pool)),
         n >= 3 ? makeWordScramble(v(2), 'full') : makeFillBlank(v(0), 'middle'),
-        recapV ? makeRefMatch(recapV, pool, true) : (n >= 4 ? makeWordScramble(v(3), 'full') : makePhraseComplete(v(1), pool, 'second_half')),
-        makeRecitation(v(0)),
-        makeRecitation(v(n >= 2 ? 1 : 0))
+        recapV ? makeWordScramble(recapV, pickPartialRecapChunkMode(), true) : (n >= 4 ? makeWordScramble(v(3), pickHalfVerseMode()) : makePhraseComplete(v(1), pool, 'second_half')),
+        makePhraseComplete(v(0), pool, 'second_half'),
+        recapV2 ? makeRefMatch(recapV2, pool, true) : makeReverseRef(v(n >= 2 ? 1 : 0), pool)
       ];
     } else {
       // REGULAR LESSONS 1-7: Progressive drills + built-in Recap of previously learned verses & sequence
@@ -548,7 +688,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             n >= 4 ? makeWordScramble(v(3), 'first_third') : makeRefMatch(v(1), pool),
             // Built-in recap of previous verses in this chapter/track
             recapV1 ? makeRefMatch(recapV1, pool, true) : makeRefMatch(v(0), pool),
-            recapSeq || (recapV2 ? makeFillBlank(recapV2, 'middle', true) : (consecutive ? makeVerseOrder(verses) : null))
+            recapSeq || (recapV2 ? makeWordScramble(recapV2, pickRecapChunkMode(), true) : (consecutive ? makeVerseOrder(verses) : null))
           ];
           break;
 
@@ -561,7 +701,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             n >= 3 ? makeWordScramble(v(2), 'second_third') : makeFillBlank(v(0), 'middle'),
             n >= 4 ? makeWordScramble(v(3), 'second_third') : makeReverseRef(v(1), pool),
             // Recap previous verses (or opening-part recap if on first section of chapter)
-            recapV1 ? makePhraseComplete(recapV1, pool, 'second_half', true) : makeWordScramble(v(0), 'first_third', true),
+            recapV1 ? makePhraseComplete(recapV1, pool, pickHalfVerseMode(), true) : makeWordScramble(v(0), 'first_third', true),
             recapSeq || (consecutive ? makeVerseOrder(verses, true) : makeFillBlank(v(1), 'start', true))
           ];
           break;
@@ -574,7 +714,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             makeFillBlank(v(0), 'end'),
             n >= 3 ? makeWordScramble(v(2), 'last_third') : makePhraseComplete(v(1), pool, 'last_third'),
             n >= 4 ? makeWordScramble(v(3), 'last_third') : makeRefMatch(v(1), pool),
-            recapV1 ? makeReverseRef(recapV1, pool, true) : makeWordScramble(v(1), 'second_third', true),
+            recapV1 ? makeWordScramble(recapV1, pickRecapChunkMode(), true) : makeWordScramble(v(1), 'second_third', true),
             recapSeq || (consecutive ? makeVerseOrder(verses, true) : makeRefMatch(v(0), pool, true))
           ];
           break;
@@ -587,7 +727,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             makePhraseComplete(v(0), pool, 'first_half'),
             n >= 3 ? makeWordScramble(v(2), 'first_half') : makeReverseRef(v(0), pool),
             n >= 4 ? makeWordScramble(v(3), 'first_half') : makeRefMatch(v(1), pool),
-            recapV1 ? makeWordScramble(recapV1, 'first_half', true) : makePhraseComplete(v(n - 1), pool, 'first_half'),
+            recapV1 ? makeWordScramble(recapV1, pickRecapChunkMode(), true) : makePhraseComplete(v(n - 1), pool, 'first_half'),
             recapSeq || (consecutive ? makeVerseOrder(verses, true) : null)
           ];
           break;
@@ -601,7 +741,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             n >= 3 ? makeWordScramble(v(2), 'second_half') : makeFillBlank(v(0), 'end'),
             n >= 4 ? makeWordScramble(v(3), 'second_half') : makeReverseRef(v(1), pool),
             recapV1 ? makeRefMatch(recapV1, pool, true) : makeFillBlank(v(n - 1), 'end'),
-            recapV2 ? makeFillBlank(recapV2, 'middle', true) : null
+            recapV2 ? makeWordScramble(recapV2, pickRecapChunkMode(), true) : null
           ];
           break;
 
@@ -613,28 +753,47 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             n >= 3 ? makeWordScramble(v(2), 'first_half') : makeWordScramble(v(0), 'second_half'),
             n >= 4 ? makeWordScramble(v(3), 'second_half') : makeWordScramble(v(1), 'first_half'),
             recapSeq || (consecutive ? makeVerseOrder(verses) : makeReverseRef(v(n - 1), pool)),
-            recapV1 ? makeWordScramble(recapV1, 'second_half', true) : (n >= 3 ? makeWordScramble(v(2), 'second_half') : makeRefMatch(v(0), pool)),
+            recapV1 ? makeWordScramble(recapV1, pickRecapChunkMode(), true) : (n >= 3 ? makeWordScramble(v(2), 'second_half') : makeRefMatch(v(0), pool)),
             recapV2 ? makeReverseRef(recapV2, pool, true) : null
           ];
           break;
 
         case 7:
         default:
+          // LESSON 7: FULL VERSE ASSEMBLY (2-3 full verses from this section max, NO full-verse recaps)
           drillList = [
             makeWordScramble(v(0), 'full'),
             makeWordScramble(v(1), 'full'),
             recapSeq || (consecutive ? makeVerseOrder(verses) : makeRefMatch(v(0), pool)),
-            n >= 3 ? makeWordScramble(v(2), 'full') : makeRecitation(v(0)),
-            n >= 4 ? makeWordScramble(v(3), 'full') : makeRecitation(v(1)),
-            recapV1 ? makeRefMatch(recapV1, pool, true) : makeRecitation(v(0)),
-            recapV2 ? makePhraseComplete(recapV2, pool, 'second_half', true) : null,
-            makeRecitation(v(n - 1))
+            n >= 3 ? makeWordScramble(v(2), 'full') : makePhraseComplete(v(0), pool, 'second_half'),
+            n >= 4 ? makeWordScramble(v(3), pickHalfVerseMode()) : makeReverseRef(v(1), pool),
+            recapV1 ? makeWordScramble(recapV1, pickPartialRecapChunkMode(), true) : makeRefMatch(v(0), pool),
+            recapV2 ? makePhraseComplete(recapV2, pool, pickHalfVerseMode(), true) : makeFillBlank(v(n - 1), 'middle'),
+            makeRefMatch(v(n - 1), pool)
           ];
           break;
       }
     }
 
-    const validQuestions = drillList.filter(Boolean).slice(0, 9);
+    const rawValid = drillList.filter(Boolean).slice(0, 9);
+    // Final guard: if this lesson already has non-recap full-verse drills, never allow a full-verse recap;
+    // and cap total full-verse drills at 3 (same-section only) or 2 (otherwise).
+    const hasSectionFullVerse = rawValid.some(
+      q => q.type === 'word_scramble' && q.chunkMode === 'full' && !q.isRecap
+    );
+    let fullCount = 0;
+    const validQuestions = rawValid.map(q => {
+      if (q.type !== 'word_scramble' || q.chunkMode !== 'full') return q;
+      if (q.isRecap && hasSectionFullVerse) {
+        return makeWordScramble(q.verse, pickPartialRecapChunkMode(), true);
+      }
+      const maxFull = hasSectionFullVerse ? 3 : 2;
+      if (fullCount >= maxFull) {
+        return makeWordScramble(q.verse, pickPartialRecapChunkMode(), !!q.isRecap);
+      }
+      fullCount += 1;
+      return q;
+    });
     setBaseQuestions(validQuestions);
     setQuestions(validQuestions);
     setCurrentIndex(0);
@@ -705,6 +864,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     if (isAnswerChecked) return;
     sound.init();
     let correct = false;
+    let scoreRatio = 0;
+    let partialInfo = null;
     let nextQuestionForRetry = {
       ...currentQ,
       retryAttempt: (currentQ.retryAttempt || 0) + 1
@@ -715,6 +876,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
 
     if (currentQ.type === 'reference_match') {
       correct = selectedAnswer === currentQ.correctAnswer;
+      scoreRatio = correct ? 1 : 0;
       if (!correct) {
         nextErrorDetails = {
           messages: [`You chose ${selectedAnswer}, but this verse is ${currentQ.correctAnswer}.`]
@@ -722,6 +884,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       }
     } else if (currentQ.type === 'reverse_reference') {
       correct = selectedAnswer === currentQ.correctAnswer;
+      scoreRatio = correct ? 1 : 0;
       if (!correct) {
         nextErrorDetails = {
           messages: [`The passage you picked belongs to a different verse—not ${currentQ.verse?.reference || 'this reference'}.`]
@@ -729,6 +892,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       }
     } else if (currentQ.type === 'fill_blank') {
       correct = selectedAnswer === currentQ.correctAnswer;
+      scoreRatio = correct ? 1 : 0;
       if (!correct) {
         nextErrorDetails = {
           messages: [`You chose "${selectedAnswer}" — the missing word is "${currentQ.correctAnswer}".`]
@@ -736,6 +900,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       }
     } else if (currentQ.type === 'clause_complete') {
       correct = selectedAnswer === currentQ.correctAnswer;
+      scoreRatio = correct ? 1 : 0;
       if (!correct) {
         const partName = (CHUNK_MODE_LABELS[currentQ.chunkMode] || 'phrase').toLowerCase();
         nextErrorDetails = {
@@ -745,6 +910,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     } else if (currentQ.type === 'word_scramble') {
       // Assemble full submitted word list combining locked phrases + user selections in order
       const submittedWords = [];
+      const userPlacedWords = [];
       const placedTilePositions = [];
       const usingIndividualSlots = (currentQ.frozenIndices?.length || 0) > 0;
       for (const seg of scrambleSegments) {
@@ -756,6 +922,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             if (t) {
               placedTilePositions.push({ tileId: t.id, subIdx: submittedWords.length });
               submittedWords.push(t.word);
+              userPlacedWords.push(t.word);
             }
           }
         } else {
@@ -763,6 +930,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           for (const t of placed) {
             placedTilePositions.push({ tileId: t.id, subIdx: submittedWords.length });
             submittedWords.push(t.word);
+            userPlacedWords.push(t.word);
           }
         }
       }
@@ -771,7 +939,30 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       const freezeResult = computeFrozenIndices(currentQ.cleanWords, submittedWords, prevFrozen, MIN_FREEZE_RUN);
       correct = freezeResult.isExactMatch;
 
-      if (!correct) {
+      if (correct) {
+        scoreRatio = 1;
+        partialInfo = {
+          percent: 100,
+          matched: currentQ.cleanWords.length,
+          total: currentQ.cleanWords.length,
+          unit: 'words'
+        };
+      } else {
+        // Calculate partial credit based on how many words the user got right in order
+        const prevFrozenSet = new Set(prevFrozen);
+        const evalTargetWords = prevFrozen.length > 0
+          ? currentQ.cleanWords.filter((_, idx) => !prevFrozenSet.has(idx))
+          : currentQ.cleanWords;
+        const evalSubmittedWords = prevFrozen.length > 0 ? userPlacedWords : submittedWords;
+        const acc = calculateWordScrambleAccuracy(evalTargetWords, evalSubmittedWords);
+        scoreRatio = acc.scoreRatio;
+        partialInfo = {
+          percent: acc.percent,
+          matched: acc.matchedWords,
+          total: acc.totalWords,
+          unit: 'words'
+        };
+
         const matchedSubSet = new Set(freezeResult.matchedSubmittedIndices || []);
         nextWrongTileIds = placedTilePositions
           .filter((p) => !matchedSubSet.has(p.subIdx))
@@ -790,7 +981,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           freezeResult.matchedSubmittedIndices
         );
         nextErrorDetails = {
-          messages: analysis.errors
+          messages: analysis.errors,
+          partialInfo
         };
 
         if (mode !== 'duel') {
@@ -805,7 +997,17 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       const selectedRefs = orderSelected.map(s => s.reference);
       const targetRefs = currentQ.correctSequence;
       correct = selectedRefs.length === targetRefs.length && selectedRefs.every((ref, i) => ref === targetRefs[i]);
-      if (!correct) {
+      const exactPosMatches = targetRefs.filter((ref, i) => selectedRefs[i] === ref).length;
+      if (correct) {
+        scoreRatio = 1;
+      } else {
+        scoreRatio = Math.min(0.99, exactPosMatches / Math.max(1, targetRefs.length));
+        partialInfo = {
+          percent: Math.min(99, Math.round(scoreRatio * 100)),
+          matched: exactPosMatches,
+          total: targetRefs.length,
+          unit: 'verses'
+        };
         const mismatches = [];
         for (let i = 0; i < targetRefs.length; i++) {
           if (selectedRefs[i] !== targetRefs[i]) {
@@ -813,7 +1015,8 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           }
         }
         nextErrorDetails = {
-          messages: mismatches.slice(0, 3)
+          messages: mismatches.slice(0, 3),
+          partialInfo
         };
       }
     } else if (currentQ.type === 'full_recitation') {
@@ -825,10 +1028,18 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
 
       const recAnalysis = analyzeRecitationError(recitationWords, firstLetterInput);
       correct = recAnalysis.isExactMatch;
+      scoreRatio = typeof recAnalysis.scoreRatio === 'number' ? recAnalysis.scoreRatio : (correct ? 1 : 0);
       if (!correct) {
+        partialInfo = {
+          percent: recAnalysis.percent ?? Math.min(99, Math.round(scoreRatio * 100)),
+          matched: recAnalysis.matchedWords ?? recAnalysis.matchedWordIndices?.length ?? 0,
+          total: recAnalysis.totalWords ?? recitationWords.length,
+          unit: 'words'
+        };
         nextErrorDetails = {
           messages: recAnalysis.errors,
-          recitationMatchedIndices: recAnalysis.matchedWordIndices
+          recitationMatchedIndices: recAnalysis.matchedWordIndices,
+          partialInfo
         };
       }
     }
@@ -841,7 +1052,12 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
 
     setResultsLog(prev => [
       ...prev,
-      { verseId: currentQ.verse ? currentQ.verse.id : (currentQ.verses?.[0]?.id || 'order-drill'), isCorrect: correct }
+      {
+        verseId: currentQ.verse ? currentQ.verse.id : (currentQ.verses?.[0]?.id || 'order-drill'),
+        isCorrect: correct,
+        scoreRatio,
+        isRetry: (currentQ.retryAttempt || 0) > 0
+      }
     ]);
 
     // If incorrect: No penalty in lesson mode, loop back to end of session to fix mistakes!
@@ -861,6 +1077,17 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     }
   };
 
+  const computeLessonAccuracy = (logEntries) => {
+    if (!Array.isArray(logEntries) || logEntries.length === 0) return 100;
+    const firstAttempts = logEntries.filter(r => !r.isRetry);
+    const evaluated = firstAttempts.length > 0 ? firstAttempts : logEntries;
+    const sum = evaluated.reduce(
+      (acc, r) => acc + (typeof r.scoreRatio === 'number' ? r.scoreRatio : (r.isCorrect ? 1 : 0)),
+      0
+    );
+    return Math.max(0, Math.min(100, Math.round((sum / evaluated.length) * 100)));
+  };
+
   const handleNext = async () => {
     sound.tap();
     if (currentIndex + 1 < questions.length) {
@@ -868,21 +1095,36 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       setCurrentIndex(nextIdx);
       resetQuestionState(questions[nextIdx]);
     } else {
-      const elapsed = startTime ? Math.max(1, Math.round((Date.now() - startTime) / 1000)) : 25;
+      // Flush any remaining active screen-on delta before finalizing
+      const now = Date.now();
+      const trailingDelta = now - lastTickMsRef.current;
+      if (isScreenActiveRef.current && trailingDelta > 0 && trailingDelta <= 5000) {
+        activeLessonMsRef.current += trailingDelta;
+        if (stageRef.current === 'quiz') {
+          activeQuizMsRef.current += trailingDelta;
+        }
+      }
+      lastTickMsRef.current = now;
+
+      const activeMs = mode === 'duel' ? activeQuizMsRef.current : activeLessonMsRef.current;
+      const elapsed = Math.max(1, Math.round(activeMs / 1000));
       setFinalElapsedSec(elapsed);
 
-      const totalAttempted = Math.max(1, resultsLog.length);
-      const correctCount = resultsLog.filter(r => r.isCorrect).length;
-      const accuracy = Math.round((correctCount / totalAttempted) * 100);
-      const isPassed = !lesson?.isUnitReview || accuracy >= 80;
+      const accuracy = computeLessonAccuracy(resultsLog);
+      setFinalAccuracy(accuracy);
+      const correctCount = resultsLog.filter(r => r.isCorrect && !r.isRetry).length;
+      const isUnitExam = !!lesson?.isUnitReview;
+      const isPassed = !isUnitExam || accuracy >= UNIT_EXAM_PASS_SCORE;
 
       if (mode === 'duel') {
         const totalQ = questions.length;
+        const previewMilestones = api.previewDailyMilestones(elapsed, { includeLesson: false });
         const duelStats = {
           accuracy,
           timeSeconds: elapsed,
           correctCount,
-          totalQuestions: totalQ
+          totalQuestions: totalQ,
+          hitDailyTenMinBonus: previewMilestones.hitDailyTenMinBonus
         };
         setFinalDuelStats(duelStats);
         setStage('completed');
@@ -893,38 +1135,58 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         const updatedUser = api.recordDailyActivity();
         if (updatedUser) setCompletedStreak(updatedUser.streak);
       } else if (lesson) {
-        if (isPassed) {
-          const isFirstLessonOfDay = api.getLessonsCompletedToday() === 0;
-          const wasAlreadyCompleted =
-            !!lesson.isCompleted || api.isLessonAlreadyCompleted(lesson.id);
-          const isSectionFinal = !!(lesson.isUnitReview || lesson.isSectionFinal);
-          const currUser = api.getUser();
-          const xpBefore = currUser?.xp ?? 0;
-          const coinsBefore = currUser ? (currUser.coins ?? currUser.gems ?? 0) : 0;
+        let nextFailCount = 0;
+        if (isUnitExam && !isPassed) {
+          nextFailCount = api.recordUnitExamFailedAttempt(lesson.id);
+          setUnitExamFailedAttempts(nextFailCount);
+        } else if (isUnitExam && isPassed) {
+          api.clearUnitExamFailedAttempts(lesson.id);
+          setUnitExamFailedAttempts(0);
+        }
 
-          const previewReward = calculateLessonRewards({
-            isFirstLessonOfDay,
-            wasAlreadyCompleted,
-            elapsedSeconds: elapsed,
-            accuracy,
-            isUnitCompletion: isSectionFinal,
-            isSectionFinal
-          });
-          setRewardData({
-            reward: previewReward,
-            xpBefore,
-            xpAfter: xpBefore + previewReward.totalXp,
-            coinsBefore,
-            coinsAfter: coinsBefore + previewReward.totalCoins
-          });
+        const isReviewLesson = lesson.id === 'review-session' || !!lesson.isReviewLesson;
+        const wasAlreadyCompleted = isReviewLesson
+          ? false
+          : (!!lesson.isCompleted || api.isLessonAlreadyCompleted(lesson.id));
+        const isSectionFinal = !!(lesson.isUnitReview || lesson.isSectionFinal);
+        const currUser = api.getUser();
+        const xpBefore = currUser?.xp ?? 0;
+        const coinsBefore = currUser ? (currUser.coins ?? currUser.gems ?? 0) : 0;
 
-          // Record daily lesson count BEFORE completeLesson updates last_active_date
-          const dailyInfo = api.recordLessonCompletedToday();
-          setDailyCompletionSummary(dailyInfo);
+        // Preview daily milestones BEFORE mutating them
+        const milestones = api.previewDailyMilestones(elapsed, { includeLesson: true });
+        const isFirstLessonOfDay = milestones.isFirstLessonOfDay;
 
-          setStage('completed');
+        const previewReward = calculateLessonRewards({
+          isFirstLessonOfDay,
+          wasAlreadyCompleted,
+          elapsedSeconds: elapsed,
+          accuracy,
+          isUnitCompletion: isSectionFinal,
+          isSectionFinal,
+          isPassed,
+          hitDailyTenMinBonus: milestones.hitDailyTenMinBonus,
+          hitThreeLessonBonus: milestones.hitThreeLessonBonus,
+          lessonsTodayCount: milestones.projectedLessons
+        });
 
-          try {
+        setRewardData({
+          reward: previewReward,
+          xpBefore,
+          xpAfter: xpBefore + previewReward.totalXp,
+          coinsBefore,
+          coinsAfter: coinsBefore + previewReward.totalCoins
+        });
+        setDailyStudySecondsToday(milestones.projectedSeconds);
+
+        // Record daily lesson count ONCE (counts regular lessons, review lessons, and exam attempts)
+        const dailyInfo = api.recordLessonCompletedToday();
+        setDailyCompletionSummary(dailyInfo);
+
+        setStage('completed');
+
+        try {
+          if (isPassed) {
             sound.victory();
             confetti({
               particleCount: isSectionFinal ? 150 : 90,
@@ -932,55 +1194,65 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
               origin: { y: 0.6 },
               colors: ['#D9A441', '#1B4332', '#2D6A4F', '#F4D58D']
             });
-          } catch {}
-
-          try {
-            const completePromise = api.completeLesson(lesson.id, accuracy, resultsLog, {
-              elapsedSeconds: elapsed,
-              isUnitCompletion: isSectionFinal,
-              isSectionFinal,
-              wasAlreadyCompleted,
-              isFirstLessonOfDay
-            });
-            const immediateUser = api.getUser();
-            if (immediateUser) setCompletedStreak(immediateUser.streak);
-            const res = await completePromise;
-            if (res?.user?.streak != null) {
-              setCompletedStreak(res.user.streak);
-            }
-            if (res?.reward) {
-              setRewardData({
-                reward: res.reward,
-                xpBefore: res.xpBefore ?? xpBefore,
-                xpAfter: res.xpAfter ?? (xpBefore + res.reward.totalXp),
-                coinsBefore: res.coinsBefore ?? coinsBefore,
-                coinsAfter: res.coinsAfter ?? (coinsBefore + res.reward.totalCoins)
-              });
-            }
-          } catch (err) {
-            console.error('Error saving lesson score:', err);
-          }
-        } else {
-          setRewardData(null);
-          setStage('completed');
-          try {
+          } else {
             sound.incorrect();
-          } catch {}
-          const updatedUser = api.recordDailyActivity();
-          if (updatedUser) setCompletedStreak(updatedUser.streak);
+          }
+        } catch {}
+
+        // Award XP & Coins whether the user passed OR failed!
+        try {
+          const completePromise = api.completeLesson(lesson.id, accuracy, resultsLog, {
+            elapsedSeconds: elapsed,
+            isUnitCompletion: isSectionFinal,
+            isSectionFinal,
+            passed: isPassed,
+            isReviewLesson,
+            wasAlreadyCompleted,
+            isFirstLessonOfDay,
+            dailyCompletionSummary: dailyInfo
+          });
+          const immediateUser = api.getUser();
+          if (immediateUser) setCompletedStreak(immediateUser.streak);
+          const res = await completePromise;
+          if (res?.user?.streak != null) {
+            setCompletedStreak(res.user.streak);
+          }
+          if (typeof res?.dailyStudySeconds === 'number') {
+            setDailyStudySecondsToday(res.dailyStudySeconds);
+          }
+          if (res?.reward) {
+            setRewardData({
+              reward: res.reward,
+              xpBefore: res.xpBefore ?? xpBefore,
+              xpAfter: res.xpAfter ?? (xpBefore + res.reward.totalXp),
+              coinsBefore: res.coinsBefore ?? coinsBefore,
+              coinsAfter: res.coinsAfter ?? (coinsBefore + res.reward.totalCoins)
+            });
+          }
+        } catch (err) {
+          console.error('Error saving lesson score:', err);
         }
       } else {
-        const isFirstLessonOfDay = api.getLessonsCompletedToday() === 0;
         const currUser = api.getUser();
         const xpBefore = currUser?.xp ?? 0;
         const coinsBefore = currUser ? (currUser.coins ?? currUser.gems ?? 0) : 0;
+        const milestones = api.previewDailyMilestones(elapsed, { includeLesson: true });
+        const studyRes = api.recordDailyStudyTime(elapsed);
+        const dailyInfo = api.recordLessonCompletedToday();
+        setDailyCompletionSummary(dailyInfo);
+        setDailyStudySecondsToday(studyRes.totalSeconds);
+
         const previewReward = calculateLessonRewards({
-          isFirstLessonOfDay,
-          wasAlreadyCompleted: true,
+          isFirstLessonOfDay: milestones.isFirstLessonOfDay,
+          wasAlreadyCompleted: false,
           elapsedSeconds: elapsed,
           accuracy,
           isUnitCompletion: false,
-          isSectionFinal: false
+          isSectionFinal: false,
+          isPassed: true,
+          hitDailyTenMinBonus: studyRes.hitTenMinBonus,
+          hitThreeLessonBonus: dailyInfo.hitThreeLessonBonus,
+          lessonsTodayCount: dailyInfo.lessonsToday
         });
         setRewardData({
           reward: previewReward,
@@ -989,8 +1261,6 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           coinsBefore,
           coinsAfter: coinsBefore + previewReward.totalCoins
         });
-        const dailyInfo = api.recordLessonCompletedToday();
-        setDailyCompletionSummary(dailyInfo);
         setStage('completed');
         try {
           sound.victory();
@@ -1004,6 +1274,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
             xp: xpBefore + previewReward.totalXp,
             coins: nextCoins,
             gems: nextCoins,
+            total_time_seconds: (updatedUser.total_time_seconds || 0) + elapsed,
             coins_updated_at: Date.now(),
             gems_updated_at: Date.now()
           };
@@ -1220,8 +1491,14 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
               </div>
             </div>
 
-            <div className="p-3 bg-sanctuary-50 border border-sanctuary-200 rounded-xl text-[11px] text-sanctuary-900 font-medium max-w-xs">
-              Your accuracy and time have been submitted. Once both players complete their round, the victor wins +25 XP &amp; +5 Coins!
+            <div className="p-3 bg-sanctuary-50 border border-sanctuary-200 rounded-xl text-[11px] text-sanctuary-900 font-medium max-w-xs space-y-1.5">
+              <p className="font-extrabold text-sanctuary-800">
+                +{DUEL_REWARDS.PARTICIPATION_XP} XP &amp; +{DUEL_REWARDS.PARTICIPATION_COINS} Coins earned for competing!
+                {finalDuelStats?.hitDailyTenMinBonus ? ` (+${DAILY_STUDY_GOAL_BONUS_XP} XP 10-Min Daily Bonus!)` : ''}
+              </p>
+              <p>
+                Once both players finish: Winner earns an extra +{DUEL_REWARDS.WINNER_BONUS_XP} XP &amp; +{DUEL_REWARDS.WINNER_BONUS_COINS} Coins, and the runner-up still earns +{DUEL_REWARDS.LOSER_BONUS_XP} XP &amp; +{DUEL_REWARDS.LOSER_BONUS_COINS} Coins for competing!
+              </p>
             </div>
           </div>
 
@@ -1237,12 +1514,12 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       );
     }
 
-    const elapsedSec = finalElapsedSec != null ? finalElapsedSec : (startTime ? Math.max(1, Math.round((Date.now() - startTime) / 1000)) : 30);
-    const correctCount = resultsLog.filter(r => r.isCorrect).length;
-    const totalAttempted = Math.max(1, resultsLog.length);
-    const accuracy = Math.round((correctCount / totalAttempted) * 100);
+    const elapsedSec = finalElapsedSec != null ? finalElapsedSec : 1;
+    const accuracy = finalAccuracy != null ? finalAccuracy : computeLessonAccuracy(resultsLog);
     const streakTotal = completedStreak ?? (api.getUser()?.streak || 1);
-    const isPassed = !lesson?.isUnitReview || accuracy >= 80;
+    const isPassed = !lesson?.isUnitReview || accuracy >= UNIT_EXAM_PASS_SCORE;
+    const canAdvanceAfterAttempts =
+      !!lesson?.isUnitReview && !isPassed && unitExamFailedAttempts >= UNIT_EXAM_MAX_FAIL_ATTEMPTS;
 
     return (
       <LessonRewardScreen
@@ -1252,10 +1529,23 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         accuracy={accuracy}
         streakTotal={streakTotal}
         dailyCompletionSummary={dailyCompletionSummary}
+        dailyStudySecondsToday={dailyStudySecondsToday}
         rewardData={rewardData}
+        unitExamFailedAttempts={unitExamFailedAttempts}
+        canAdvanceAfterAttempts={canAdvanceAfterAttempts}
+        onAdvanceAfterAttempts={async () => {
+          if (lesson?.id) {
+            await api.passUnitExamByAttempts(lesson.id, accuracy);
+          }
+          if (onFinish) onFinish();
+        }}
         onPracticeAgain={() => {
+          activeLessonMsRef.current = 0;
+          activeQuizMsRef.current = 0;
+          lastTickMsRef.current = Date.now();
           setStage('preview');
           setFinalElapsedSec(null);
+          setFinalAccuracy(null);
           setCompletedStreak(null);
           setDailyCompletionSummary(null);
           setRewardData(null);
@@ -1683,14 +1973,23 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       }`}>
         {isAnswerChecked && !isCorrect ? (
           <div className="max-w-md mx-auto flex flex-col gap-3">
-            {/* Duolingo-style Red Incorrect Header */}
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                <X className="w-4 h-4 stroke-[3.5]" />
+            {/* Duolingo-style Red Incorrect / Partial-Credit Header */}
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <X className="w-4 h-4 stroke-[3.5]" />
+                </div>
+                <p className="font-black text-lg text-rose-600 tracking-tight">
+                  {errorDetails?.partialInfo && errorDetails.partialInfo.percent > 0
+                    ? 'Partially Right'
+                    : 'Incorrect'}
+                </p>
               </div>
-              <p className="font-black text-lg text-rose-600 tracking-tight">
-                Incorrect
-              </p>
+              {errorDetails?.partialInfo && errorDetails.partialInfo.percent > 0 && (
+                <span className="px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 font-black text-xs shrink-0">
+                  {errorDetails.partialInfo.percent}% ({errorDetails.partialInfo.matched}/{errorDetails.partialInfo.total} {errorDetails.partialInfo.unit})
+                </span>
+              )}
             </div>
 
             {/* Specific Error Messages + Entire Verse Pulled Up with Generous Blank Space */}

@@ -218,22 +218,26 @@ export default function StreakShopModal({ isOpen, onClose, user, onUserUpdated }
 
           <div className="space-y-1.5 text-[11px] text-ink-800 font-semibold">
             <div className="flex justify-between">
-              <span>Each completed lesson</span>
-              <span className="font-black text-brass-700">+1 Coin</span>
+              <span>Each completed lesson (pass or fail)</span>
+              <span className="font-black text-brass-700">+2 Coins</span>
             </div>
             <div className="flex justify-between">
               <span>First lesson of the day</span>
-              <span className="font-black text-brass-700">+5 Coins</span>
+              <span className="font-black text-brass-700">+10 Coins</span>
             </div>
             <div className="flex justify-between">
               <span>Final lesson in a section</span>
-              <span className="font-black text-brass-700">+10 Coins</span>
+              <span className="font-black text-brass-700">+20 Coins</span>
+            </div>
+            <div className="flex justify-between">
+              <span>1v1 Scripture Duel (Win / Compete)</span>
+              <span className="font-black text-brass-700">+14 / +8 Coins</span>
             </div>
             <div className="flex justify-between pt-1.5 border-t border-parchment-300 text-sanctuary-900 font-extrabold">
               <span className="flex items-center gap-1">
                 <Crown className="w-3.5 h-3.5 text-brass-600" /> First of Day + Section Final
               </span>
-              <span className="font-black text-brass-700">+15 Coins!</span>
+              <span className="font-black text-brass-700">+30 Coins!</span>
             </div>
           </div>
         </div>
@@ -242,7 +246,7 @@ export default function StreakShopModal({ isOpen, onClose, user, onUserUpdated }
         <div className="p-3 rounded-xl bg-sanctuary-50/50 border border-sanctuary-200/70 flex items-start gap-2.5 text-[11px] text-sanctuary-900">
           <Zap className="w-4 h-4 text-sanctuary-600 fill-sanctuary-600 shrink-0 mt-0.5" />
           <p className="leading-snug">
-            <strong>XP is never spent!</strong> Earn XP from lesson accuracy, speed, and 2× section finals to climb the <strong>Friends Leaderboard</strong>.
+            <strong>XP is never spent!</strong> Earn more XP for longer active study time, accuracy, 10-min daily study (+25 XP), every 3 lessons/day (+20 XP), and competing in 1v1 Duels.
           </p>
         </div>
       </div>

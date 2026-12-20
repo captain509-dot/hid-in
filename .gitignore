@@ -25,3 +25,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# Local project memory database
+project_memory.db*

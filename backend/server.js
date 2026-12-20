@@ -677,7 +677,7 @@ app.post('/api/challenges/:id/respond', optionalAuth, (req, res) => {
 // Submit challenge score
 app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
   const challengeId = parseInt(req.params.id);
-  const { score, timeSeconds, username, localDate } = req.body;
+  const { score, timeSeconds, username, localDate, hitDailyTenMinBonus } = req.body;
 
   if (typeof score !== 'number') {
     return res.status(400).json({ error: 'Numeric score is required' });
@@ -685,12 +685,14 @@ app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
 
   const userId = req.user ? req.user.id : null;
   const uname = (req.user ? req.user.username : (username || '')).trim();
-  const updated = db.updateChallengeScore(challengeId, userId, uname, score, timeSeconds, localDate);
+  const updated = db.updateChallengeScore(challengeId, userId, uname, score, timeSeconds, localDate, {
+    hitDailyTenMinBonus: typeof hitDailyTenMinBonus === 'boolean' ? hitDailyTenMinBonus : undefined
+  });
   if (!updated) {
     return res.status(404).json({ error: 'Challenge not found' });
   }
 
-  res.json({ message: 'Score recorded!', challenge: updated });
+  res.json({ message: 'Score recorded!', challenge: updated.challenge, user: updated.user });
 });
 
 // ------------------- CURRICULUM, LESSONS, & PROGRESS -------------------
@@ -715,22 +717,42 @@ app.get('/api/curriculum', optionalAuth, (req, res) => {
   const journey = ALL_JOURNEYS.find(j => j.id === journeyId) || SOULWINNING_JOURNEY;
   const targetUnits = journey.units || [];
 
-  let completedLessonIds = [];
+  let completedMap = new Map();
   let userProgress = [];
 
   if (req.user) {
     const completed = db.getUserCompletedLessons(req.user.id);
-    completedLessonIds = completed.map(c => c.lesson_id);
+    for (const c of completed) {
+      const prev = completedMap.get(c.lesson_id);
+      const isRowPassed = c.passed !== false;
+      const isRowMercy = !!c.passed_by_attempts;
+      if (!prev) {
+        completedMap.set(c.lesson_id, {
+          isCompleted: isRowPassed,
+          passedByAttempts: isRowMercy,
+          score: typeof c.score === 'number' ? c.score : null
+        });
+      } else {
+        completedMap.set(c.lesson_id, {
+          isCompleted: prev.isCompleted || isRowPassed,
+          passedByAttempts: prev.passedByAttempts || isRowMercy,
+          score: Math.max(prev.score ?? 0, typeof c.score === 'number' ? c.score : 0)
+        });
+      }
+    }
     userProgress = db.getUserProgress(req.user.id);
   }
 
   const curriculumWithStatus = targetUnits.map(unit => ({
     ...unit,
     lessons: (unit.lessons || []).map(lesson => {
-      const isCompleted = completedLessonIds.includes(lesson.id);
+      const rec = completedMap.get(lesson.id);
+      const isCompleted = !!(rec && (rec.isCompleted || rec.passedByAttempts));
       return {
         ...lesson,
         isCompleted,
+        passedByAttempts: !!(rec && rec.passedByAttempts),
+        score: rec ? rec.score : null,
         verses: (lesson.verses || []).map(verse => {
           const p = userProgress.find(item => item.verse_id === verse.id);
           return {
@@ -768,8 +790,14 @@ app.post('/api/lessons/complete', authenticateToken, (req, res) => {
     elapsedSeconds,
     isUnitCompletion,
     isSectionFinal,
+    isPassed,
+    passedByAttempts,
+    isReviewLesson,
     wasAlreadyCompleted,
-    isFirstLessonOfDay
+    isFirstLessonOfDay,
+    hitDailyTenMinBonus,
+    hitThreeLessonBonus,
+    lessonsTodayCount
   } = req.body;
 
   if (!lessonId || typeof score !== 'number') {
@@ -780,8 +808,14 @@ app.post('/api/lessons/complete', authenticateToken, (req, res) => {
     elapsedSeconds,
     isUnitCompletion: !!isUnitCompletion,
     isSectionFinal: !!(isSectionFinal || isUnitCompletion),
+    isPassed: isPassed !== false,
+    passedByAttempts: !!passedByAttempts,
+    isReviewLesson: !!isReviewLesson,
     wasAlreadyCompleted: typeof wasAlreadyCompleted === 'boolean' ? wasAlreadyCompleted : undefined,
-    isFirstLessonOfDay: typeof isFirstLessonOfDay === 'boolean' ? isFirstLessonOfDay : undefined
+    isFirstLessonOfDay: typeof isFirstLessonOfDay === 'boolean' ? isFirstLessonOfDay : undefined,
+    hitDailyTenMinBonus: typeof hitDailyTenMinBonus === 'boolean' ? hitDailyTenMinBonus : undefined,
+    hitThreeLessonBonus: typeof hitThreeLessonBonus === 'boolean' ? hitThreeLessonBonus : undefined,
+    lessonsTodayCount: typeof lessonsTodayCount === 'number' ? lessonsTodayCount : undefined
   });
 
   // Record individual verse results if provided
@@ -802,6 +836,16 @@ app.post('/api/lessons/complete', authenticateToken, (req, res) => {
     coinsAfter: result.coinsAfter,
     user: result.user
   });
+});
+
+// Allow passing a unit exam after 3 failed attempts when user chooses to advance
+app.post('/api/lessons/pass-by-attempts', authenticateToken, (req, res) => {
+  const { lessonId, score = 0, localDate } = req.body || {};
+  if (!lessonId) {
+    return res.status(400).json({ error: 'Lesson ID is required' });
+  }
+  const user = db.passUnitExamByAttempts(req.user.id, lessonId, score, localDate);
+  res.json({ message: 'Unit exam marked as passed so you can advance.', user });
 });
 
 // Record individual verse practice result (for review deck or quick practice)
@@ -868,7 +912,7 @@ app.post('/api/responses/submit', authenticateToken, (req, res) => {
   );
 
   res.status(201).json({
-    message: 'Scripture response submitted successfully! +30 XP & +5 Coins awarded!',
+    message: 'Scripture response submitted successfully! +30 XP & +10 Coins awarded!',
     submission
   });
 });

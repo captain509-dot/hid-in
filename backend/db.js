@@ -48,6 +48,35 @@ function writeDb(data) {
 }
 
 const STREAK_KEEP_COST = 100;
+const DAILY_STUDY_GOAL_SECONDS = 600;
+const DAILY_STUDY_GOAL_BONUS_XP = 25;
+const DAILY_LESSON_MILESTONE_STEP = 3;
+const DAILY_THREE_LESSON_BONUS_XP = 20;
+
+const DUEL_REWARDS = {
+  PARTICIPATION_XP: 15,
+  PARTICIPATION_COINS: 4,
+  WINNER_BONUS_XP: 25,
+  WINNER_BONUS_COINS: 10,
+  TIE_BONUS_XP: 15,
+  TIE_BONUS_COINS: 6,
+  LOSER_BONUS_XP: 10,
+  LOSER_BONUS_COINS: 4
+};
+
+const RESPONSE_SUBMISSION_XP = 30;
+const RESPONSE_SUBMISSION_COINS = 10;
+
+function formatStudyTime(totalSeconds = 0) {
+  const sec = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
 
 function getEffectiveDate(localDate) {
   if (typeof localDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(localDate.trim())) {
@@ -84,14 +113,18 @@ function calculateLessonRewards({
   elapsedSeconds = 60,
   accuracy = 100,
   isUnitCompletion = false,
-  isSectionFinal = false
+  isSectionFinal = false,
+  isPassed = true,
+  hitDailyTenMinBonus = false,
+  hitThreeLessonBonus = false,
+  lessonsTodayCount = 0
 } = {}) {
   const sectionFinal = !!(isSectionFinal || isUnitCompletion);
 
-  // XP (replaces old Diamonds performance formula — adds up forever to rank vs Friends)
+  // XP (accumulates forever to rank vs Friends — awarded whether passed or failed)
   let baseXp = 5;
-  let baseLabel = 'Lesson Complete';
-  if (wasAlreadyCompleted) {
+  let baseLabel = isPassed ? 'Lesson Complete' : 'Lesson Effort & Practice';
+  if (wasAlreadyCompleted && isPassed) {
     baseXp = 3;
     baseLabel = 'Lesson Replay';
   } else if (isFirstLessonOfDay) {
@@ -99,19 +132,10 @@ function calculateLessonRewards({
     baseLabel = 'First Lesson Today';
   }
 
-  let speedBonus = 0;
-  let speedLabel = null;
-  const safeSec = typeof elapsedSeconds === 'number' && elapsedSeconds >= 0 ? elapsedSeconds : 300;
-  if (safeSec < 60) {
-    speedBonus = 10;
-    speedLabel = 'Speed Bonus (< 1 min)';
-  } else if (safeSec < 120) {
-    speedBonus = 5;
-    speedLabel = 'Speed Bonus (< 2 min)';
-  } else if (safeSec < 300) {
-    speedBonus = 1;
-    speedLabel = 'Speed Bonus (< 5 min)';
-  }
+  // More points the longer the user actively studies with app open & screen on (+1 XP / 20s, cap +45 XP)
+  const safeSec = typeof elapsedSeconds === 'number' && elapsedSeconds > 0 ? Math.round(elapsedSeconds) : 0;
+  const studyTimeBonus = Math.min(45, Math.floor(safeSec / 20));
+  const studyTimeLabel = studyTimeBonus > 0 ? `Study Time Bonus (${formatStudyTime(safeSec)})` : null;
 
   let accuracyBonus = 0;
   let accuracyLabel = null;
@@ -127,21 +151,32 @@ function calculateLessonRewards({
     accuracyLabel = '80%+ Accuracy Bonus';
   }
 
-  const subtotal = baseXp + speedBonus + accuracyBonus;
-  const multiplier = sectionFinal ? 2 : 1;
-  const unitPrizeBonus = sectionFinal ? subtotal : 0;
-  const totalXp = subtotal * multiplier;
+  const subtotal = baseXp + studyTimeBonus + accuracyBonus;
+  const earnedUnitMultiplier = !!(sectionFinal && isPassed);
+  const multiplier = earnedUnitMultiplier ? 2 : 1;
+  const unitPrizeBonus = earnedUnitMultiplier ? subtotal : 0;
 
-  // Coins (separate rule: 1 per lesson, 5 for first of day, 10 for final in section, 15 if both)
-  const firstOfDayCoins = isFirstLessonOfDay ? 5 : 0;
-  const sectionFinalCoins = sectionFinal ? 10 : 0;
+  const dailyStudyTimeBonus = hitDailyTenMinBonus ? DAILY_STUDY_GOAL_BONUS_XP : 0;
+  const dailyStudyTimeLabel = hitDailyTenMinBonus ? '10-Min Daily Study Bonus' : null;
+
+  const threeLessonBonus = hitThreeLessonBonus ? DAILY_THREE_LESSON_BONUS_XP : 0;
+  const threeLessonLabel = hitThreeLessonBonus
+    ? `3-Lesson Daily Bonus${lessonsTodayCount > 0 ? ` (${lessonsTodayCount} Today)` : ''}`
+    : null;
+
+  const totalXp = subtotal * multiplier + dailyStudyTimeBonus + threeLessonBonus;
+
+  // Coins (DOUBLED: 2 per lesson, 10 for first of day, 20 for final in section when passed, 30 if both)
+  const earnedSectionFinalCoins = !!(sectionFinal && isPassed);
+  const firstOfDayCoins = isFirstLessonOfDay ? 10 : 0;
+  const sectionFinalCoins = earnedSectionFinalCoins ? 20 : 0;
   const specialSum = firstOfDayCoins + sectionFinalCoins;
-  const totalCoins = specialSum > 0 ? specialSum : 1;
+  const totalCoins = specialSum > 0 ? specialSum : 2;
 
-  let coinLabel = 'Lesson Completed';
-  if (isFirstLessonOfDay && sectionFinal) {
+  let coinLabel = isPassed ? 'Lesson Completed' : 'Lesson Effort Reward';
+  if (isFirstLessonOfDay && earnedSectionFinalCoins) {
     coinLabel = 'First Lesson Today + Section Final';
-  } else if (sectionFinal) {
+  } else if (earnedSectionFinalCoins) {
     coinLabel = 'Section Final Lesson';
   } else if (isFirstLessonOfDay) {
     coinLabel = 'First Lesson Today';
@@ -150,17 +185,23 @@ function calculateLessonRewards({
   return {
     baseXp,
     baseLabel,
-    speedBonus,
-    speedLabel,
+    studyTimeBonus,
+    studyTimeLabel,
+    speedBonus: 0,
+    speedLabel: null,
     accuracyBonus,
     accuracyLabel,
     subtotal,
-    isUnitCompletion: sectionFinal,
-    isSectionFinal: sectionFinal,
+    isUnitCompletion: earnedUnitMultiplier,
+    isSectionFinal: earnedSectionFinalCoins,
     multiplier,
     unitPrizeBonus,
+    dailyStudyTimeBonus,
+    dailyStudyTimeLabel,
+    threeLessonBonus,
+    threeLessonLabel,
     totalXp,
-    baseCoins: specialSum > 0 ? 0 : 1,
+    baseCoins: specialSum > 0 ? 0 : 2,
     firstOfDayCoins,
     sectionFinalCoins,
     totalCoins,
@@ -246,7 +287,11 @@ function computeUserStats(data, user) {
             (c.opponent_username && c.opponent_username.toLowerCase() === user.username.toLowerCase()))))
   );
 
-  const uniqueLessonsPassed = new Set(userLessons.map(c => c.lesson_id)).size;
+  const uniqueLessonsPassed = new Set(
+    userLessons
+      .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
+      .map(c => c.lesson_id)
+  ).size;
   const levels_passed = Math.max(uniqueLessonsPassed, user.levels_passed || 0);
 
   const recordedLessonTime = userLessons.reduce(
@@ -568,17 +613,34 @@ export const db = {
             user_id: userId,
             lesson_id: item.lesson_id,
             score: typeof item.score === 'number' ? item.score : 100,
+            passed: item.passed !== false,
+            passed_by_attempts: !!(item.passed_by_attempts || item.passedByAttempts),
             elapsed_seconds: typeof item.elapsed_seconds === 'number' ? item.elapsed_seconds : 0,
             local_date: normalizeIsoToDate(item.completed_at) || localDate,
             completed_at: item.completed_at || new Date().toISOString()
           });
           changed = true;
-        } else if (typeof item.score === 'number' && item.score > (existing.score || 0)) {
-          existing.score = item.score;
-          changed = true;
+        } else {
+          if (item.passed !== false && existing.passed === false) {
+            existing.passed = true;
+            changed = true;
+          }
+          if ((item.passed_by_attempts || item.passedByAttempts) && !existing.passed_by_attempts) {
+            existing.passed_by_attempts = true;
+            existing.passed = true;
+            changed = true;
+          }
+          if (typeof item.score === 'number' && item.score > (existing.score || 0)) {
+            existing.score = item.score;
+            changed = true;
+          }
         }
       }
-      const uniqueIds = new Set(data.completed_lessons.filter(c => c.user_id === userId).map(c => c.lesson_id));
+      const uniqueIds = new Set(
+        data.completed_lessons
+          .filter(c => c.user_id === userId && c.passed !== false && c.lesson_id !== 'review-session')
+          .map(c => c.lesson_id)
+      );
       if (uniqueIds.size > (user.levels_passed || 0)) {
         user.levels_passed = uniqueIds.size;
         changed = true;
@@ -705,11 +767,17 @@ export const db = {
   recordCompletedLesson(userId, lessonId, score, localDate, options = {}) {
     const data = readDb();
     const today = getEffectiveDate(localDate);
+    const isPassed = options.isPassed !== false;
+    const passedByAttempts = !!options.passedByAttempts;
+    const isReviewLesson = !!(options.isReviewLesson || lessonId === 'review-session');
+
     const userCompleted = data.completed_lessons.filter(c => c.user_id === userId);
-    const wasAlreadyCompleted =
-      typeof options.wasAlreadyCompleted === 'boolean'
+    const wasAlreadyCompleted = isReviewLesson
+      ? false
+      : typeof options.wasAlreadyCompleted === 'boolean'
         ? options.wasAlreadyCompleted
-        : userCompleted.some(c => c.lesson_id === lessonId);
+        : userCompleted.some(c => c.lesson_id === lessonId && c.passed !== false);
+
     const completedTodayCount = userCompleted.filter(
       c => (c.local_date || normalizeIsoToDate(c.completed_at)) === today
     ).length;
@@ -719,25 +787,57 @@ export const db = {
         : completedTodayCount === 0;
     const isSectionFinal = !!(options.isSectionFinal || options.isUnitCompletion);
 
-    const reward = calculateLessonRewards({
-      isFirstLessonOfDay,
-      wasAlreadyCompleted,
-      elapsedSeconds: options.elapsedSeconds,
-      accuracy: score,
-      isUnitCompletion: sectionFinalFlag(options),
-      isSectionFinal
-    });
-
     const elapsedSec =
       typeof options.elapsedSeconds === 'number' && options.elapsedSeconds > 0
         ? Math.round(options.elapsedSeconds)
         : 0;
+
+    const user = data.users.find(u => u.id === userId);
+    let hitDailyTenMinBonus = typeof options.hitDailyTenMinBonus === 'boolean' ? options.hitDailyTenMinBonus : false;
+    if (user) {
+      if (!user.daily_study_time || typeof user.daily_study_time !== 'object') {
+        user.daily_study_time = {};
+      }
+      const prevDay = user.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
+      const nextSeconds = (prevDay.seconds || 0) + elapsedSec;
+      if (typeof options.hitDailyTenMinBonus !== 'boolean') {
+        hitDailyTenMinBonus = !prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS;
+      }
+      user.daily_study_time[today] = {
+        seconds: nextSeconds,
+        tenMinBonusClaimed: !!(prevDay.tenMinBonusClaimed || hitDailyTenMinBonus)
+      };
+    }
+
+    const lessonsTodayCount =
+      typeof options.lessonsTodayCount === 'number' && options.lessonsTodayCount > 0
+        ? options.lessonsTodayCount
+        : completedTodayCount + 1;
+    const hitThreeLessonBonus =
+      typeof options.hitThreeLessonBonus === 'boolean'
+        ? options.hitThreeLessonBonus
+        : (lessonsTodayCount > 0 && lessonsTodayCount % DAILY_LESSON_MILESTONE_STEP === 0);
+
+    const reward = calculateLessonRewards({
+      isFirstLessonOfDay,
+      wasAlreadyCompleted,
+      elapsedSeconds: elapsedSec,
+      accuracy: score,
+      isUnitCompletion: sectionFinalFlag(options),
+      isSectionFinal,
+      isPassed,
+      hitDailyTenMinBonus,
+      hitThreeLessonBonus,
+      lessonsTodayCount
+    });
 
     const entry = {
       id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
       user_id: userId,
       lesson_id: lessonId,
       score,
+      passed: isPassed,
+      passed_by_attempts: passedByAttempts,
       elapsed_seconds: elapsedSec,
       xp_earned: reward.totalXp,
       coins_earned: reward.totalCoins,
@@ -746,7 +846,6 @@ export const db = {
     };
     data.completed_lessons.push(entry);
 
-    const user = data.users.find(u => u.id === userId);
     const xpBefore = user ? (user.xp || 0) : 0;
     const coinsBefore = user ? getUserCoins(user) : 0;
 
@@ -760,7 +859,11 @@ export const db = {
       user.total_time_seconds = (user.total_time_seconds || 0) + elapsedSec;
       user.accuracy_sum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
       user.accuracy_count = (user.accuracy_count || 0) + 1;
-      const uniqueIds = new Set(data.completed_lessons.filter(c => c.user_id === userId).map(c => c.lesson_id));
+      const uniqueIds = new Set(
+        data.completed_lessons
+          .filter(c => c.user_id === userId && c.passed !== false && c.lesson_id !== 'review-session')
+          .map(c => c.lesson_id)
+      );
       user.levels_passed = Math.max(user.levels_passed || 0, uniqueIds.size);
     }
 
@@ -775,6 +878,46 @@ export const db = {
       coinsBefore,
       coinsAfter: user ? user.coins : coinsBefore + reward.totalCoins
     };
+  },
+
+  passUnitExamByAttempts(userId, lessonId, score = 0, localDate) {
+    const data = readDb();
+    const today = getEffectiveDate(localDate);
+    const existing = data.completed_lessons.find(
+      c => c.user_id === userId && c.lesson_id === lessonId
+    );
+    if (existing) {
+      existing.passed = true;
+      existing.passed_by_attempts = true;
+      existing.score = Math.max(existing.score || 0, typeof score === 'number' ? score : 0);
+      existing.completed_at = new Date().toISOString();
+    } else {
+      data.completed_lessons.push({
+        id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
+        user_id: userId,
+        lesson_id: lessonId,
+        score: typeof score === 'number' ? score : 0,
+        passed: true,
+        passed_by_attempts: true,
+        elapsed_seconds: 0,
+        xp_earned: 0,
+        coins_earned: 0,
+        local_date: today,
+        completed_at: new Date().toISOString()
+      });
+    }
+
+    const user = data.users.find(u => u.id === userId);
+    if (user) {
+      const uniqueIds = new Set(
+        data.completed_lessons
+          .filter(c => c.user_id === userId && c.passed !== false && c.lesson_id !== 'review-session')
+          .map(c => c.lesson_id)
+      );
+      user.levels_passed = Math.max(user.levels_passed || 0, uniqueIds.size);
+    }
+    writeDb(data);
+    return user ? computeUserStats(data, user) : null;
   },
 
   getUserCompletedLessons(userId) {
@@ -884,13 +1027,14 @@ export const db = {
       .reverse();
   },
 
-  updateChallengeScore(challengeId, userId, username, score, timeSeconds, localDate) {
+  updateChallengeScore(challengeId, userId, username, score, timeSeconds, localDate, options = {}) {
     const data = readDb();
     const ch = data.challenges.find(c => c.id === challengeId);
     if (!ch) return null;
 
     const uLower = (username || '').toLowerCase().trim();
     const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? Math.round(timeSeconds) : 30;
+    const today = getEffectiveDate(localDate);
 
     // Resolve player strictly by username first so stale numeric IDs across server restarts
     // can NEVER credit XP/stats or assign a duel turn to another account.
@@ -899,10 +1043,28 @@ export const db = {
       (!uLower && userId ? data.users.find(u => u.id === userId) : null);
     if (player) {
       applyDailyActivity(player, localDate);
+      if (!player.daily_study_time || typeof player.daily_study_time !== 'object') {
+        player.daily_study_time = {};
+      }
+      const prevDay = player.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
+      const nextSeconds = (prevDay.seconds || 0) + safeTime;
+      const hitTenMinBonus =
+        typeof options.hitDailyTenMinBonus === 'boolean'
+          ? options.hitDailyTenMinBonus
+          : (!prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS);
+      player.daily_study_time[today] = {
+        seconds: nextSeconds,
+        tenMinBonusClaimed: !!(prevDay.tenMinBonusClaimed || hitTenMinBonus)
+      };
+
       player.total_time_seconds = (player.total_time_seconds || 0) + safeTime;
       player.accuracy_sum = (player.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
       player.accuracy_count = (player.accuracy_count || 0) + 1;
-      player.xp = (player.xp || 0) + 10;
+      player.xp = (player.xp || 0) + DUEL_REWARDS.PARTICIPATION_XP + (hitTenMinBonus ? DAILY_STUDY_GOAL_BONUS_XP : 0);
+      player.coins = getUserCoins(player) + DUEL_REWARDS.PARTICIPATION_COINS;
+      player.gems = player.coins;
+      player.coins_updated_at = Date.now();
+      player.gems_updated_at = player.coins_updated_at;
     }
 
     const matchesOpponentName = !!(
@@ -972,23 +1134,57 @@ export const db = {
 
       ch.winner_username = winnerUsername;
 
-      // Award +25 XP and +5 Coins to the victor (resolve strictly by username first)
-      let winner = null;
-      if (winnerUsername && winnerUsername !== 'Tie') {
-        winner = data.users.find(u => u.username && u.username.toLowerCase() === winnerUsername.toLowerCase());
-      } else if (winnerId) {
-        winner = data.users.find(u => u.id === winnerId);
-      }
-      if (winner) {
-        winner.xp = (winner.xp || 0) + 25;
-        winner.coins = getUserCoins(winner) + 5;
-        winner.gems = winner.coins;
-        winner.duel_wins = (winner.duel_wins || 0) + 1;
+      const findByNameOrId = (uname, uid) => {
+        if (uname) {
+          const byName = data.users.find(u => u.username && u.username.toLowerCase() === uname.toLowerCase());
+          if (byName) return byName;
+        }
+        return uid ? data.users.find(u => u.id === uid) : null;
+      };
+
+      const challengerUser = findByNameOrId(ch.challenger_username, ch.challenger_id);
+      const opponentUser = findByNameOrId(ch.opponent_username, ch.opponent_id);
+
+      if (winnerUsername === 'Tie') {
+        for (const u of [challengerUser, opponentUser]) {
+          if (!u) continue;
+          u.xp = (u.xp || 0) + DUEL_REWARDS.TIE_BONUS_XP;
+          u.coins = getUserCoins(u) + DUEL_REWARDS.TIE_BONUS_COINS;
+          u.gems = u.coins;
+          u.coins_updated_at = Date.now();
+          u.gems_updated_at = u.coins_updated_at;
+        }
+      } else {
+        const winner = findByNameOrId(winnerUsername, winnerId);
+        const loser =
+          challengerUser && winner && challengerUser.id === winner.id
+            ? opponentUser
+            : challengerUser;
+
+        if (winner) {
+          winner.xp = (winner.xp || 0) + DUEL_REWARDS.WINNER_BONUS_XP;
+          winner.coins = getUserCoins(winner) + DUEL_REWARDS.WINNER_BONUS_COINS;
+          winner.gems = winner.coins;
+          winner.coins_updated_at = Date.now();
+          winner.gems_updated_at = winner.coins_updated_at;
+          winner.duel_wins = (winner.duel_wins || 0) + 1;
+        }
+        // Award runner-up / loser XP & Coins for competing in the duel!
+        if (loser && (!winner || loser.id !== winner.id)) {
+          loser.xp = (loser.xp || 0) + DUEL_REWARDS.LOSER_BONUS_XP;
+          loser.coins = getUserCoins(loser) + DUEL_REWARDS.LOSER_BONUS_COINS;
+          loser.gems = loser.coins;
+          loser.coins_updated_at = Date.now();
+          loser.gems_updated_at = loser.coins_updated_at;
+        }
       }
     }
 
     writeDb(data);
-    return ch;
+    return {
+      challenge: ch,
+      user: player ? computeUserStats(data, player) : null
+    };
   },
 
   respondToChallenge(challengeId, userId, action, username = '') {
@@ -1047,9 +1243,11 @@ export const db = {
 
     const user = data.users.find(u => u.id === userId);
     if (user) {
-      user.xp = (user.xp || 0) + 30;
-      user.coins = getUserCoins(user) + 5;
+      user.xp = (user.xp || 0) + RESPONSE_SUBMISSION_XP;
+      user.coins = getUserCoins(user) + RESPONSE_SUBMISSION_COINS;
       user.gems = user.coins;
+      user.coins_updated_at = Date.now();
+      user.gems_updated_at = user.coins_updated_at;
     }
 
     writeDb(data);

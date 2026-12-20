@@ -284,7 +284,7 @@ export default function ResponseView({ user, onOpenAuth }) {
 
             {subSuccess ? (
               <div className="p-4 bg-sanctuary-50 text-sanctuary-900 border border-sanctuary-200 rounded-xl text-center font-bold text-sm">
-                Amen! Scripture suggested — +30 XP &amp; +5 Coins awarded!
+                Amen! Scripture suggested — +30 XP &amp; +10 Coins awarded!
               </div>
             ) : (
               <form onSubmit={handleSubmitNewVerse} className="space-y-3">

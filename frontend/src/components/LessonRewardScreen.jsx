@@ -10,10 +10,20 @@ import {
   Crown,
   Sparkles,
   ArrowRight,
-  Check
+  Check,
+  Clock,
+  Award
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { sound } from '../utils/sound';
+import {
+  DAILY_STUDY_GOAL_SECONDS,
+  DAILY_STUDY_GOAL_BONUS_XP,
+  DAILY_LESSON_MILESTONE_STEP,
+  DAILY_THREE_LESSON_BONUS_XP,
+  UNIT_EXAM_MAX_FAIL_ATTEMPTS,
+  formatStudyTime
+} from '../utils/rewards';
 
 export default function LessonRewardScreen({
   lesson,
@@ -22,15 +32,19 @@ export default function LessonRewardScreen({
   accuracy,
   streakTotal,
   dailyCompletionSummary,
+  dailyStudySecondsToday = 0,
   rewardData,
+  unitExamFailedAttempts = 0,
+  canAdvanceAfterAttempts = false,
+  onAdvanceAfterAttempts,
   onPracticeAgain,
   onContinue
 }) {
   const reward = rewardData?.reward || {
     baseXp: 5,
-    baseLabel: 'Lesson Complete',
-    speedBonus: 0,
-    speedLabel: null,
+    baseLabel: isPassed ? 'Lesson Complete' : 'Lesson Effort & Practice',
+    studyTimeBonus: 0,
+    studyTimeLabel: null,
     accuracyBonus: 0,
     accuracyLabel: null,
     subtotal: 5,
@@ -38,52 +52,55 @@ export default function LessonRewardScreen({
     isSectionFinal: false,
     multiplier: 1,
     unitPrizeBonus: 0,
+    dailyStudyTimeBonus: 0,
+    dailyStudyTimeLabel: null,
+    threeLessonBonus: 0,
+    threeLessonLabel: null,
     totalXp: 5,
-    baseCoins: 1,
+    baseCoins: 2,
     firstOfDayCoins: 0,
     sectionFinalCoins: 0,
-    totalCoins: 1,
-    coinLabel: 'Lesson Completed'
+    totalCoins: 2,
+    coinLabel: isPassed ? 'Lesson Completed' : 'Lesson Effort Reward'
   };
 
   const xpBefore = rewardData?.xpBefore ?? 0;
   const xpAfter = rewardData?.xpAfter ?? (xpBefore + (reward.totalXp || 0));
   const coinsBefore = rewardData?.coinsBefore ?? 0;
-  const coinsAfter = rewardData?.coinsAfter ?? (coinsBefore + (reward.totalCoins || 1));
+  const coinsAfter = rewardData?.coinsAfter ?? (coinsBefore + (reward.totalCoins || 2));
 
-  const [screen, setScreen] = useState(isPassed ? 'animating' : 'summary');
+  // Animate XP & Coins count-up for BOTH pass and fail so player sees their earned rewards either way
+  const [screen, setScreen] = useState('animating');
+  const [advancing, setAdvancing] = useState(false);
 
   const steps = useMemo(() => {
     const list = [
       {
         id: 'base_xp',
         kind: 'xp',
-        label: reward.baseLabel || 'Lesson Complete',
+        label: reward.baseLabel || (isPassed ? 'Lesson Complete' : 'Lesson Effort & Practice'),
         sublabel:
           reward.baseXp === 10
             ? 'First lesson bonus today'
             : reward.baseXp === 3
               ? 'Lesson replay practice'
-              : 'New lesson mastered',
+              : isPassed
+                ? 'Scripture lesson completed'
+                : 'Earned for completing the lesson',
         amount: reward.baseXp || 5,
         icon: 'sparkle',
         theme: 'sanctuary'
       }
     ];
 
-    if ((reward.speedBonus || 0) > 0) {
+    if ((reward.studyTimeBonus || 0) > 0) {
       list.push({
-        id: 'speed_xp',
+        id: 'study_time_xp',
         kind: 'xp',
-        label: reward.speedLabel || 'Speed Bonus',
-        sublabel:
-          elapsedSec < 60
-            ? 'Finished in under 1 minute'
-            : elapsedSec < 120
-              ? 'Finished in under 2 minutes'
-              : 'Finished in under 5 minutes',
-        amount: reward.speedBonus,
-        icon: 'speed',
+        label: reward.studyTimeLabel || `Study Time Bonus (${formatStudyTime(elapsedSec)})`,
+        sublabel: 'Active screen-on time spent learning',
+        amount: reward.studyTimeBonus,
+        icon: 'clock',
         theme: 'amber'
       });
     }
@@ -105,7 +122,7 @@ export default function LessonRewardScreen({
         id: 'section_xp',
         kind: 'xp',
         label: 'Section Final — 2× XP!',
-        sublabel: 'End-of-section capstone doubles all XP earned',
+        sublabel: 'End-of-section capstone doubles lesson XP',
         amount: reward.unitPrizeBonus,
         icon: 'crown',
         theme: 'gold',
@@ -113,35 +130,70 @@ export default function LessonRewardScreen({
       });
     }
 
-    // Final dedicated step: Coins earned under the distinct Coins rules (1 / 5 / 10 / 15)
+    if ((reward.dailyStudyTimeBonus || 0) > 0) {
+      list.push({
+        id: 'daily_10min_xp',
+        kind: 'xp',
+        label: reward.dailyStudyTimeLabel || '10-Min Daily Study Bonus',
+        sublabel: 'Reached 10 minutes of active learning today!',
+        amount: reward.dailyStudyTimeBonus,
+        icon: 'clock',
+        theme: 'gold',
+        isDouble: true
+      });
+    }
+
+    if ((reward.threeLessonBonus || 0) > 0) {
+      list.push({
+        id: 'daily_3lesson_xp',
+        kind: 'xp',
+        label: reward.threeLessonLabel || '3-Lesson Daily Bonus',
+        sublabel: 'Bonus for every 3 lessons completed today!',
+        amount: reward.threeLessonBonus,
+        icon: 'award',
+        theme: 'gold',
+        isDouble: true
+      });
+    }
+
+    // Coins earned (doubled: 2 regular / 10 first of day / 20 section final / 30 both)
+    let coinSublabel = `+${reward.totalCoins || 2} Coins earned for completing this lesson`;
+    if ((reward.firstOfDayCoins || 0) > 0 && (reward.sectionFinalCoins || 0) > 0) {
+      coinSublabel = `${reward.firstOfDayCoins} Coins (1st Today) + ${reward.sectionFinalCoins} Coins (Section Final)`;
+    } else if ((reward.sectionFinalCoins || 0) > 0) {
+      coinSublabel = 'Final lesson in this section';
+    } else if ((reward.firstOfDayCoins || 0) > 0) {
+      coinSublabel = 'First lesson of the day bonus';
+    }
+
     list.push({
       id: 'coins_earned',
       kind: 'coins',
       label: reward.coinLabel || 'Coins Earned',
-      sublabel:
-        reward.totalCoins === 15
-          ? '5 Coins (1st Today) + 10 Coins (Section Final)'
-          : reward.totalCoins === 10
-            ? 'Final lesson in this section'
-            : reward.totalCoins === 5
-              ? 'First lesson of the day bonus'
-              : '1 Coin earned for completing a lesson',
-      amount: reward.totalCoins || 1,
+      sublabel: coinSublabel,
+      amount: reward.totalCoins || 2,
       icon: 'coins',
       theme: 'coins',
-      isDouble: reward.totalCoins >= 10
+      isDouble: (reward.totalCoins || 0) >= 20
     });
 
     return list;
   }, [
+    isPassed,
     reward.baseXp,
     reward.baseLabel,
-    reward.speedBonus,
-    reward.speedLabel,
+    reward.studyTimeBonus,
+    reward.studyTimeLabel,
     reward.accuracyBonus,
     reward.accuracyLabel,
     reward.isUnitCompletion,
     reward.unitPrizeBonus,
+    reward.dailyStudyTimeBonus,
+    reward.dailyStudyTimeLabel,
+    reward.threeLessonBonus,
+    reward.threeLessonLabel,
+    reward.firstOfDayCoins,
+    reward.sectionFinalCoins,
     reward.totalCoins,
     reward.coinLabel,
     elapsedSec,
@@ -171,7 +223,7 @@ export default function LessonRewardScreen({
   };
 
   useEffect(() => {
-    if (!isPassed || screen !== 'animating') return;
+    if (screen !== 'animating') return;
 
     cancelledRef.current = false;
     setRevealedCount(0);
@@ -191,7 +243,7 @@ export default function LessonRewardScreen({
       if (idx >= steps.length) {
         setDisplayedXpEarned(reward.totalXp || 0);
         setDisplayedTotalXp(xpAfter);
-        setDisplayedCoinsEarned(reward.totalCoins || 1);
+        setDisplayedCoinsEarned(reward.totalCoins || 2);
         setDisplayedCoinBank(coinsAfter);
         setAnimFinished(true);
         return;
@@ -227,7 +279,7 @@ export default function LessonRewardScreen({
       } catch {}
 
       const tickSteps = Math.max(1, Math.min(step.amount, 12));
-      const tickIntervalMs = Math.max(28, Math.round(380 / tickSteps));
+      const tickIntervalMs = Math.max(28, Math.round(360 / tickSteps));
       let currentTick = 0;
 
       const startVal = step.kind === 'coins' ? runningCoins : runningXp;
@@ -268,7 +320,7 @@ export default function LessonRewardScreen({
             runningXpBank = startBank + step.amount;
             setXpPulseKey((k) => k + 1);
           }
-          const nextDelay = step.isDouble ? 750 : 480;
+          const nextDelay = step.isDouble ? 680 : 440;
           const nextTimer = setTimeout(() => runStep(idx + 1), nextDelay);
           timersRef.current.push(nextTimer);
         }
@@ -276,28 +328,44 @@ export default function LessonRewardScreen({
       timersRef.current.push(intervalId);
     };
 
-    const startTimer = setTimeout(() => runStep(0), 300);
+    const startTimer = setTimeout(() => runStep(0), 260);
     timersRef.current.push(startTimer);
 
     return () => clearAllTimers();
-  }, [isPassed, screen, steps, xpBefore, xpAfter, coinsBefore, coinsAfter, reward.totalXp, reward.totalCoins]);
+  }, [screen, steps, xpBefore, xpAfter, coinsBefore, coinsAfter, reward.totalXp, reward.totalCoins]);
 
   const handleSkipAnimation = () => {
     sound.tap();
     clearAllTimers();
     setDisplayedXpEarned(reward.totalXp || 0);
     setDisplayedTotalXp(xpAfter);
-    setDisplayedCoinsEarned(reward.totalCoins || 1);
+    setDisplayedCoinsEarned(reward.totalCoins || 2);
     setDisplayedCoinBank(coinsAfter);
     setAnimFinished(true);
     setScreen('summary');
   };
 
-  const timeFormatted =
-    elapsedSec < 60 ? `${elapsedSec}s` : `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`;
+  const handleAdvanceClick = async () => {
+    if (advancing || !onAdvanceAfterAttempts) return;
+    sound.tap();
+    setAdvancing(true);
+    try {
+      await onAdvanceAfterAttempts();
+    } finally {
+      setAdvancing(false);
+    }
+  };
+
+  const timeFormatted = formatStudyTime(elapsedSec);
+  const lessonsToday = dailyCompletionSummary?.lessonsToday || 0;
+  const lessonsUntilNextTriple =
+    lessonsToday > 0 && lessonsToday % DAILY_LESSON_MILESTONE_STEP === 0
+      ? 0
+      : DAILY_LESSON_MILESTONE_STEP - (lessonsToday % DAILY_LESSON_MILESTONE_STEP);
+  const dailyGoalPct = Math.min(100, Math.round((dailyStudySecondsToday / DAILY_STUDY_GOAL_SECONDS) * 100));
 
   // ---------------- SCREEN 1: ANIMATED XP & COINS COUNT-UP ----------------
-  if (screen === 'animating' && isPassed) {
+  if (screen === 'animating') {
     return (
       <div className="fixed inset-0 z-50 bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0B1B14] text-parchment-50 flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
         {/* Top Row: Live Rolling XP + Rolling Coin Purse + Skip */}
@@ -361,6 +429,12 @@ export default function LessonRewardScreen({
 
         {/* Center Hero Counters + Itemized Breakdown */}
         <div className="flex-1 flex flex-col items-center justify-center py-4 space-y-5 overflow-y-auto">
+          {!isPassed && (
+            <div className="px-3.5 py-1.5 rounded-full bg-amber-400/20 border border-amber-300/50 text-amber-100 text-xs font-bold">
+              Scored {accuracy}% — Rewards Still Earned!
+            </div>
+          )}
+
           <div className="text-center space-y-2">
             <div className="inline-flex items-center gap-3 px-5 py-3 rounded-2xl bg-white/10 border border-brass-400/40 shadow-xl">
               <div className="text-center pr-3 border-r border-white/15">
@@ -416,8 +490,10 @@ export default function LessonRewardScreen({
                         <Coins className="w-4 h-4" />
                       ) : step.icon === 'crown' ? (
                         <Crown className="w-4 h-4" />
-                      ) : step.icon === 'speed' ? (
-                        <Zap className="w-4 h-4 fill-current" />
+                      ) : step.icon === 'clock' ? (
+                        <Clock className="w-4 h-4" />
+                      ) : step.icon === 'award' ? (
+                        <Award className="w-4 h-4" />
                       ) : step.icon === 'accuracy' ? (
                         <Target className="w-4 h-4" />
                       ) : (
@@ -456,7 +532,7 @@ export default function LessonRewardScreen({
               onClick={handleSkipAnimation}
               className="w-full py-3.5 btn-brass font-black rounded-xl text-sm shadow-xl flex items-center justify-center gap-2 animate-gem-pop"
             >
-              <span>View Summary & Totals</span>
+              <span>{canAdvanceAfterAttempts ? 'Choose Next Step' : 'View Summary & Totals'}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           ) : (
@@ -475,15 +551,17 @@ export default function LessonRewardScreen({
   // ---------------- SCREEN 2: FINAL LESSON SUMMARY ----------------
   return (
     <div className="fixed inset-0 z-50 bg-[#F6F1E6] flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95 overflow-y-auto">
-      <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4">
+      <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4 py-2">
         <div
           className={`w-16 h-16 rounded-2xl flex items-center justify-center shadow-md text-3xl border-2 ${
             isPassed
               ? 'bg-sanctuary-800 border-brass-400 text-brass-200'
-              : 'bg-wax-50 border-wax-500 text-wax-700'
+              : canAdvanceAfterAttempts
+                ? 'bg-brass-100 border-brass-500 text-brass-800'
+                : 'bg-wax-50 border-wax-500 text-wax-700'
           }`}
         >
-          {isPassed ? (lesson?.isUnitReview || lesson?.isSectionFinal ? '👑' : '📖') : '📜'}
+          {isPassed ? (lesson?.isUnitReview || lesson?.isSectionFinal ? '👑' : '📖') : canAdvanceAfterAttempts ? '🚪' : '📜'}
         </div>
 
         <div className="space-y-1">
@@ -492,19 +570,35 @@ export default function LessonRewardScreen({
               ? lesson?.isUnitReview || lesson?.isSectionFinal
                 ? 'Section Mastered!'
                 : 'Lesson Completed'
-              : 'Review Needed to Advance'}
+              : canAdvanceAfterAttempts
+                ? 'Ready for the Next Set of Verses?'
+                : 'Keep Practicing to Reach 80%'}
           </h2>
           <p className="text-xs text-ink-600 max-w-xs mx-auto font-display italic">
             {isPassed
               ? '"Thy word have I hid in mine heart, that I might not sin against God." — Psalm 119:11'
-              : `You scored ${accuracy}%. Score at least 80% on this section final to unlock the next section.`}
+              : canAdvanceAfterAttempts
+                ? `You scored ${accuracy}% on attempt #${unitExamFailedAttempts}. Since you've completed ${UNIT_EXAM_MAX_FAIL_ATTEMPTS}+ attempts, you can keep trying or move on to the next set of verses!`
+                : `You scored ${accuracy}% (Attempt ${unitExamFailedAttempts} of ${UNIT_EXAM_MAX_FAIL_ATTEMPTS}). Score 80%+ to advance — or unlock the option to move on after ${UNIT_EXAM_MAX_FAIL_ATTEMPTS} attempts.`}
           </p>
         </div>
+
+        {/* 3-Attempt Unit Exam Choice Prompt */}
+        {canAdvanceAfterAttempts && (
+          <div className="w-full max-w-sm p-3.5 bg-brass-50 border-2 border-brass-400 rounded-2xl text-left space-y-1.5 shadow-sm">
+            <p className="text-xs font-black uppercase tracking-wider text-brass-800">
+              Unit Exam — {unitExamFailedAttempts} Attempts Completed
+            </p>
+            <p className="text-xs text-ink-700 leading-snug">
+              Would you like to <strong>keep trying</strong> this unit exam to reach 80%, or <strong>go to the next set of verses</strong> now?
+            </p>
+          </div>
+        )}
 
         {/* 3-Card Performance Summary */}
         <div className="grid grid-cols-3 gap-2 w-full max-w-sm">
           <div className="card-heirloom rounded-xl p-2.5 flex flex-col items-center justify-center">
-            <span className="text-[10px] uppercase font-bold text-ink-400">Time</span>
+            <span className="text-[10px] uppercase font-bold text-ink-400">Active Time</span>
             <span className="text-base font-black text-ink-900 mt-0.5 tabular-nums">{timeFormatted}</span>
           </div>
 
@@ -527,7 +621,7 @@ export default function LessonRewardScreen({
                 <BookOpen className="w-3 h-3 text-sanctuary-700" /> Today
               </span>
               <span className="text-base font-black text-ink-900 mt-0.5 tabular-nums">
-                {dailyCompletionSummary.lessonsToday} {dailyCompletionSummary.lessonsToday === 1 ? 'Done' : 'Done'}
+                {lessonsToday} Done
               </span>
             </div>
           ) : (
@@ -542,112 +636,174 @@ export default function LessonRewardScreen({
           )}
         </div>
 
-        {/* Dual Reward Cards: XP (Friends Rank) + Coins (Treasury) */}
-        {isPassed && (
-          <div className="w-full max-w-sm space-y-2.5 text-left">
-            {/* XP Card */}
-            <div className="card-heirloom rounded-xl p-3.5 space-y-2">
-              <div className="flex items-center justify-between pb-2 border-b border-parchment-200">
-                <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-sanctuary-700 text-emerald-200 flex items-center justify-center">
-                    <Zap className="w-4 h-4 fill-current" />
-                  </div>
-                  <div>
-                    <span className="text-[9px] uppercase font-extrabold text-sanctuary-700 block leading-none">
-                      XP Added to Friends Rank
-                    </span>
-                    <span className="text-base font-black text-ink-900 leading-tight">
-                      +{reward.totalXp} XP
-                    </span>
-                  </div>
-                </div>
-                <div className="text-right">
-                  <span className="text-[9px] uppercase font-bold text-ink-400 block leading-none">
-                    Total XP
-                  </span>
-                  <span className="text-sm font-black text-sanctuary-800 tabular-nums">
-                    {xpAfter.toLocaleString()} XP
-                  </span>
-                </div>
-              </div>
-
-              <div className="space-y-1 text-[11px] text-ink-600 font-semibold">
-                <div className="flex justify-between">
-                  <span className="flex items-center gap-1"><Check className="w-3 h-3 text-sanctuary-600" /> {reward.baseLabel}</span>
-                  <span className="font-black text-ink-900">+{reward.baseXp} XP</span>
-                </div>
-                {reward.speedBonus > 0 && (
-                  <div className="flex justify-between">
-                    <span>{reward.speedLabel}</span>
-                    <span className="font-black text-ink-900">+{reward.speedBonus} XP</span>
-                  </div>
-                )}
-                {reward.accuracyBonus > 0 && (
-                  <div className="flex justify-between">
-                    <span>{reward.accuracyLabel}</span>
-                    <span className="font-black text-ink-900">+{reward.accuracyBonus} XP</span>
-                  </div>
-                )}
-                {reward.isUnitCompletion && reward.unitPrizeBonus > 0 && (
-                  <div className="flex justify-between text-brass-700 font-extrabold pt-0.5">
-                    <span>Section Final 2× Bonus</span>
-                    <span>+{reward.unitPrizeBonus} XP</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Coins Card */}
-            <div className="bg-brass-50 border border-brass-300 rounded-xl p-3.5 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-brass-500 text-ink-900 flex items-center justify-center">
-                  <Coins className="w-4 h-4" />
+        {/* Dual Reward Cards: XP (Friends Rank) + Coins (Treasury) — ALWAYS shown pass OR fail */}
+        <div className="w-full max-w-sm space-y-2.5 text-left">
+          {/* XP Card */}
+          <div className="card-heirloom rounded-xl p-3.5 space-y-2">
+            <div className="flex items-center justify-between pb-2 border-b border-parchment-200">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-sanctuary-700 text-emerald-200 flex items-center justify-center">
+                  <Zap className="w-4 h-4 fill-current" />
                 </div>
                 <div>
-                  <span className="text-[9px] uppercase font-extrabold text-brass-700 block leading-none">
-                    {reward.coinLabel}
+                  <span className="text-[9px] uppercase font-extrabold text-sanctuary-700 block leading-none">
+                    XP Added to Friends Rank
                   </span>
                   <span className="text-base font-black text-ink-900 leading-tight">
-                    +{reward.totalCoins} {reward.totalCoins === 1 ? 'Coin' : 'Coins'}
+                    +{reward.totalXp} XP
                   </span>
                 </div>
               </div>
-              <div className="text-right bg-parchment-50 px-2.5 py-1 rounded-lg border border-brass-200">
+              <div className="text-right">
                 <span className="text-[9px] uppercase font-bold text-ink-400 block leading-none">
-                  Purse
+                  Total XP
                 </span>
-                <span className="text-sm font-black text-brass-700 tabular-nums">
-                  {coinsAfter.toLocaleString()}
+                <span className="text-sm font-black text-sanctuary-800 tabular-nums">
+                  {xpAfter.toLocaleString()} XP
                 </span>
               </div>
             </div>
+
+            <div className="space-y-1 text-[11px] text-ink-600 font-semibold">
+              <div className="flex justify-between">
+                <span className="flex items-center gap-1"><Check className="w-3 h-3 text-sanctuary-600" /> {reward.baseLabel}</span>
+                <span className="font-black text-ink-900">+{reward.baseXp} XP</span>
+              </div>
+              {(reward.studyTimeBonus || 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>{reward.studyTimeLabel || 'Study Time Bonus'}</span>
+                  <span className="font-black text-ink-900">+{reward.studyTimeBonus} XP</span>
+                </div>
+              )}
+              {(reward.accuracyBonus || 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>{reward.accuracyLabel}</span>
+                  <span className="font-black text-ink-900">+{reward.accuracyBonus} XP</span>
+                </div>
+              )}
+              {reward.isUnitCompletion && (reward.unitPrizeBonus || 0) > 0 && (
+                <div className="flex justify-between text-brass-700 font-extrabold pt-0.5">
+                  <span>Section Final 2× Bonus</span>
+                  <span>+{reward.unitPrizeBonus} XP</span>
+                </div>
+              )}
+              {(reward.dailyStudyTimeBonus || 0) > 0 && (
+                <div className="flex justify-between text-sanctuary-800 font-extrabold pt-0.5">
+                  <span>{reward.dailyStudyTimeLabel || '10-Min Daily Study Bonus'}</span>
+                  <span>+{reward.dailyStudyTimeBonus} XP</span>
+                </div>
+              )}
+              {(reward.threeLessonBonus || 0) > 0 && (
+                <div className="flex justify-between text-sanctuary-800 font-extrabold pt-0.5">
+                  <span>{reward.threeLessonLabel || '3-Lesson Daily Bonus'}</span>
+                  <span>+{reward.threeLessonBonus} XP</span>
+                </div>
+              )}
+            </div>
           </div>
-        )}
+
+          {/* Coins Card */}
+          <div className="bg-brass-50 border border-brass-300 rounded-xl p-3.5 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-brass-500 text-ink-900 flex items-center justify-center">
+                <Coins className="w-4 h-4" />
+              </div>
+              <div>
+                <span className="text-[9px] uppercase font-extrabold text-brass-700 block leading-none">
+                  {reward.coinLabel}
+                </span>
+                <span className="text-base font-black text-ink-900 leading-tight">
+                  +{reward.totalCoins} {reward.totalCoins === 1 ? 'Coin' : 'Coins'}
+                </span>
+              </div>
+            </div>
+            <div className="text-right bg-parchment-50 px-2.5 py-1 rounded-lg border border-brass-200">
+              <span className="text-[9px] uppercase font-bold text-ink-400 block leading-none">
+                Purse
+              </span>
+              <span className="text-sm font-black text-brass-700 tabular-nums">
+                {coinsAfter.toLocaleString()}
+              </span>
+            </div>
+          </div>
+
+          {/* Daily Bonus Progress Strip (10-Min Goal + Every-3-Lessons Progress) */}
+          <div className="card-heirloom rounded-xl p-3 space-y-2 text-[11px]">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-ink-700 flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5 text-sanctuary-700" />
+                Daily 10-Min Goal (+{DAILY_STUDY_GOAL_BONUS_XP} XP)
+              </span>
+              <span className="font-black text-sanctuary-800 tabular-nums">
+                {dailyStudySecondsToday >= DAILY_STUDY_GOAL_SECONDS
+                  ? 'Reached ✓'
+                  : `${formatStudyTime(dailyStudySecondsToday)} / 10m`}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-parchment-200 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-sanctuary-600 transition-all duration-500"
+                style={{ width: `${dailyGoalPct}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[10px] text-ink-500 font-semibold pt-0.5">
+              <span>Every {DAILY_LESSON_MILESTONE_STEP} lessons today earns +{DAILY_THREE_LESSON_BONUS_XP} XP</span>
+              <span className="font-extrabold text-ink-800">
+                {lessonsUntilNextTriple === 0
+                  ? `${lessonsToday} Done — Bonus Earned!`
+                  : `${lessonsUntilNextTriple} more for +${DAILY_THREE_LESSON_BONUS_XP} XP`}
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
 
+      {/* Action Buttons */}
       <div className="space-y-2 pt-3">
-        <button
-          onClick={onPracticeAgain}
-          className={`w-full py-3 font-extrabold rounded-xl text-sm flex items-center justify-center gap-2 transition ${
-            isPassed
-              ? 'bg-parchment-200 hover:bg-parchment-300 text-ink-800'
-              : 'bg-wax-600 hover:bg-wax-700 text-white shadow'
-          }`}
-        >
-          <RefreshCw className="w-4 h-4" />{' '}
-          {isPassed ? 'Practice Again' : 'Retake Section Final (80% to Pass)'}
-        </button>
+        {canAdvanceAfterAttempts ? (
+          <>
+            <button
+              onClick={handleAdvanceClick}
+              disabled={advancing}
+              className="w-full py-3.5 btn-sanctuary font-black rounded-xl text-sm flex items-center justify-center gap-2 transition disabled:opacity-60"
+            >
+              <span>{advancing ? 'Unlocking Next Verses...' : 'Go to Next Set of Verses'}</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
 
-        <button
-          onClick={onContinue}
-          className={`w-full py-3.5 font-black rounded-xl text-sm transition ${
-            isPassed
-              ? 'btn-sanctuary'
-              : 'bg-parchment-200 hover:bg-parchment-300 text-ink-800'
-          }`}
-        >
-          {isPassed ? 'Continue Study' : 'Return to Study'}
-        </button>
+            <button
+              onClick={onPracticeAgain}
+              className="w-full py-3 bg-brass-100 hover:bg-brass-200 border border-brass-400 text-ink-900 font-extrabold rounded-xl text-sm flex items-center justify-center gap-2 transition"
+            >
+              <RefreshCw className="w-4 h-4" /> Keep Trying (Aim for 80%+)
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              onClick={onPracticeAgain}
+              className={`w-full py-3 font-extrabold rounded-xl text-sm flex items-center justify-center gap-2 transition ${
+                isPassed
+                  ? 'bg-parchment-200 hover:bg-parchment-300 text-ink-800'
+                  : 'bg-wax-600 hover:bg-wax-700 text-white shadow'
+              }`}
+            >
+              <RefreshCw className="w-4 h-4" />{' '}
+              {isPassed ? 'Practice Again' : 'Keep Trying (80% to Pass)'}
+            </button>
+
+            <button
+              onClick={onContinue}
+              className={`w-full py-3.5 font-black rounded-xl text-sm transition ${
+                isPassed
+                  ? 'btn-sanctuary'
+                  : 'bg-parchment-200 hover:bg-parchment-300 text-ink-800'
+              }`}
+            >
+              {isPassed ? 'Continue Study' : 'Return to Study'}
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
