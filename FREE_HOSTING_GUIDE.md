@@ -48,6 +48,20 @@ Render will build and give you a public URL such as:
 
 ---
 
+### Step 3: Add Permanent Free Cloud Database (Required for Cross-Device Sync!)
+
+Render's free web tier resets its local filesystem whenever the server sleeps (~15 min idle) or redeploys. To make sure accounts, XP, streaks, coins, and lessons **never wipe** and always sync between your phone and computer:
+
+1. Create a free PostgreSQL database at [Neon.tech](https://neon.tech) (free forever, no credit card) or [Supabase](https://supabase.com).
+2. Copy the PostgreSQL **Connection String** (`postgresql://...`).
+3. In your Render Web Service dashboard, open **Environment** &rarr; **Add Environment Variable**:
+   - **Key**: `DATABASE_URL`
+   - **Value**: paste your PostgreSQL connection string
+4. Click **Save Changes** (Render will automatically redeploy).
+5. Visit `https://hid-in.onrender.com/api/health` and confirm `"mode": "postgres"` and `"persistent": true`!
+
+---
+
 ## How Users Install on iOS & Android
 
 Once your Render URL is live:

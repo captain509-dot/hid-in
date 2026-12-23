@@ -90,6 +90,16 @@ function optionalAuth(req, res, next) {
   }
 }
 
+// ------------------- HEALTH & STORAGE STATUS -------------------
+
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    storage: db.getStorageInfo(),
+    serverTime: new Date().toISOString()
+  });
+});
+
 // ------------------- AUTH ROUTES -------------------
 
 // Register: username, contact (email or SMS), password
@@ -127,19 +137,25 @@ app.post('/api/auth/register', async (req, res) => {
       contact: trimmedContact,
       password_hash
     });
+    await db.flush();
 
     const token = signUserToken(newUser);
+    const storageInfo = db.getStorageInfo();
 
     const stats = db.computeUserStats(newUser);
     res.status(201).json({
       message: 'Account created successfully',
       token,
+      storageMode: storageInfo.mode,
+      persistentStorage: storageInfo.persistent,
       user: {
         ...stats,
         contact: newUser.contact
       },
       completedLessons: [],
-      verseProgress: []
+      verseProgress: [],
+      friends: [],
+      customCourses: []
     });
   } catch (err) {
     console.error('Registration error:', err);
@@ -180,23 +196,29 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // Sync streak expiration without artificially incrementing on login alone
+    // Sync streak expiration only when client supplies its local calendar date
     const syncedUser = db.syncUserStreak(user.id, req.body.localDate) || user;
+    await db.flush();
 
     const token = signUserToken(syncedUser);
+    const storageInfo = db.getStorageInfo();
 
     const stats = db.computeUserStats(syncedUser);
     res.json({
       message: 'Login successful',
       token,
+      storageMode: storageInfo.mode,
+      persistentStorage: storageInfo.persistent,
       user: {
         ...stats,
         contact: syncedUser.contact,
         needsPasswordSync: !syncedUser.password_hash
       },
+      dailyStudyTime: syncedUser.daily_study_time || {},
       completedLessons: db.getUserCompletedLessons(syncedUser.id),
       verseProgress: db.getUserProgress(syncedUser.id),
-      friends: db.getFriends(syncedUser.id)
+      friends: db.getFriends(syncedUser.id),
+      customCourses: db.getUserCustomCourses(syncedUser.id)
     });
   } catch (err) {
     console.error('Login error:', err);
@@ -269,21 +291,28 @@ app.post('/api/auth/reset-password', async (req, res) => {
 });
 
 // Current User Me (Persistent login verify)
-app.get('/api/auth/me', authenticateToken, (req, res) => {
+app.get('/api/auth/me', authenticateToken, async (req, res) => {
   const user = db.syncUserStreak(req.user.id, req.query.localDate);
   if (!user) {
     return res.status(404).json({ error: 'User not found' });
   }
+  await db.flush();
 
   const stats = db.computeUserStats(user);
+  const storageInfo = db.getStorageInfo();
   res.json({
     ...stats,
     contact: user.contact,
     needsPasswordSync: !user.password_hash,
     refreshedToken: user.password_hash ? signUserToken(user) : undefined,
+    storageMode: storageInfo.mode,
+    persistentStorage: storageInfo.persistent,
+    serverSyncedAt: new Date().toISOString(),
+    dailyStudyTime: user.daily_study_time || {},
     completedLessons: db.getUserCompletedLessons(user.id),
     verseProgress: db.getUserProgress(user.id),
-    friends: db.getFriends(user.id)
+    friends: db.getFriends(user.id),
+    customCourses: db.getUserCustomCourses(user.id)
   });
 });
 
@@ -296,9 +325,11 @@ app.post('/api/auth/device-transfer/create', optionalAuth, async (req, res) => {
       password = '',
       localDate,
       stats = {},
+      dailyStudyTime = {},
       completedLessons = [],
       verseProgress = [],
-      friendUsernames = []
+      friendUsernames = [],
+      customCourses = []
     } = req.body || {};
 
     const requestedUsername = (req.user ? req.user.username : (username || '')).trim();
@@ -346,18 +377,22 @@ app.post('/api/auth/device-transfer/create', optionalAuth, async (req, res) => {
     db.syncClientStats(user.id, {
       localDate,
       stats,
+      dailyStudyTime,
       completedLessons,
       verseProgress,
-      friendUsernames
+      friendUsernames,
+      customCourses
     });
 
     const refreshedRaw = db.findUserById(user.id) || user;
     const code = Math.floor(100000 + Math.random() * 900000).toString();
     const ttlMinutes = 15;
     db.createDeviceTransferCode(refreshedRaw.id, refreshedRaw.username, code, ttlMinutes);
+    await db.flush();
 
     const token = signUserToken(refreshedRaw);
     const computed = db.computeUserStats(refreshedRaw);
+    const storageInfo = db.getStorageInfo();
 
     res.json({
       message: 'Account synced to cloud! Use this 6-digit code on your other device within 15 minutes.',
@@ -365,14 +400,18 @@ app.post('/api/auth/device-transfer/create', optionalAuth, async (req, res) => {
       expiresInMinutes: ttlMinutes,
       hasPassword: !!refreshedRaw.password_hash,
       token,
+      storageMode: storageInfo.mode,
+      persistentStorage: storageInfo.persistent,
       user: {
         ...computed,
         contact: refreshedRaw.contact,
         needsPasswordSync: !refreshedRaw.password_hash
       },
+      dailyStudyTime: refreshedRaw.daily_study_time || {},
       completedLessons: db.getUserCompletedLessons(refreshedRaw.id),
       verseProgress: db.getUserProgress(refreshedRaw.id),
-      friends: db.getFriends(refreshedRaw.id)
+      friends: db.getFriends(refreshedRaw.id),
+      customCourses: db.getUserCustomCourses(refreshedRaw.id)
     });
   } catch (err) {
     console.error('Device transfer create error:', err);
@@ -409,20 +448,26 @@ app.post('/api/auth/device-transfer/claim', async (req, res) => {
     }
 
     const syncedUser = db.syncUserStreak(user.id, localDate) || user;
+    await db.flush();
     const token = signUserToken(syncedUser);
     const stats = db.computeUserStats(syncedUser);
+    const storageInfo = db.getStorageInfo();
 
     res.json({
       message: `Signed in as ${syncedUser.username}! All your progress has been synced.`,
       token,
+      storageMode: storageInfo.mode,
+      persistentStorage: storageInfo.persistent,
       user: {
         ...stats,
         contact: syncedUser.contact,
         needsPasswordSync: !syncedUser.password_hash
       },
+      dailyStudyTime: syncedUser.daily_study_time || {},
       completedLessons: db.getUserCompletedLessons(syncedUser.id),
       verseProgress: db.getUserProgress(syncedUser.id),
-      friends: db.getFriends(syncedUser.id)
+      friends: db.getFriends(syncedUser.id),
+      customCourses: db.getUserCustomCourses(syncedUser.id)
     });
   } catch (err) {
     console.error('Device transfer claim error:', err);
@@ -431,21 +476,30 @@ app.post('/api/auth/device-transfer/claim', async (req, res) => {
 });
 
 // Sync client-side stats, completed lessons & verse progress up to the cloud DB
-app.post('/api/auth/sync-stats', authenticateToken, (req, res) => {
+app.post('/api/auth/sync-stats', authenticateToken, async (req, res) => {
   try {
     const synced = db.syncClientStats(req.user.id, req.body || {});
     if (!synced) {
       return res.status(404).json({ error: 'User not found' });
     }
+    await db.flush();
     const rawUser = db.findUserById(req.user.id);
+    const storageInfo = db.getStorageInfo();
     res.json({
       message: 'Stats synced to cloud',
+      storageMode: storageInfo.mode,
+      persistentStorage: storageInfo.persistent,
+      serverSyncedAt: new Date().toISOString(),
       user: {
         ...synced,
-        contact: rawUser ? rawUser.contact : ''
+        contact: rawUser ? rawUser.contact : '',
+        needsPasswordSync: rawUser ? !rawUser.password_hash : false
       },
+      dailyStudyTime: rawUser?.daily_study_time || {},
       completedLessons: db.getUserCompletedLessons(req.user.id),
-      verseProgress: db.getUserProgress(req.user.id)
+      verseProgress: db.getUserProgress(req.user.id),
+      friends: db.getFriends(req.user.id),
+      customCourses: db.getUserCustomCourses(req.user.id)
     });
   } catch (err) {
     console.error('Sync stats error:', err);
@@ -455,12 +509,13 @@ app.post('/api/auth/sync-stats', authenticateToken, (req, res) => {
 
 // ------------------- STREAK PROTECTION (100 COINS) -------------------
 
-app.post('/api/streak/repair', authenticateToken, (req, res) => {
+app.post('/api/streak/repair', authenticateToken, async (req, res) => {
   const { localDate } = req.body || {};
   const result = db.repairUserStreak(req.user.id, localDate);
   if (result.error) {
     return res.status(400).json({ error: result.error });
   }
+  await db.flush();
   const u = db.computeUserStats(result.user);
   res.json({
     message: `Your ${u.streak}-day streak has been restored!`,
@@ -468,11 +523,12 @@ app.post('/api/streak/repair', authenticateToken, (req, res) => {
   });
 });
 
-app.post('/api/streak/buy-freeze', authenticateToken, (req, res) => {
+app.post('/api/streak/buy-freeze', authenticateToken, async (req, res) => {
   const result = db.buyStreakFreeze(req.user.id);
   if (result.error) {
     return res.status(400).json({ error: result.error });
   }
+  await db.flush();
   const u = db.computeUserStats(result.user);
   res.json({
     message: 'Streak Freeze equipped! Your streak is protected if you miss a day.',
@@ -480,9 +536,10 @@ app.post('/api/streak/buy-freeze', authenticateToken, (req, res) => {
   });
 });
 
-app.post('/api/streak/dismiss-lost', authenticateToken, (req, res) => {
+app.post('/api/streak/dismiss-lost', authenticateToken, async (req, res) => {
   const raw = db.dismissLostStreak(req.user.id);
   if (!raw) return res.status(404).json({ error: 'User not found' });
+  await db.flush();
   const u = db.computeUserStats(raw);
   res.json({
     user: {
@@ -505,13 +562,21 @@ app.get('/api/users/search', optionalAuth, (req, res) => {
 });
 
 // Public Profile by Username (Duolingo style stats)
-app.get('/api/users/profile/:username', optionalAuth, (req, res) => {
+app.get('/api/users/profile/:username', optionalAuth, async (req, res) => {
   const { username } = req.params;
   const foundUser = db.findUserByUsername(username);
   if (!foundUser) {
     return res.status(404).json({ error: 'User not found' });
   }
-  const user = db.syncUserStreak(foundUser.id, req.query.localDate) || foundUser;
+  // Never mutate another user's streak from a public profile lookup (avoids UTC/cross-timezone wipes).
+  // Only evaluate streak expiration if the authenticated user is viewing their own profile with localDate.
+  const isSelf = !!(req.user && req.user.id === foundUser.id);
+  const user = isSelf && req.query.localDate
+    ? (db.syncUserStreak(foundUser.id, req.query.localDate) || foundUser)
+    : foundUser;
+  if (isSelf && req.query.localDate) {
+    await db.flush();
+  }
 
   const progress = db.getUserProgress(user.id);
   const completedLessons = db.getUserCompletedLessons(user.id);
@@ -551,7 +616,7 @@ app.get('/api/users/profile/:username', optionalAuth, (req, res) => {
 // ------------------- FRIENDS & HEAD-TO-HEAD -------------------
 
 // Add friend
-app.post('/api/friends/add', authenticateToken, (req, res) => {
+app.post('/api/friends/add', authenticateToken, async (req, res) => {
   const { friendUsername } = req.body;
   if (!friendUsername) {
     return res.status(400).json({ error: 'Username is required' });
@@ -570,8 +635,9 @@ app.post('/api/friends/add', authenticateToken, (req, res) => {
   if (!added) {
     return res.status(400).json({ error: 'Friend already added or error adding friend' });
   }
+  await db.flush();
 
-  res.json({ message: `Successfully added ${targetUser.username} as a friend!`, friend: targetUser });
+  res.json({ message: `Successfully added ${targetUser.username} as a friend!`, friend: db.computeUserStats(targetUser) });
 });
 
 // List friends
@@ -675,7 +741,7 @@ app.post('/api/challenges/:id/respond', optionalAuth, (req, res) => {
 });
 
 // Submit challenge score
-app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
+app.post('/api/challenges/:id/complete', optionalAuth, async (req, res) => {
   const challengeId = parseInt(req.params.id);
   const { score, timeSeconds, username, localDate, hitDailyTenMinBonus } = req.body;
 
@@ -691,6 +757,7 @@ app.post('/api/challenges/:id/complete', optionalAuth, (req, res) => {
   if (!updated) {
     return res.status(404).json({ error: 'Challenge not found' });
   }
+  await db.flush();
 
   res.json({ message: 'Score recorded!', challenge: updated.challenge, user: updated.user });
 });
@@ -781,7 +848,7 @@ app.get('/api/curriculum', optionalAuth, (req, res) => {
 });
 
 // Record completed lesson
-app.post('/api/lessons/complete', authenticateToken, (req, res) => {
+app.post('/api/lessons/complete', authenticateToken, async (req, res) => {
   const {
     lessonId,
     score,
@@ -826,6 +893,7 @@ app.post('/api/lessons/complete', authenticateToken, (req, res) => {
       }
     }
   }
+  await db.flush();
 
   res.json({
     message: 'Lesson completed successfully! XP and Coins awarded.',
@@ -839,12 +907,13 @@ app.post('/api/lessons/complete', authenticateToken, (req, res) => {
 });
 
 // Allow passing a unit exam after 3 failed attempts when user chooses to advance
-app.post('/api/lessons/pass-by-attempts', authenticateToken, (req, res) => {
+app.post('/api/lessons/pass-by-attempts', authenticateToken, async (req, res) => {
   const { lessonId, score = 0, localDate } = req.body || {};
   if (!lessonId) {
     return res.status(400).json({ error: 'Lesson ID is required' });
   }
   const user = db.passUnitExamByAttempts(req.user.id, lessonId, score, localDate);
+  await db.flush();
   res.json({ message: 'Unit exam marked as passed so you can advance.', user });
 });
 
@@ -862,17 +931,34 @@ app.post('/api/progress/verse-result', authenticateToken, (req, res) => {
 // Get user's custom review deck (Weak verses & Spaced Repetition pool)
 app.get('/api/progress/review-deck', authenticateToken, (req, res) => {
   const progress = db.getUserProgress(req.user.id);
-  const weakVerseIds = progress.filter(p => p.needs_review === 1).map(p => p.verse_id);
+  const weakProgress = progress.filter(p => p.needs_review === 1);
+  const weakVerseIds = new Set(weakProgress.map(p => p.verse_id));
 
-  const weakVerses = ALL_VERSES.filter(v => weakVerseIds.includes(v.id)).map(v => {
-    const p = progress.find(item => item.verse_id === v.id);
-    return {
+  // Include verses from built-in tracks AND the user's custom courses
+  const customCourseVerses = db.getUserCustomCourses(req.user.id)
+    .filter(c => !c.deletedAt)
+    .flatMap(c => [...(c.selectedVerses || []), ...(c.hardVerses || []), ...(c.learnedVerses || [])]);
+
+  const verseLookup = new Map();
+  for (const v of ALL_VERSES) {
+    if (v?.id && !verseLookup.has(v.id)) verseLookup.set(v.id, v);
+  }
+  for (const v of customCourseVerses) {
+    if (v?.id && !verseLookup.has(v.id)) verseLookup.set(v.id, v);
+  }
+
+  const weakVerses = [];
+  for (const vid of weakVerseIds) {
+    const v = verseLookup.get(vid);
+    if (!v) continue;
+    const p = weakProgress.find(item => item.verse_id === vid);
+    weakVerses.push({
       ...v,
       timesCorrect: p ? p.times_correct : 0,
       timesIncorrect: p ? p.times_incorrect : 0,
       daysLearned: p ? p.days_learned : 1
-    };
-  });
+    });
+  }
 
   res.json({
     weakVerses,
@@ -941,10 +1027,14 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(frontendDist, 'index.html'));
 });
 
-// Start Server
-app.listen(PORT, () => {
-  console.log(`=======================================================`);
-  console.log(`  KJV Bible Memory & Soul Winning API Running on port ${PORT}`);
-  console.log(`  Fundamental Independent Bible Believing Baptist Heritage`);
-  console.log(`=======================================================`);
+// Start Server after initializing persistent database (if configured)
+db.init().then(() => {
+  const storage = db.getStorageInfo();
+  app.listen(PORT, () => {
+    console.log(`=======================================================`);
+    console.log(`  KJV Bible Memory & Soul Winning API Running on port ${PORT}`);
+    console.log(`  Storage Mode: ${storage.mode} (${storage.usersCount} user(s))`);
+    console.log(`  Fundamental Independent Bible Believing Baptist Heritage`);
+    console.log(`=======================================================`);
+  });
 });

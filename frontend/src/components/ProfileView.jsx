@@ -19,7 +19,10 @@ import {
   Check,
   Lock,
   Eye,
-  EyeOff
+  EyeOff,
+  RefreshCw,
+  Cloud,
+  CloudOff
 } from 'lucide-react';
 import { api } from '../api';
 import { formatStudyTime, STREAK_KEEP_COST } from '../utils/rewards';
@@ -46,6 +49,11 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
   const [copiedCode, setCopiedCode] = useState(false);
   const syncSlowTimerRef = useRef(null);
 
+  // Live Cloud Sync status & one-tap Sync Now button
+  const [cloudSyncMeta, setCloudSyncMeta] = useState(() => api.getCloudSyncMeta());
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
+  const [manualSyncNotice, setManualSyncNotice] = useState(null);
+
   useEffect(() => {
     return () => {
       if (syncSlowTimerRef.current) clearTimeout(syncSlowTimerRef.current);
@@ -55,11 +63,48 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
   useEffect(() => {
     if (user) {
       loadProfile(user.username);
+      setCloudSyncMeta(api.getCloudSyncMeta());
     } else {
       setLoading(false);
     }
     api.getJourneys().then(j => setJourneys(j || []));
   }, [user]);
+
+  const handleManualCloudSync = async () => {
+    if (!user || user.isGuest || isManualSyncing) return;
+    setIsManualSyncing(true);
+    setManualSyncNotice(null);
+    try {
+      const res = await api.syncWithCloud({ forcePush: true, retries: 2 });
+      setCloudSyncMeta(api.getCloudSyncMeta());
+      if (res?.ok && res.user) {
+        if (onUserUpdated) onUserUpdated(res.user, { syncedFromCloud: true });
+        await loadProfile(res.user.username);
+        const detail = res.pulledUpdates && res.pushedUpdates
+          ? 'Merged cloud & device progress!'
+          : res.pulledUpdates
+            ? 'Pulled latest stats & progress from cloud!'
+            : res.pushedUpdates
+              ? 'Uploaded your latest stats & progress to cloud!'
+              : 'Up to date with the cloud server!';
+        setManualSyncNotice({ type: 'success', text: detail });
+      } else if (res?.needsAuth) {
+        setManualSyncNotice({
+          type: 'warn',
+          text: 'This device is in local-only mode. Tap "Sign In on Another Device / Sync to Cloud" below to link your account.'
+        });
+      } else {
+        setManualSyncNotice({
+          type: 'error',
+          text: res?.error || 'Could not reach the cloud server yet. Try again in a few seconds.'
+        });
+      }
+    } catch (err) {
+      setManualSyncNotice({ type: 'error', text: err?.message || 'Cloud sync failed.' });
+    } finally {
+      setIsManualSyncing(false);
+    }
+  };
 
   const loadProfile = async (uname) => {
     try {
@@ -136,8 +181,9 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
       setTransferResult(res);
       setSyncPassword('');
       if (res.user && onUserUpdated) {
-        onUserUpdated(res.user);
+        onUserUpdated(res.user, { syncedFromCloud: true });
       }
+      setCloudSyncMeta(api.getCloudSyncMeta());
     } catch (err) {
       setSyncError(err.message || 'Could not sync to cloud. Please try again.');
     } finally {
@@ -350,18 +396,75 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                 )}
 
                 {!user.isGuest && (
-                  <button
-                    onClick={openSyncModal}
-                    className="w-full py-2.5 px-4 btn-sanctuary rounded-xl font-bold text-xs flex items-center justify-center gap-2"
-                  >
-                    <Smartphone className="w-4 h-4 text-brass-200" />
-                    <span>Sign In on Another Device / Sync to Cloud</span>
-                    {user.needsPasswordSync && (
-                      <span className="px-1.5 py-0.5 bg-brass-400 text-ink-900 rounded text-[9px] font-black uppercase">
-                        Sync
-                      </span>
+                  <div className="p-3 rounded-xl bg-parchment-100/90 border border-parchment-300 text-left space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {cloudSyncMeta.isLocalOnlyToken || cloudSyncMeta.status === 'offline' || cloudSyncMeta.status === 'error' ? (
+                          <CloudOff className="w-4 h-4 text-wax-600 shrink-0" />
+                        ) : (
+                          <Cloud className="w-4 h-4 text-sanctuary-700 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <span className="text-[11px] font-black text-ink-900 block leading-tight">
+                            {isManualSyncing
+                              ? 'Syncing with Cloud...'
+                              : cloudSyncMeta.isLocalOnlyToken
+                                ? 'Local Session (Not Linked to Cloud)'
+                                : cloudSyncMeta.pending
+                                  ? 'Sync Pending — Tap to Upload'
+                                  : cloudSyncMeta.lastSyncedAt
+                                    ? 'Synced with Cloud'
+                                    : 'Cloud Sync Ready'}
+                          </span>
+                          <span className="text-[10px] text-ink-500 block truncate">
+                            {cloudSyncMeta.lastSyncedAt
+                              ? `Last synced ${new Date(cloudSyncMeta.lastSyncedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${cloudSyncMeta.persistentStorage === true ? ' • Permanent DB' : ''}`
+                              : 'Pull & push XP, streak, coins & lessons'}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleManualCloudSync}
+                        disabled={isManualSyncing}
+                        className="px-3 py-1.5 rounded-lg bg-sanctuary-700 hover:bg-sanctuary-800 text-parchment-50 font-bold text-[11px] flex items-center gap-1.5 shrink-0 disabled:opacity-50 transition"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isManualSyncing ? 'animate-spin' : ''}`} />
+                        <span>{isManualSyncing ? 'Syncing' : 'Sync Now'}</span>
+                      </button>
+                    </div>
+
+                    {cloudSyncMeta.persistentStorage === false && (
+                      <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-300/70 rounded-lg px-2.5 py-1.5 leading-snug">
+                        <strong>Note:</strong> Server is running on temporary free-tier disk storage. Set <code className="font-mono">DATABASE_URL</code> on Render for permanent cross-device sync.
+                      </p>
                     )}
-                  </button>
+
+                    {manualSyncNotice && (
+                      <p className={`text-[11px] font-semibold rounded-lg px-2.5 py-1.5 ${
+                        manualSyncNotice.type === 'success'
+                          ? 'bg-sanctuary-50 text-sanctuary-800 border border-sanctuary-200'
+                          : manualSyncNotice.type === 'warn'
+                            ? 'bg-brass-50 text-ink-800 border border-brass-300'
+                            : 'bg-wax-50 text-wax-700 border border-wax-500/30'
+                      }`}>
+                        {manualSyncNotice.text}
+                      </p>
+                    )}
+
+                    <button
+                      onClick={openSyncModal}
+                      className="w-full py-2.5 px-4 btn-sanctuary rounded-xl font-bold text-xs flex items-center justify-center gap-2"
+                    >
+                      <Smartphone className="w-4 h-4 text-brass-200" />
+                      <span>Sign In on Another Device / Get 6-Digit Code</span>
+                      {user.needsPasswordSync && (
+                        <span className="px-1.5 py-0.5 bg-brass-400 text-ink-900 rounded text-[9px] font-black uppercase">
+                          Sync
+                        </span>
+                      )}
+                    </button>
+                  </div>
                 )}
               </div>
             )}

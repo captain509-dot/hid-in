@@ -576,10 +576,10 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
     const v = (i) => verses[i % n];
     const consecutive = areVersesConsecutive(verses);
 
-    // Pick previous verses for in-lesson recap (rotated cleanly per lesson index)
+    // Pick previous / custom-mixed verses for in-lesson recap (rotated cleanly per lesson index)
     const prevList = Array.isArray(recapVerses) ? recapVerses.filter(Boolean) : [];
     const pickRecapVerse = (offset = 0) => {
-      if (prevList.length === 0) return null;
+      if (prevList.length === 0 || offset >= prevList.length) return null;
       return prevList[(lessonIdx - 1 + offset) % prevList.length];
     };
 
@@ -656,6 +656,19 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
           makeReverseRef(sv(5), pool, true)
         ];
       }
+    } else if (isExam && n === 1) {
+      // Single-verse Section Final Exam (e.g. 1-verse custom course) + woven Learned/Hard recap drills
+      const recapV = pickRecapVerse(0);
+      const recapV2 = pickRecapVerse(1);
+      drillList = [
+        makeRefMatch(v(0), pool),
+        makeFillBlank(v(0), 'middle'),
+        makePhraseComplete(v(0), pool, 'second_half'),
+        makeWordScramble(v(0), 'full'),
+        makeReverseRef(v(0), pool),
+        recapV ? makeWordScramble(recapV, pickPartialRecapChunkMode(), true) : null,
+        recapV2 ? makeRefMatch(recapV2, pool, true) : null
+      ];
     } else if (isExam) {
       // LESSON 8: UNIT GATEKEEPER EXAM (2-3 full verses from this section max, NO full-verse recaps, 80% to pass)
       const recapV = pickRecapVerse(0);
@@ -671,6 +684,52 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
         makePhraseComplete(v(0), pool, 'second_half'),
         recapV2 ? makeRefMatch(recapV2, pool, true) : makeReverseRef(v(n >= 2 ? 1 : 0), pool)
       ];
+    } else if (n === 1) {
+      // SINGLE-VERSE REGULAR LESSONS 1-7 (e.g. a 1-verse Custom Course): varied non-repetitive drills
+      // + woven-in Already Learned / Hard recap verses if selected by the user.
+      const recapV1 = pickRecapVerse(0);
+      const recapV2 = pickRecapVerse(1);
+      const singleChunkByLesson = {
+        1: 'first_third',
+        2: 'second_third',
+        3: 'last_third',
+        4: 'first_half',
+        5: 'second_half',
+        6: 'halves',
+        7: 'full'
+      };
+      const targetChunk = singleChunkByLesson[lessonIdx] || 'full';
+      const blankPos = lessonIdx <= 1 || lessonIdx === 4 ? 'start' : (lessonIdx === 3 || lessonIdx === 5 ? 'end' : 'middle');
+
+      if (targetChunk === 'halves') {
+        drillList = [
+          makeWordScramble(v(0), 'first_half'),
+          makePhraseComplete(v(0), pool, 'second_half'),
+          makeWordScramble(v(0), 'second_half'),
+          makeRefMatch(v(0), pool),
+          recapV1 ? makeWordScramble(recapV1, pickRecapChunkMode(), true) : makeReverseRef(v(0), pool),
+          recapV2 ? makeRefMatch(recapV2, pool, true) : null
+        ];
+      } else if (targetChunk === 'full') {
+        drillList = [
+          makeRefMatch(v(0), pool),
+          makePhraseComplete(v(0), pool, 'second_half'),
+          makeWordScramble(v(0), 'full'),
+          makeReverseRef(v(0), pool),
+          recapV1 ? makeWordScramble(recapV1, pickPartialRecapChunkMode(), true) : makeFillBlank(v(0), 'middle'),
+          recapV2 ? makePhraseComplete(recapV2, pool, pickHalfVerseMode(), true) : null
+        ];
+      } else {
+        drillList = [
+          makeReverseRef(v(0), pool),
+          makeWordScramble(v(0), targetChunk),
+          makeFillBlank(v(0), blankPos),
+          makePhraseComplete(v(0), pool, targetChunk),
+          makeRefMatch(v(0), pool),
+          recapV1 ? makeWordScramble(recapV1, pickRecapChunkMode(), true) : null,
+          recapV2 ? makeRefMatch(recapV2, pool, true) : null
+        ];
+      }
     } else {
       // REGULAR LESSONS 1-7: Progressive drills + built-in Recap of previously learned verses & sequence
       const recapV1 = pickRecapVerse(0);
@@ -1626,8 +1685,21 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
                   : `${currentQ.verse?.reference || 'KJV'} • KJV`}
             </div>
             {currentQ.isRecap && (
-              <div className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-100 text-emerald-900 rounded-lg text-[11px] font-extrabold uppercase tracking-wider">
-                <RefreshCw className="w-3 h-3" /> Recap
+              <div
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold uppercase tracking-wider ${
+                  currentQ.verse?.recapSource === 'hard'
+                    ? 'bg-rose-100 text-rose-900'
+                    : currentQ.verse?.recapSource === 'learned'
+                      ? 'bg-emerald-100 text-emerald-900'
+                      : 'bg-emerald-100 text-emerald-900'
+                }`}
+              >
+                <RefreshCw className="w-3 h-3" />{' '}
+                {currentQ.verse?.recapSource === 'hard'
+                  ? 'Hard Verse Review'
+                  : currentQ.verse?.recapSource === 'learned'
+                    ? 'Learned Recap'
+                    : 'Recap'}
               </div>
             )}
             {(currentQ.type === 'word_scramble' || currentQ.type === 'clause_complete') && currentQ.chunkMode && (

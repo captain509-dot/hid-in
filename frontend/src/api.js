@@ -1,4 +1,6 @@
 import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES, ALL_JOURNEYS, SOULWINNING_JOURNEY } from './data/seedCurriculum';
+import { normalizeRefKey, resolveVerseByIdSync, loadKjvBible } from './data/kjvBible';
+import { buildCustomJourney, dedupeVerses, suggestCustomCourseTitle } from './utils/customCourses';
 import {
   calculateLessonRewards,
   STREAK_KEEP_COST,
@@ -39,8 +41,53 @@ const STORAGE_KEYS = {
   ACTIVITY_DATES: 'kjv_activity_dates_v1',
   DAILY_LESSONS: 'kjv_daily_lesson_counts_v1',
   DAILY_STUDY_TIME: 'kjv_daily_study_time_v1',
-  UNIT_EXAM_ATTEMPTS: 'kjv_unit_exam_attempts_v1'
+  UNIT_EXAM_ATTEMPTS: 'kjv_unit_exam_attempts_v1',
+  PENDING_SYNC: 'kjv_pending_cloud_sync_v1',
+  SYNC_META: 'kjv_cloud_sync_meta_v1',
+  CUSTOM_COURSES: 'kjv_custom_courses_v1'
 };
+
+function markPendingCloudSync(user) {
+  if (!user || !user.username || user.isGuest) return;
+  const key = getUserActivityKey(user);
+  const map = getLocalData(STORAGE_KEYS.PENDING_SYNC, {});
+  map[key] = Date.now();
+  setLocalData(STORAGE_KEYS.PENDING_SYNC, map);
+}
+
+function clearPendingCloudSync(user) {
+  if (!user || !user.username) return;
+  const key = getUserActivityKey(user);
+  const map = getLocalData(STORAGE_KEYS.PENDING_SYNC, {});
+  if (map[key]) {
+    delete map[key];
+    setLocalData(STORAGE_KEYS.PENDING_SYNC, map);
+  }
+}
+
+function hasPendingCloudSyncForUser(user) {
+  if (!user || !user.username || user.isGuest) return false;
+  const key = getUserActivityKey(user);
+  const map = getLocalData(STORAGE_KEYS.PENDING_SYNC, {});
+  return !!map[key];
+}
+
+function getStoredSyncMeta() {
+  return getLocalData(STORAGE_KEYS.SYNC_META, {
+    status: 'idle',
+    lastSyncedAt: null,
+    storageMode: null,
+    persistentStorage: null,
+    lastError: null
+  });
+}
+
+function updateStoredSyncMeta(patch = {}) {
+  const prev = getStoredSyncMeta();
+  const next = { ...prev, ...patch };
+  setLocalData(STORAGE_KEYS.SYNC_META, next);
+  return next;
+}
 
 // Lightweight salted password verifier for offline/rehydration credential checks
 async function hashLocalPassword(username, password) {
@@ -380,8 +427,9 @@ function migrateAndRecoverUserLocalData(user) {
 }
 
 function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverVerseProgress = []) {
-  if (!user || !user.username || user.isGuest) return;
+  if (!user || !user.username || user.isGuest) return false;
   const ownerKey = getUserActivityKey(user);
+  let anyChanged = false;
 
   if (Array.isArray(serverCompletedLessons) && serverCompletedLessons.length > 0) {
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
@@ -424,7 +472,10 @@ function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverV
         }
       }
     }
-    if (changed) setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+    if (changed) {
+      setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+      anyChanged = true;
+    }
   }
 
   if (Array.isArray(serverVerseProgress) && serverVerseProgress.length > 0) {
@@ -456,14 +507,49 @@ function mergeServerProgressIntoLocal(user, serverCompletedLessons = [], serverV
           existing.times_correct = vp.times_correct;
           changed = true;
         }
+        if ((vp.times_incorrect || 0) > (existing.times_incorrect || 0)) {
+          existing.times_incorrect = vp.times_incorrect;
+          changed = true;
+        }
         if ((vp.days_learned || 0) > (existing.days_learned || 0)) {
           existing.days_learned = vp.days_learned;
           changed = true;
         }
       }
     }
-    if (changed) setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
+    if (changed) {
+      setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
+      anyChanged = true;
+    }
   }
+
+  return anyChanged;
+}
+
+function mergeServerDailyStudyTimeIntoLocal(user, serverDailyStudyTime) {
+  if (!user || !user.username || user.isGuest || !serverDailyStudyTime || typeof serverDailyStudyTime !== 'object') {
+    return false;
+  }
+  const ownerKey = getUserActivityKey(user);
+  const allStudy = getLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, {});
+  if (!allStudy[ownerKey] || typeof allStudy[ownerKey] !== 'object') {
+    allStudy[ownerKey] = {};
+  }
+  let changed = false;
+  for (const [dateKey, rec] of Object.entries(serverDailyStudyTime)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !rec || typeof rec !== 'object') continue;
+    const prev = allStudy[ownerKey][dateKey] || { seconds: 0, tenMinBonusClaimed: false };
+    const nextSec = Math.max(prev.seconds || 0, Math.round(Number(rec.seconds) || 0));
+    const nextClaimed = !!(prev.tenMinBonusClaimed || rec.tenMinBonusClaimed);
+    if (nextSec !== prev.seconds || nextClaimed !== prev.tenMinBonusClaimed) {
+      allStudy[ownerKey][dateKey] = { seconds: nextSec, tenMinBonusClaimed: nextClaimed };
+      changed = true;
+    }
+  }
+  if (changed) {
+    setLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, allStudy);
+  }
+  return changed;
 }
 
 function mergeServerFriendsIntoLocal(user, serverFriends = []) {
@@ -498,6 +584,69 @@ function mergeServerFriendsIntoLocal(user, serverFriends = []) {
   }
 
   if (changed) setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
+}
+
+function mergeServerCustomCoursesIntoLocal(user, serverCourses = []) {
+  if (!user || !user.username || user.isGuest || !Array.isArray(serverCourses) || serverCourses.length === 0) {
+    return false;
+  }
+  const ownerKey = getUserActivityKey(user);
+  const stored = getLocalData(STORAGE_KEYS.CUSTOM_COURSES, []);
+  let changed = false;
+
+  for (const sc of serverCourses) {
+    if (!sc || !sc.id) continue;
+    const idx = stored.findIndex(
+      c => c && c.id === sc.id && String(c.owner_username || '').toLowerCase() === ownerKey
+    );
+    const serverTs = Date.parse(sc.deletedAt || sc.updatedAt || sc.createdAt || '') || 0;
+    const normalized = {
+      id: sc.id,
+      owner_username: ownerKey,
+      title: sc.title || 'Custom Course',
+      selectedVerses: Array.isArray(sc.selectedVerses) ? sc.selectedVerses : [],
+      includeLearned: !!sc.includeLearned,
+      learnedVerses: Array.isArray(sc.learnedVerses) ? sc.learnedVerses : [],
+      includeHard: !!sc.includeHard,
+      hardVerses: Array.isArray(sc.hardVerses) ? sc.hardVerses : [],
+      createdAt: sc.createdAt || new Date().toISOString(),
+      updatedAt: sc.updatedAt || new Date().toISOString(),
+      deletedAt: sc.deletedAt || null
+    };
+    if (idx < 0) {
+      stored.push(normalized);
+      changed = true;
+    } else {
+      const localTs = Date.parse(stored[idx].deletedAt || stored[idx].updatedAt || stored[idx].createdAt || '') || 0;
+      if (serverTs > localTs) {
+        stored[idx] = normalized;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) setLocalData(STORAGE_KEYS.CUSTOM_COURSES, stored);
+  return changed;
+}
+
+function getAllStoredCustomCoursesForUser(user) {
+  if (!user || !user.username) return [];
+  const ownerKey = getUserActivityKey(user);
+  const stored = getLocalData(STORAGE_KEYS.CUSTOM_COURSES, []);
+  return stored.filter(
+    c => c && c.id && String(c.owner_username || '').toLowerCase() === ownerKey
+  );
+}
+
+function getAllCustomCourseVersesForUser(user) {
+  const courses = getAllStoredCustomCoursesForUser(user).filter(c => !c.deletedAt);
+  const out = [];
+  for (const c of courses) {
+    if (Array.isArray(c.selectedVerses)) out.push(...c.selectedVerses);
+    if (Array.isArray(c.learnedVerses)) out.push(...c.learnedVerses);
+    if (Array.isArray(c.hardVerses)) out.push(...c.hardVerses);
+  }
+  return out;
 }
 
 function getHarvestedDatesForUser(user) {
@@ -998,13 +1147,15 @@ export const api = {
       user = enrichUserWithLocalStats(user);
       setLocalData(STORAGE_KEYS.USER, user);
       syncUserToOfflineDb(user);
+      markPendingCloudSync(user);
     }
 
     try {
-      await this.request('/lessons/pass-by-attempts', {
+      const res = await this.request('/lessons/pass-by-attempts', {
         method: 'POST',
         body: JSON.stringify({ lessonId, score, localDate })
       });
+      if (res && user) clearPendingCloudSync(user);
     } catch (e) {
       console.warn('Syncing pass-by-attempts to cloud deferred:', e);
     }
@@ -1078,22 +1229,34 @@ export const api = {
         merged.avg_accuracy = localUser.avg_accuracy;
       }
 
-      // Respect local coin spends / streak freeze updates if newer than server
+      // Respect local coin spends / streak freeze updates if newer than server,
+      // AND never let a freshly restarted server (with lower XP/levels) clobber higher local coins!
       const localCoins = getCoinsValue(localUser);
       const serverCoins = getCoinsValue(serverUser);
-      const localCoinTs = localUser.coins_updated_at || localUser.gems_updated_at || 0;
-      const serverCoinTs = serverUser.coins_updated_at || serverUser.gems_updated_at || 0;
-      if (localCoinTs > serverCoinTs) {
+      const localCoinTs = Number(localUser.coins_updated_at || localUser.gems_updated_at || 0);
+      const serverCoinTs = Number(serverUser.coins_updated_at || serverUser.gems_updated_at || 0);
+      const serverLaggingBehind =
+        (localUser.xp || 0) > (serverUser.xp || 0) ||
+        (localUser.levels_passed || 0) > (serverUser.levels_passed || 0);
+
+      if (localCoinTs > serverCoinTs || (serverLaggingBehind && localCoins > serverCoins)) {
         merged.coins = localCoins;
         merged.gems = localCoins;
-        merged.streak_freezes = localUser.streak_freezes ?? merged.streak_freezes ?? 0;
+        merged.streak_freezes = Math.max(localUser.streak_freezes || 0, serverUser.streak_freezes || 0);
         merged.lost_streak = localUser.lost_streak ?? 0;
         merged.lost_streak_date = localUser.lost_streak_date ?? null;
-        merged.coins_updated_at = localCoinTs;
-        merged.gems_updated_at = localCoinTs;
+        merged.coins_updated_at = Math.max(localCoinTs, Date.now());
+        merged.gems_updated_at = merged.coins_updated_at;
+      } else if (serverCoinTs === 0 && localCoins > serverCoins) {
+        merged.coins = localCoins;
+        merged.gems = localCoins;
+        merged.coins_updated_at = localCoinTs || Date.now();
+        merged.gems_updated_at = merged.coins_updated_at;
       } else {
         merged.coins = serverCoins;
         merged.gems = serverCoins;
+        merged.coins_updated_at = serverCoinTs;
+        merged.gems_updated_at = serverCoinTs;
       }
       if ((localUser.lost_streak || 0) > 0 && !(merged.streak > 0) && !merged.lost_streak) {
         merged.lost_streak = localUser.lost_streak;
@@ -1148,6 +1311,7 @@ export const api = {
     });
     setLocalData(STORAGE_KEYS.USER, user);
     syncUserToOfflineDb(user);
+    markPendingCloudSync(user);
 
     try {
       const res = await this.request('/streak/repair', {
@@ -1158,6 +1322,7 @@ export const api = {
         const synced = enrichUserWithLocalStats({ ...user, ...res.user, coins_updated_at: Date.now() });
         setLocalData(STORAGE_KEYS.USER, synced);
         syncUserToOfflineDb(synced);
+        clearPendingCloudSync(synced);
         return { message: res.message, user: synced };
       }
     } catch {}
@@ -1186,6 +1351,7 @@ export const api = {
     });
     setLocalData(STORAGE_KEYS.USER, user);
     syncUserToOfflineDb(user);
+    markPendingCloudSync(user);
 
     try {
       const res = await this.request('/streak/buy-freeze', {
@@ -1196,6 +1362,7 @@ export const api = {
         const synced = enrichUserWithLocalStats({ ...user, ...res.user, coins_updated_at: Date.now() });
         setLocalData(STORAGE_KEYS.USER, synced);
         syncUserToOfflineDb(synced);
+        clearPendingCloudSync(synced);
         return { message: res.message, user: synced };
       }
     } catch {}
@@ -1412,7 +1579,16 @@ export const api = {
         saveRecentAccount(serverRes.user.username, serverRes.user.contact || localMatch?.contact || '');
         mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
         mergeServerFriendsIntoLocal(serverRes.user, serverRes.friends);
+        mergeServerDailyStudyTimeIntoLocal(serverRes.user, serverRes.dailyStudyTime);
+        mergeServerCustomCoursesIntoLocal(serverRes.user, serverRes.customCourses);
         const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
+        updateStoredSyncMeta({
+          status: 'synced',
+          lastSyncedAt: new Date().toISOString(),
+          storageMode: serverRes.storageMode || null,
+          persistentStorage: typeof serverRes.persistentStorage === 'boolean' ? serverRes.persistentStorage : null,
+          lastError: null
+        });
         this.pushLocalStatsToServer(synced || serverRes.user).catch(() => {});
         return { ...serverRes, user: synced || serverRes.user };
       }
@@ -1596,6 +1772,9 @@ export const api = {
     const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []).filter(
       f => f && f.username && (!f.owner_username || f.owner_username.toLowerCase() === ownerKey)
     );
+    const allStudy = getLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, {});
+    const userStudyTime = (allStudy && typeof allStudy[ownerKey] === 'object') ? allStudy[ownerKey] : {};
+    const localCustomCourses = getAllStoredCustomCoursesForUser(current);
 
     const res = await this.request('/auth/device-transfer/create', {
       method: 'POST',
@@ -1605,6 +1784,7 @@ export const api = {
         contact: current.contact || '',
         password: password || '',
         localDate: getLocalDateString(),
+        dailyStudyTime: userStudyTime,
         stats: {
           xp: current.xp || 0,
           coins: getCoinsValue(current),
@@ -1637,7 +1817,8 @@ export const api = {
           needs_review: !!p.needs_review,
           days_learned: p.days_learned || 1
         })),
-        friendUsernames: localFriends.map(f => f.username)
+        friendUsernames: localFriends.map(f => f.username),
+        customCourses: localCustomCourses
       })
     });
 
@@ -1662,6 +1843,7 @@ export const api = {
       saveRecentAccount(res.user.username, extra.contact);
       mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
       mergeServerFriendsIntoLocal(res.user, res.friends);
+      mergeServerCustomCoursesIntoLocal(res.user, res.customCourses);
       syncedUser = this.reconcileServerUser(res.user) || res.user;
     }
 
@@ -1708,14 +1890,53 @@ export const api = {
     saveRecentAccount(res.user.username, extra.contact);
     mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
     mergeServerFriendsIntoLocal(res.user, res.friends);
+    mergeServerDailyStudyTimeIntoLocal(res.user, res.dailyStudyTime);
+    mergeServerCustomCoursesIntoLocal(res.user, res.customCourses);
     const synced = this.reconcileServerUser(res.user, { allowAccountSwitch: true });
+    clearPendingCloudSync(synced || res.user);
+    updateStoredSyncMeta({
+      status: 'synced',
+      lastSyncedAt: new Date().toISOString(),
+      storageMode: res.storageMode || null,
+      persistentStorage: typeof res.persistentStorage === 'boolean' ? res.persistentStorage : null,
+      lastError: null
+    });
     return {
       ...res,
       user: synced || res.user
     };
   },
 
-  async pushLocalStatsToServer(userOverride = null) {
+  getCloudSyncMeta() {
+    const user = this.getUser();
+    const token = this.getToken();
+    const meta = getStoredSyncMeta();
+    const isLocalOnlyToken = !!(user && !user.isGuest && (!token || token.startsWith('local-jwt-')));
+    return {
+      ...meta,
+      pending: hasPendingCloudSyncForUser(user),
+      isLocalOnlyToken
+    };
+  },
+
+  hasPendingCloudSync() {
+    return hasPendingCloudSyncForUser(this.getUser());
+  },
+
+  async requestWithColdStartRetry(endpoint, options = {}, maxRetries = 2) {
+    let attempt = 0;
+    while (attempt <= maxRetries) {
+      const res = await this.request(endpoint, options);
+      if (res !== null) return res;
+      attempt += 1;
+      if (attempt <= maxRetries) {
+        await new Promise(resolve => setTimeout(resolve, 2500 * attempt));
+      }
+    }
+    return null;
+  },
+
+  async pushLocalStatsToServer(userOverride = null, { retries = 1 } = {}) {
     const token = this.getToken();
     if (!token || token.startsWith('local-jwt-')) return null;
 
@@ -1732,115 +1953,301 @@ export const api = {
     const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []).filter(
       f => f && f.username && (!f.owner_username || f.owner_username.toLowerCase() === ownerKey)
     );
+    const allStudy = getLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, {});
+    const userStudyTime = (allStudy && typeof allStudy[ownerKey] === 'object') ? allStudy[ownerKey] : {};
+    const localCustomCourses = getAllStoredCustomCoursesForUser(current);
 
     try {
-      const res = await this.request('/auth/sync-stats', {
-        method: 'POST',
-        timeoutMs: 30000,
-        body: JSON.stringify({
-          localDate: getLocalDateString(),
-          stats: {
-            xp: current.xp || 0,
-            coins: getCoinsValue(current),
-            gems: getCoinsValue(current),
-            streak: current.streak || 0,
-            longest_streak: current.longest_streak || current.streak || 0,
-            last_active_date: current.last_active_date || null,
-            streak_freezes: current.streak_freezes || 0,
-            coins_updated_at: current.coins_updated_at || current.gems_updated_at || 0,
-            total_time_seconds: current.total_time_seconds || 0,
-            levels_passed: current.levels_passed || 0,
-            accuracy_sum: current.accuracy_sum || 0,
-            accuracy_count: current.accuracy_count || 0,
-            duel_wins: current.duel_wins || 0
-          },
-          completedLessons: completed
-            .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
-            .map(c => ({
-              lesson_id: c.lesson_id,
-              score: c.score,
-              passed: c.passed !== false,
-              passed_by_attempts: !!c.passed_by_attempts,
-              elapsed_seconds: c.elapsed_seconds || 0,
-              completed_at: c.completed_at
+      const res = await this.requestWithColdStartRetry(
+        '/auth/sync-stats',
+        {
+          method: 'POST',
+          timeoutMs: 35000,
+          body: JSON.stringify({
+            localDate: getLocalDateString(),
+            dailyStudyTime: userStudyTime,
+            stats: {
+              xp: current.xp || 0,
+              coins: getCoinsValue(current),
+              gems: getCoinsValue(current),
+              streak: current.streak || 0,
+              longest_streak: current.longest_streak || current.streak || 0,
+              last_active_date: current.last_active_date || null,
+              streak_freezes: current.streak_freezes || 0,
+              coins_updated_at: current.coins_updated_at || current.gems_updated_at || 0,
+              total_time_seconds: current.total_time_seconds || 0,
+              levels_passed: current.levels_passed || 0,
+              accuracy_sum: current.accuracy_sum || 0,
+              accuracy_count: current.accuracy_count || 0,
+              duel_wins: current.duel_wins || 0
+            },
+            completedLessons: completed
+              .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
+              .map(c => ({
+                lesson_id: c.lesson_id,
+                score: c.score,
+                passed: c.passed !== false,
+                passed_by_attempts: !!c.passed_by_attempts,
+                elapsed_seconds: c.elapsed_seconds || 0,
+                completed_at: c.completed_at
+              })),
+            verseProgress: progress.map(p => ({
+              verse_id: p.verse_id,
+              times_correct: p.times_correct || 0,
+              times_incorrect: p.times_incorrect || 0,
+              needs_review: !!p.needs_review,
+              days_learned: p.days_learned || 1
             })),
-          verseProgress: progress.map(p => ({
-            verse_id: p.verse_id,
-            times_correct: p.times_correct || 0,
-            times_incorrect: p.times_incorrect || 0,
-            needs_review: !!p.needs_review,
-            days_learned: p.days_learned || 1
-          })),
-          friendUsernames: localFriends.map(f => f.username)
-        })
-      });
+            friendUsernames: localFriends.map(f => f.username),
+            customCourses: localCustomCourses
+          })
+        },
+        retries
+      );
       if (res?.user) {
         if (current.username.toLowerCase() === res.user.username?.toLowerCase()) {
           mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
+          mergeServerFriendsIntoLocal(res.user, res.friends);
+          mergeServerDailyStudyTimeIntoLocal(res.user, res.dailyStudyTime);
+          mergeServerCustomCoursesIntoLocal(res.user, res.customCourses);
         }
+        clearPendingCloudSync(current);
+        updateStoredSyncMeta({
+          status: 'synced',
+          lastSyncedAt: res.serverSyncedAt || new Date().toISOString(),
+          storageMode: res.storageMode || null,
+          persistentStorage: typeof res.persistentStorage === 'boolean' ? res.persistentStorage : null,
+          lastError: null
+        });
         return this.reconcileServerUser(res.user);
       }
-    } catch {}
+    } catch (err) {
+      updateStoredSyncMeta({
+        status: 'error',
+        lastError: err?.message || 'Could not push stats to cloud'
+      });
+    }
     return null;
   },
 
-  async getMe() {
+  async syncWithCloud({ forcePush = false, retries = 2 } = {}) {
     const activeLocal = this.syncStreak();
-    if (!this.getToken()) return activeLocal;
+    if (!activeLocal || activeLocal.isGuest) {
+      return { ok: false, user: activeLocal, pulledUpdates: false, pushedUpdates: false };
+    }
+
+    const token = this.getToken();
+    if (!token || token.startsWith('local-jwt-')) {
+      updateStoredSyncMeta({
+        status: 'needs_auth',
+        lastError: 'Signed in locally only. Use "Sign In on Another Device / Sync to Cloud" to link with the cloud server.'
+      });
+      return {
+        ok: false,
+        needsAuth: true,
+        user: activeLocal,
+        pulledUpdates: false,
+        pushedUpdates: false
+      };
+    }
+
+    updateStoredSyncMeta({ status: 'syncing', lastError: null });
     const localDate = getLocalDateString();
+
     try {
-      const serverUser = await this.request(`/auth/me?localDate=${encodeURIComponent(localDate)}`);
-      if (serverUser && serverUser.username) {
-        // Guard against stale JWT resolving to a different user on an outdated server
-        if (
-          activeLocal &&
-          activeLocal.username &&
-          !activeLocal.isGuest &&
-          serverUser.username.toLowerCase() !== activeLocal.username.toLowerCase()
-        ) {
-          console.warn(
-            `[Hid In] Ignored mismatched /auth/me user "${serverUser.username}" for active "${activeLocal.username}"`
-          );
-          return activeLocal;
-        }
-        if (serverUser.refreshedToken) {
-          this.setToken(serverUser.refreshedToken);
-        }
-        mergeServerProgressIntoLocal(serverUser, serverUser.completedLessons, serverUser.verseProgress);
-        mergeServerFriendsIntoLocal(serverUser, serverUser.friends);
-        const {
-          completedLessons: serverCompletedList,
-          verseProgress: serverProgressList,
-          friends: _serverFriends,
-          refreshedToken: _refreshedToken,
-          ...cleanServerUser
-        } = serverUser;
-        const reconciled = this.reconcileServerUser(cleanServerUser);
-        const localCompletedCount = reconciled
-          ? getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(c => recordBelongsToUser(c, reconciled)).length
-          : 0;
-        const localProgressCount = reconciled
-          ? getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(p => recordBelongsToUser(p, reconciled)).length
-          : 0;
-        const serverCompletedCount = Array.isArray(serverCompletedList) ? serverCompletedList.length : 0;
-        const serverProgressCount = Array.isArray(serverProgressList) ? serverProgressList.length : 0;
-        // If this device has higher stats/progress than the cloud DB, push them up so other players see them!
-        const localAhead = reconciled && (
+      const serverUser = await this.requestWithColdStartRetry(
+        `/auth/me?localDate=${encodeURIComponent(localDate)}`,
+        { timeoutMs: 35000 },
+        retries
+      );
+
+      if (!serverUser || !serverUser.username) {
+        updateStoredSyncMeta({
+          status: 'offline',
+          lastError: 'Cloud server is waking up or unreachable. Your progress is safely saved locally and will retry.'
+        });
+        return { ok: false, offline: true, user: activeLocal, pulledUpdates: false, pushedUpdates: false };
+      }
+
+      // Guard against stale JWT resolving to a different user on an outdated server
+      if (
+        activeLocal.username &&
+        serverUser.username.toLowerCase() !== activeLocal.username.toLowerCase()
+      ) {
+        console.warn(
+          `[Hid In] Ignored mismatched /auth/me user "${serverUser.username}" for active "${activeLocal.username}"`
+        );
+        return { ok: false, user: activeLocal, pulledUpdates: false, pushedUpdates: false };
+      }
+
+      if (serverUser.refreshedToken) {
+        this.setToken(serverUser.refreshedToken);
+      }
+
+      const pulledProgress = mergeServerProgressIntoLocal(
+        serverUser,
+        serverUser.completedLessons,
+        serverUser.verseProgress
+      );
+      mergeServerFriendsIntoLocal(serverUser, serverUser.friends);
+      const pulledStudy = mergeServerDailyStudyTimeIntoLocal(serverUser, serverUser.dailyStudyTime);
+      const pulledCustomCourses = mergeServerCustomCoursesIntoLocal(serverUser, serverUser.customCourses);
+
+      const {
+        completedLessons: serverCompletedList = [],
+        verseProgress: serverProgressList = [],
+        friends: serverFriendsList = [],
+        customCourses: serverCustomCoursesList = [],
+        dailyStudyTime: _serverDailyStudyTime,
+        refreshedToken: _refreshedToken,
+        storageMode = null,
+        persistentStorage = null,
+        serverSyncedAt = null,
+        ...cleanServerUser
+      } = serverUser;
+
+      const prevXp = activeLocal.xp || 0;
+      const prevLevels = activeLocal.levels_passed || 0;
+      const prevStreak = activeLocal.streak || 0;
+      const prevCoins = getCoinsValue(activeLocal);
+
+      let reconciled = this.reconcileServerUser(cleanServerUser);
+      const statsChangedFromServer = !!(
+        reconciled &&
+        ((reconciled.xp || 0) !== prevXp ||
+          (reconciled.levels_passed || 0) !== prevLevels ||
+          (reconciled.streak || 0) !== prevStreak ||
+          getCoinsValue(reconciled) !== prevCoins)
+      );
+      const pulledUpdates = !!(pulledProgress || pulledStudy || pulledCustomCourses || statsChangedFromServer);
+
+      // Thorough set-based comparison to see if this device has ANY data the cloud server lacks
+      const ownerKey = getUserActivityKey(reconciled);
+      const localPassedLessons = reconciled
+        ? getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(
+            c => recordBelongsToUser(c, reconciled) && c.passed !== false && c.lesson_id !== 'review-session'
+          )
+        : [];
+      const serverPassedIds = new Set(
+        (Array.isArray(serverCompletedList) ? serverCompletedList : [])
+          .filter(c => c && c.lesson_id && c.passed !== false && c.lesson_id !== 'review-session')
+          .map(c => c.lesson_id)
+      );
+      const hasMissingServerLessons = localPassedLessons.some(c => !serverPassedIds.has(c.lesson_id));
+
+      const localProgress = reconciled
+        ? getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(p => recordBelongsToUser(p, reconciled))
+        : [];
+      const serverProgMap = new Map(
+        (Array.isArray(serverProgressList) ? serverProgressList : [])
+          .filter(p => p && p.verse_id)
+          .map(p => [p.verse_id, p])
+      );
+      const hasAheadVerseProgress = localProgress.some(p => {
+        const sp = serverProgMap.get(p.verse_id);
+        return !sp || (p.times_correct || 0) > (sp.times_correct || 0) || (p.days_learned || 0) > (sp.days_learned || 0);
+      });
+
+      const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []).filter(
+        f => f && f.username && f.owner_username && f.owner_username.toLowerCase() === ownerKey
+      );
+      const serverFriendNames = new Set(
+        (Array.isArray(serverFriendsList) ? serverFriendsList : [])
+          .filter(f => f && f.username)
+          .map(f => f.username.toLowerCase())
+      );
+      const hasMissingServerFriends = localFriends.some(f => !serverFriendNames.has(f.username.toLowerCase()));
+
+      const localCustomCourses = getAllStoredCustomCoursesForUser(reconciled);
+      const serverCourseTsMap = new Map(
+        (Array.isArray(serverCustomCoursesList) ? serverCustomCoursesList : [])
+          .filter(c => c && c.id)
+          .map(c => [c.id, Date.parse(c.deletedAt || c.updatedAt || c.createdAt || '') || 0])
+      );
+      const hasAheadCustomCourses = localCustomCourses.some(c => {
+        const localTs = Date.parse(c.deletedAt || c.updatedAt || c.createdAt || '') || 0;
+        const srvTs = serverCourseTsMap.get(c.id);
+        return srvTs === undefined || localTs > srvTs;
+      });
+
+      const localCoins = getCoinsValue(reconciled);
+      const serverCoins = getCoinsValue(cleanServerUser);
+      const localCoinTs = Number(reconciled?.coins_updated_at || reconciled?.gems_updated_at || 0);
+      const serverCoinTs = Number(cleanServerUser.coins_updated_at || cleanServerUser.gems_updated_at || 0);
+      const localCoinsAhead =
+        (localCoinTs > serverCoinTs && localCoins !== serverCoins) ||
+        (serverCoinTs === 0 && localCoins > serverCoins);
+
+      const localAhead = !!(
+        forcePush ||
+        hasPendingCloudSyncForUser(reconciled) ||
+        (reconciled && (
           (reconciled.xp || 0) > (cleanServerUser.xp || 0) ||
           (reconciled.streak || 0) > (cleanServerUser.streak || 0) ||
+          (reconciled.longest_streak || 0) > (cleanServerUser.longest_streak || 0) ||
           (reconciled.levels_passed || 0) > (cleanServerUser.levels_passed || 0) ||
           (reconciled.verses_practiced || 0) > (cleanServerUser.verses_practiced || 0) ||
+          (reconciled.verses_mastered || 0) > (cleanServerUser.verses_mastered || 0) ||
           (reconciled.total_time_seconds || 0) > (cleanServerUser.total_time_seconds || 0) ||
-          localCompletedCount > serverCompletedCount ||
-          localProgressCount > serverProgressCount
-        );
-        if (localAhead) {
-          this.pushLocalStatsToServer(reconciled).catch(() => {});
+          (reconciled.duel_wins || 0) > (cleanServerUser.duel_wins || 0) ||
+          (reconciled.accuracy_count || 0) > (cleanServerUser.accuracy_count || 0) ||
+          (reconciled.streak_freezes || 0) > (cleanServerUser.streak_freezes || 0) ||
+          (reconciled.last_active_date && reconciled.last_active_date > (cleanServerUser.last_active_date || '')) ||
+          localCoinsAhead ||
+          hasMissingServerLessons ||
+          hasAheadVerseProgress ||
+          hasMissingServerFriends ||
+          hasAheadCustomCourses
+        ))
+      );
+
+      let pushedUpdates = false;
+      if (localAhead && reconciled) {
+        const pushed = await this.pushLocalStatsToServer(reconciled, { retries: 1 });
+        if (pushed) {
+          reconciled = pushed;
+          pushedUpdates = true;
         }
-        return reconciled;
+      } else {
+        clearPendingCloudSync(reconciled || activeLocal);
+        updateStoredSyncMeta({
+          status: 'synced',
+          lastSyncedAt: serverSyncedAt || new Date().toISOString(),
+          storageMode,
+          persistentStorage,
+          lastError: null
+        });
       }
-    } catch {}
-    return activeLocal || this.syncStreak();
+
+      const finalMeta = getStoredSyncMeta();
+      return {
+        ok: true,
+        user: reconciled,
+        pulledUpdates,
+        pushedUpdates,
+        storageMode: finalMeta.storageMode,
+        persistentStorage: finalMeta.persistentStorage,
+        lastSyncedAt: finalMeta.lastSyncedAt
+      };
+    } catch (err) {
+      updateStoredSyncMeta({
+        status: err?.status === 401 || err?.status === 403 ? 'needs_auth' : 'error',
+        lastError: err?.message || 'Cloud sync failed'
+      });
+      return {
+        ok: false,
+        needsAuth: err?.status === 401 || err?.status === 403,
+        error: err?.message || 'Cloud sync failed',
+        user: activeLocal,
+        pulledUpdates: false,
+        pushedUpdates: false
+      };
+    }
+  },
+
+  async getMe() {
+    const result = await this.syncWithCloud({ forcePush: false, retries: 2 });
+    return result?.user || this.syncStreak();
   },
 
   // ---------------- CURRICULUM, JOURNEYS & LESSONS (Instant Local Access) ----------------
@@ -1853,21 +2260,246 @@ export const api = {
     if (id) localStorage.setItem(STORAGE_KEYS.ACTIVE_JOURNEY, id);
   },
 
+  // ---------------- CUSTOM COURSES ----------------
+
+  getCustomCourses() {
+    const user = this.getUser();
+    if (!user) return [];
+    return getAllStoredCustomCoursesForUser(user)
+      .filter(c => !c.deletedAt)
+      .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+  },
+
+  getCustomCourseById(courseId) {
+    if (!courseId) return null;
+    return this.getCustomCourses().find(c => c.id === courseId) || null;
+  },
+
+  saveCustomCourse({
+    id = null,
+    title = '',
+    selectedVerses = [],
+    includeLearned = false,
+    learnedVerses = [],
+    includeHard = false,
+    hardVerses = []
+  } = {}) {
+    const user = this.getUser();
+    if (!user) throw new Error('Sign in first to save a Custom Course.');
+    const cleanSelected = dedupeVerses(selectedVerses);
+    if (cleanSelected.length === 0) {
+      throw new Error('Please choose at least 1 Bible verse for your Custom Course.');
+    }
+
+    const ownerKey = getUserActivityKey(user);
+    const stored = getLocalData(STORAGE_KEYS.CUSTOM_COURSES, []);
+    const nowIso = new Date().toISOString();
+    const courseId = id || `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const cleanTitle = (title || '').trim() || suggestCustomCourseTitle(cleanSelected);
+
+    const existingIdx = stored.findIndex(
+      c => c && c.id === courseId && String(c.owner_username || '').toLowerCase() === ownerKey
+    );
+
+    const record = {
+      id: courseId,
+      owner_username: ownerKey,
+      title: cleanTitle,
+      selectedVerses: cleanSelected,
+      includeLearned: !!includeLearned,
+      learnedVerses: includeLearned ? dedupeVerses(learnedVerses) : [],
+      includeHard: !!includeHard,
+      hardVerses: includeHard ? dedupeVerses(hardVerses) : [],
+      createdAt: existingIdx >= 0 ? (stored[existingIdx].createdAt || nowIso) : nowIso,
+      updatedAt: nowIso,
+      deletedAt: null
+    };
+
+    if (existingIdx >= 0) {
+      stored[existingIdx] = record;
+    } else {
+      stored.push(record);
+    }
+
+    setLocalData(STORAGE_KEYS.CUSTOM_COURSES, stored);
+    markPendingCloudSync(user);
+    this.pushLocalStatsToServer(user, { retries: 1 }).catch(() => {});
+    return record;
+  },
+
+  deleteCustomCourse(courseId) {
+    const user = this.getUser();
+    if (!user || !courseId) return false;
+    const ownerKey = getUserActivityKey(user);
+    const stored = getLocalData(STORAGE_KEYS.CUSTOM_COURSES, []);
+    const idx = stored.findIndex(
+      c => c && c.id === courseId && String(c.owner_username || '').toLowerCase() === ownerKey
+    );
+    if (idx < 0) return false;
+
+    const nowIso = new Date().toISOString();
+    stored[idx] = {
+      ...stored[idx],
+      deletedAt: nowIso,
+      updatedAt: nowIso
+    };
+    setLocalData(STORAGE_KEYS.CUSTOM_COURSES, stored);
+
+    if (this.getActiveJourneyId() === courseId) {
+      this.setActiveJourneyId('soulwinning');
+    }
+
+    markPendingCloudSync(user);
+    this.pushLocalStatsToServer(user, { retries: 1 }).catch(() => {});
+    return true;
+  },
+
+  async getUserVersePools() {
+    const user = this.getUser();
+    if (!user) return { learnedVerses: [], hardVerses: [] };
+    migrateAndRecoverUserLocalData(user);
+
+    // Ensure full KJV Bible lookup is available for any custom OT/NT verses in user_progress
+    try {
+      await loadKjvBible();
+    } catch {}
+
+    const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(p => recordBelongsToUser(p, user));
+    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(
+      c => recordBelongsToUser(c, user) && c.passed !== false && c.lesson_id !== 'review-session'
+    );
+    const customVerses = getAllCustomCourseVersesForUser(user);
+
+    // Also harvest verses from any passed built-in or custom lessons so "Already Learned"
+    // captures verses the user studied even if individual verse_progress rows weren't logged yet.
+    const completedLessonIds = new Set(completed.map(c => c.lesson_id));
+    const versesFromPassedLessons = [];
+    const customJourneys = this.getCustomCourses().map(buildCustomJourney).filter(Boolean);
+    for (const j of [...ALL_JOURNEYS, ...customJourneys]) {
+      for (const u of j.units || []) {
+        for (const l of u.lessons || []) {
+          if (completedLessonIds.has(l.id) && Array.isArray(l.verses)) {
+            versesFromPassedLessons.push(...l.verses);
+          }
+        }
+      }
+    }
+
+    const extraPool = [...customVerses, ...versesFromPassedLessons];
+    const progressById = new Map();
+    for (const p of progress) {
+      if (p?.verse_id) progressById.set(p.verse_id, p);
+    }
+
+    const hardMap = new Map();
+    const learnedMap = new Map();
+
+    // 1. Classify verses from user_progress
+    for (const p of progress) {
+      const v = resolveVerseByIdSync(p.verse_id, extraPool);
+      if (!v || !v.reference || !v.text) continue;
+      const refKey = normalizeRefKey(v.reference);
+      const enriched = {
+        ...v,
+        timesCorrect: p.times_correct || 0,
+        timesIncorrect: p.times_incorrect || 0,
+        needsReview: !!p.needs_review,
+        daysLearned: p.days_learned || 1
+      };
+
+      // Hard verses: flagged needs_review OR missed at least once
+      if (p.needs_review || (p.times_incorrect || 0) > 0) {
+        const prev = hardMap.get(refKey);
+        if (!prev || (enriched.timesIncorrect > prev.timesIncorrect) || (enriched.needsReview && !prev.needsReview)) {
+          hardMap.set(refKey, enriched);
+        }
+      }
+
+      // Already learned verses: practiced correctly at least once & not currently stuck in needs_review
+      if ((p.times_correct || 0) > 0 && !p.needs_review) {
+        const prev = learnedMap.get(refKey);
+        if (!prev || enriched.timesCorrect > prev.timesCorrect) {
+          learnedMap.set(refKey, enriched);
+        }
+      }
+    }
+
+    // 2. Also include verses from passed lessons in Already Learned (if not currently flagged hard/needs_review)
+    for (const v of versesFromPassedLessons) {
+      if (!v || !v.reference || !v.text) continue;
+      const refKey = normalizeRefKey(v.reference);
+      const p = v.id ? progressById.get(v.id) : null;
+      if (p?.needs_review) continue;
+      if (!learnedMap.has(refKey)) {
+        learnedMap.set(refKey, {
+          ...v,
+          timesCorrect: p ? (p.times_correct || 1) : 1,
+          timesIncorrect: p ? (p.times_incorrect || 0) : 0,
+          needsReview: false,
+          daysLearned: p ? (p.days_learned || 1) : 1
+        });
+      }
+    }
+
+    const hardVerses = Array.from(hardMap.values()).sort((a, b) => {
+      if (a.needsReview !== b.needsReview) return a.needsReview ? -1 : 1;
+      if ((b.timesIncorrect || 0) !== (a.timesIncorrect || 0)) {
+        return (b.timesIncorrect || 0) - (a.timesIncorrect || 0);
+      }
+      return String(a.reference).localeCompare(String(b.reference));
+    });
+
+    const learnedVerses = Array.from(learnedMap.values()).sort((a, b) => {
+      const aMastered = (a.timesCorrect || 0) >= 3 ? 1 : 0;
+      const bMastered = (b.timesCorrect || 0) >= 3 ? 1 : 0;
+      if (bMastered !== aMastered) return bMastered - aMastered;
+      if ((b.timesCorrect || 0) !== (a.timesCorrect || 0)) {
+        return (b.timesCorrect || 0) - (a.timesCorrect || 0);
+      }
+      return String(a.reference).localeCompare(String(b.reference));
+    });
+
+    return { learnedVerses, hardVerses };
+  },
+
   async getJourneys() {
-    return ALL_JOURNEYS.map(j => ({
+    const customJourneys = this.getCustomCourses()
+      .map(buildCustomJourney)
+      .filter(Boolean)
+      .map(j => ({
+        id: j.id,
+        title: j.title,
+        shortName: j.shortName,
+        category: j.category,
+        description: j.description,
+        icon: j.icon,
+        isCustom: true,
+        verseCount: j.verseCount,
+        learnedRecapCount: j.learnedRecapCount,
+        hardRecapCount: j.hardRecapCount,
+        totalUnits: j.totalUnits,
+        courseData: j.courseData
+      }));
+
+    const builtIn = ALL_JOURNEYS.map(j => ({
       id: j.id,
       title: j.title,
       shortName: j.shortName,
       category: j.category,
       description: j.description,
       icon: j.icon,
+      isCustom: false,
       totalUnits: j.totalUnits || (j.units ? j.units.length : 0)
     }));
+
+    return [...customJourneys, ...builtIn];
   },
 
   async getCurriculum(journeyId = null) {
     const targetId = journeyId || this.getActiveJourneyId();
-    const found = ALL_JOURNEYS.find(j => j.id === targetId) || SOULWINNING_JOURNEY;
+    const customCourse = this.getCustomCourseById(targetId);
+    const builtCustom = customCourse ? buildCustomJourney(customCourse) : null;
+    const found = builtCustom || ALL_JOURNEYS.find(j => j.id === targetId) || SOULWINNING_JOURNEY;
     const units = found.units || CURRICULUM;
     const journeyMeta = {
       id: found.id,
@@ -1875,33 +2507,40 @@ export const api = {
       shortName: found.shortName,
       category: found.category,
       description: found.description,
-      icon: found.icon
+      icon: found.icon,
+      isCustom: !!found.isCustom,
+      verseCount: found.verseCount,
+      learnedRecapCount: found.learnedRecapCount || 0,
+      hardRecapCount: found.hardRecapCount || 0,
+      courseData: found.courseData || null
     };
 
     // Fetch server completion & verse progress to merge onto the authoritative bundled curriculum
     const serverLessonStatus = new Map();
     const serverVerseProgress = new Map();
-    try {
-      const res = await this.request(`/curriculum?journeyId=${encodeURIComponent(targetId)}`);
-      if (res && Array.isArray(res.units)) {
-        for (const u of res.units) {
-          for (const l of (u.lessons || [])) {
-            if (l.isCompleted || l.score != null || l.passedByAttempts) {
-              serverLessonStatus.set(l.id, {
-                isCompleted: !!l.isCompleted,
-                score: l.score ?? null,
-                passedByAttempts: !!l.passedByAttempts
-              });
-            }
-            for (const v of (l.verses || [])) {
-              if (v && v.id && (v.daysLearned || v.timesCorrect || v.timesIncorrect || v.needsReview)) {
-                serverVerseProgress.set(v.id, v);
+    if (!found.isCustom) {
+      try {
+        const res = await this.request(`/curriculum?journeyId=${encodeURIComponent(targetId)}`);
+        if (res && Array.isArray(res.units)) {
+          for (const u of res.units) {
+            for (const l of (u.lessons || [])) {
+              if (l.isCompleted || l.score != null || l.passedByAttempts) {
+                serverLessonStatus.set(l.id, {
+                  isCompleted: !!l.isCompleted,
+                  score: l.score ?? null,
+                  passedByAttempts: !!l.passedByAttempts
+                });
+              }
+              for (const v of (l.verses || [])) {
+                if (v && v.id && (v.daysLearned || v.timesCorrect || v.timesIncorrect || v.needsReview)) {
+                  serverVerseProgress.set(v.id, v);
+                }
               }
             }
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     // Always merge offline/local progress strictly for the currently signed-in account
     const currentUser = this.getUser();
@@ -2122,36 +2761,60 @@ export const api = {
       }
     }
 
-    // 2. Sync to cloud server in background
+    if (user) {
+      markPendingCloudSync(user);
+    }
+
+    // 2. Sync to cloud server (with extended timeout & full-state push if server lagged/restarted)
     try {
-      const res = await this.request('/lessons/complete', {
-        method: 'POST',
-        body: JSON.stringify({
-          lessonId,
-          score,
-          verseResults,
-          localDate,
-          elapsedSeconds: elapsedSec,
-          isUnitCompletion: isSectionFinal,
-          isSectionFinal,
-          isPassed,
-          passedByAttempts,
-          isReviewLesson,
-          wasAlreadyCompleted,
-          isFirstLessonOfDay,
-          hitDailyTenMinBonus,
-          hitThreeLessonBonus,
-          lessonsTodayCount
-        })
-      });
+      const res = await this.requestWithColdStartRetry(
+        '/lessons/complete',
+        {
+          method: 'POST',
+          timeoutMs: 35000,
+          body: JSON.stringify({
+            lessonId,
+            score,
+            verseResults,
+            localDate,
+            elapsedSeconds: elapsedSec,
+            isUnitCompletion: isSectionFinal,
+            isSectionFinal,
+            isPassed,
+            passedByAttempts,
+            isReviewLesson,
+            wasAlreadyCompleted,
+            isFirstLessonOfDay,
+            hitDailyTenMinBonus,
+            hitThreeLessonBonus,
+            lessonsTodayCount
+          })
+        },
+        1
+      );
       if (res && res.user && user) {
         // Only merge server user if it matches the currently signed-in username
         const serverMatchesActive =
           !res.user.username ||
           res.user.username.toLowerCase() === user.username.toLowerCase();
+        const serverLagging =
+          serverMatchesActive &&
+          ((res.user.xp || 0) < (user.xp || 0) ||
+            (res.user.levels_passed || 0) < (user.levels_passed || 0) ||
+            (res.user.streak || 0) < (user.streak || 0));
+
         const reconciled = serverMatchesActive
-          ? this.reconcileServerUser({ ...user, ...res.user })
+          ? this.reconcileServerUser(res.user)
           : user;
+
+        if (serverLagging) {
+          // Server was missing prior history (e.g. restarted) — push complete local history up immediately
+          this.pushLocalStatsToServer(reconciled || user, { retries: 1 }).catch(() => {});
+        } else {
+          clearPendingCloudSync(reconciled || user);
+          updateStoredSyncMeta({ status: 'synced', lastSyncedAt: new Date().toISOString(), lastError: null });
+        }
+
         return {
           ...res,
           reward,
@@ -2182,31 +2845,39 @@ export const api = {
   },
 
   async getReviewDeck() {
+    const user = this.getUser();
+    const customVerses = user ? getAllCustomCourseVersesForUser(user) : [];
+    const byId = new Map();
+
+    // Always include local weak verses first so newly missed custom OT/NT verses appear immediately
+    if (user) {
+      const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
+      const userProg = progress.filter(p => recordBelongsToUser(p, user));
+      for (const p of userProg.filter(item => item.needs_review)) {
+        if (!p?.verse_id) continue;
+        const v = resolveVerseByIdSync(p.verse_id, customVerses);
+        if (!v) continue;
+        byId.set(v.id, {
+          ...v,
+          timesCorrect: p.times_correct || 0,
+          timesIncorrect: p.times_incorrect || 0,
+          daysLearned: p.days_learned || 1
+        });
+      }
+    }
+
     try {
       const res = await this.request('/progress/review-deck');
-      if (res && res.weakVerses) return res;
+      if (res && Array.isArray(res.weakVerses)) {
+        for (const sv of res.weakVerses) {
+          if (sv?.id && !byId.has(sv.id)) {
+            byId.set(sv.id, sv);
+          }
+        }
+      }
     } catch {}
 
-    // Offline Failover
-    const user = this.getUser();
-    if (!user) return { weakVerses: [], totalCount: 0 };
-
-    const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []);
-    const userProg = progress.filter(p => recordBelongsToUser(p, user));
-    const weakVerseIds = userProg
-      .filter(p => p.needs_review)
-      .map(p => p.verse_id);
-
-    const weakVerses = ALL_VERSES.filter(v => weakVerseIds.includes(v.id)).map(v => {
-      const p = userProg.find(item => item.verse_id === v.id);
-      return {
-        ...v,
-        timesCorrect: p ? p.times_correct : 0,
-        timesIncorrect: p ? p.times_incorrect : 0,
-        daysLearned: p ? p.days_learned : 1
-      };
-    });
-
+    const weakVerses = Array.from(byId.values());
     return { weakVerses, totalCount: weakVerses.length };
   },
 
@@ -2307,9 +2978,17 @@ export const api = {
                 return b;
               })
             : res.badges;
+          const localCoinTs = Number(currUser.coins_updated_at || currUser.gems_updated_at || 0);
+          const serverCoinTs = Number(res.coins_updated_at || res.gems_updated_at || 0);
+          const displayCoins =
+            localCoinTs > serverCoinTs || (serverCoinTs === 0 && getCoinsValue(currUser) > getCoinsValue(res))
+              ? getCoinsValue(currUser)
+              : getCoinsValue(res);
           return {
             ...res,
-            coins: getCoinsValue(res),
+            xp: Math.max(res.xp || 0, currUser.xp || 0),
+            coins: displayCoins,
+            gems: displayCoins,
             streak: bestStreak,
             longest_streak: Math.max(res.longest_streak || 0, currUser.longest_streak || 0, bestStreak),
             total_time_seconds: Math.max(res.total_time_seconds || 0, currUser.total_time_seconds || 0),
@@ -2666,6 +3345,7 @@ export const api = {
       });
       setLocalData(STORAGE_KEYS.USER, user);
       syncUserToOfflineDb(user);
+      markPendingCloudSync(user);
     }
     const username = user ? user.username : '';
     try {
@@ -2681,7 +3361,12 @@ export const api = {
       });
       if (res) {
         if (res.user && user && (!res.user.username || res.user.username.toLowerCase() === user.username.toLowerCase())) {
-          this.reconcileServerUser({ ...user, ...res.user });
+          const reconciled = this.reconcileServerUser(res.user);
+          if ((res.user.xp || 0) < (user.xp || 0)) {
+            this.pushLocalStatsToServer(reconciled || user, { retries: 1 }).catch(() => {});
+          } else {
+            clearPendingCloudSync(reconciled || user);
+          }
         }
         return {
           ...res,

@@ -26,5 +26,11 @@ Thumbs.db
 .idea/
 *.log
 
+# Environment secrets
+.env
+.env.*
+!.env.example
+
 # Local project memory database
 project_memory.db*
+.neon

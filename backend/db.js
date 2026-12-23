@@ -1,6 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import pg from 'pg';
+
+const { Pool } = pg;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,32 +22,201 @@ const defaultData = {
   challenges: [],
   submitted_responses: [],
   reset_tokens: [],
-  device_transfers: []
+  device_transfers: [],
+  custom_courses: []
 };
 
-function readDb() {
+function normalizeDbData(parsed) {
+  const base = parsed && typeof parsed === 'object' ? parsed : {};
+  return {
+    users: Array.isArray(base.users) ? base.users : [],
+    user_progress: Array.isArray(base.user_progress) ? base.user_progress : [],
+    completed_lessons: Array.isArray(base.completed_lessons) ? base.completed_lessons : [],
+    friends: Array.isArray(base.friends) ? base.friends : [],
+    challenges: Array.isArray(base.challenges) ? base.challenges : [],
+    submitted_responses: Array.isArray(base.submitted_responses) ? base.submitted_responses : [],
+    reset_tokens: Array.isArray(base.reset_tokens) ? base.reset_tokens : [],
+    device_transfers: Array.isArray(base.device_transfers) ? base.device_transfers : [],
+    custom_courses: Array.isArray(base.custom_courses) ? base.custom_courses : []
+  };
+}
+
+let pgPool = null;
+let stateCache = null;
+let storageMode = 'ephemeral-json';
+let storageReady = false;
+let lastPersistedAt = null;
+let lastStorageError = null;
+let persistChain = Promise.resolve();
+
+function readLocalFileDb() {
   try {
     if (!fs.existsSync(DB_FILE)) {
-      fs.writeFileSync(DB_FILE, JSON.stringify(defaultData, null, 2), 'utf-8');
-      return defaultData;
+      const fresh = normalizeDbData(defaultData);
+      fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2), 'utf-8');
+      return fresh;
     }
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed.device_transfers)) parsed.device_transfers = [];
-    if (!Array.isArray(parsed.reset_tokens)) parsed.reset_tokens = [];
-    return parsed;
+    return normalizeDbData(JSON.parse(raw));
   } catch (err) {
     console.error('Error reading database file, resetting to default:', err);
-    return defaultData;
+    return normalizeDbData(defaultData);
   }
 }
 
-function writeDb(data) {
+function writeLocalFileDb(data) {
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
   } catch (err) {
     console.error('Error writing database file:', err);
   }
+}
+
+function loadEnvFilesIfNeeded() {
+  if (process.env.DATABASE_URL) return;
+  const candidateFiles = [
+    path.join(__dirname, '.env.local'),
+    path.join(__dirname, '.env'),
+    path.join(__dirname, '..', '.env.local'),
+    path.join(__dirname, '..', '.env')
+  ];
+  for (const filePath of candidateFiles) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const lines = fs.readFileSync(filePath, 'utf-8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim();
+        let val = line.slice(eqIdx + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (key && !(key in process.env)) {
+          process.env[key] = val;
+        }
+      }
+      if (process.env.DATABASE_URL) return;
+    } catch {}
+  }
+}
+
+async function initDatabase() {
+  loadEnvFilesIfNeeded();
+  const connStr = (process.env.DATABASE_URL || '').trim();
+  const localSeed = readLocalFileDb();
+
+  if (!connStr) {
+    stateCache = localSeed;
+    storageMode = 'ephemeral-json';
+    storageReady = true;
+    console.log('[DB] Using local JSON storage (set DATABASE_URL for permanent PostgreSQL persistence).');
+    return;
+  }
+
+  try {
+    const isLocalHost =
+      connStr.includes('localhost') ||
+      connStr.includes('127.0.0.1') ||
+      connStr.includes('sslmode=disable');
+
+    pgPool = new Pool({
+      connectionString: connStr,
+      ssl: isLocalHost ? false : { rejectUnauthorized: false },
+      max: 5,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 15000
+    });
+
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS app_state (
+        id INTEGER PRIMARY KEY,
+        data JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    const existing = await pgPool.query('SELECT data, updated_at FROM app_state WHERE id = 1');
+    if (existing.rows.length > 0 && existing.rows[0].data) {
+      stateCache = normalizeDbData(existing.rows[0].data);
+      lastPersistedAt = existing.rows[0].updated_at ? new Date(existing.rows[0].updated_at).toISOString() : new Date().toISOString();
+      writeLocalFileDb(stateCache);
+      console.log(`[DB] Connected to PostgreSQL — loaded ${stateCache.users.length} account(s).`);
+    } else {
+      stateCache = localSeed;
+      await pgPool.query(
+        'INSERT INTO app_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()',
+        [JSON.stringify(stateCache)]
+      );
+      lastPersistedAt = new Date().toISOString();
+      console.log(`[DB] Connected to PostgreSQL — initialized with ${stateCache.users.length} seed account(s).`);
+    }
+
+    storageMode = 'postgres';
+    storageReady = true;
+    lastStorageError = null;
+  } catch (err) {
+    console.error('[DB] PostgreSQL initialization failed, falling back to local JSON:', err.message);
+    lastStorageError = err.message;
+    pgPool = null;
+    stateCache = localSeed;
+    storageMode = 'ephemeral-json';
+    storageReady = true;
+  }
+}
+
+function readDb() {
+  if (pgPool && stateCache) {
+    return stateCache;
+  }
+  const loaded = readLocalFileDb();
+  stateCache = loaded;
+  return loaded;
+}
+
+function writeDb(data) {
+  const normalized = normalizeDbData(data);
+  stateCache = normalized;
+  writeLocalFileDb(normalized);
+
+  if (pgPool) {
+    const snapshot = JSON.stringify(normalized);
+    persistChain = persistChain
+      .then(async () => {
+        await pgPool.query(
+          'INSERT INTO app_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()',
+          [snapshot]
+        );
+        lastPersistedAt = new Date().toISOString();
+        lastStorageError = null;
+      })
+      .catch((err) => {
+        console.error('[DB] Error persisting to PostgreSQL:', err.message);
+        lastStorageError = err.message;
+      });
+  } else {
+    lastPersistedAt = new Date().toISOString();
+  }
+}
+
+async function flushDatabase() {
+  try {
+    await persistChain;
+  } catch {}
+}
+
+function getStorageInfo() {
+  const data = readDb();
+  return {
+    mode: storageMode,
+    persistent: storageMode === 'postgres',
+    ready: storageReady,
+    usersCount: Array.isArray(data.users) ? data.users.length : 0,
+    lastPersistedAt,
+    lastError: lastStorageError
+  };
 }
 
 const STREAK_KEEP_COST = 100;
@@ -219,9 +391,16 @@ function diffCalendarDays(earlierDateStr, laterDateStr) {
   return Math.round((utc2 - utc1) / (1000 * 60 * 60 * 24));
 }
 
+function isValidLocalDate(localDate) {
+  return typeof localDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(localDate.trim());
+}
+
 function applyStreakExpiration(user, localDate) {
   if (!user) return false;
-  const today = getEffectiveDate(localDate);
+  // Never expire a user's streak using UTC server time when the client did not pass
+  // their local calendar date — otherwise US users lose streaks every evening at 00:00 UTC!
+  if (!isValidLocalDate(localDate)) return false;
+  const today = localDate.trim();
   if (!user.last_active_date) return false;
   const diffDays = diffCalendarDays(user.last_active_date, today);
   if (diffDays !== null && diffDays > 1 && (user.streak || 0) > 0) {
@@ -329,6 +508,8 @@ function computeUserStats(data, user) {
     gems: coins, // backwards-compatible alias
     total_time_seconds,
     levels_passed,
+    accuracy_sum: user.accuracy_sum || 0,
+    accuracy_count: user.accuracy_count || 0,
     avg_accuracy,
     verses_practiced,
     verses_mastered,
@@ -338,11 +519,15 @@ function computeUserStats(data, user) {
     lost_streak: user.lost_streak || 0,
     lost_streak_date: user.lost_streak_date || null,
     streak_saved_date: user.streak_saved_date || null,
-    coins_updated_at: user.coins_updated_at || user.gems_updated_at || 0
+    coins_updated_at: user.coins_updated_at || user.gems_updated_at || 0,
+    last_synced_at: user.last_synced_at || null
   };
 }
 
 export const db = {
+  init: initDatabase,
+  flush: flushDatabase,
+  getStorageInfo,
   get: readDb,
   save: writeDb,
   computeUserStats(user) {
@@ -580,20 +765,52 @@ export const db = {
       }
     }
 
-    // Respect newer coin / streak freeze timestamp
+    // Respect genuinely newer coin / streak freeze timestamp without inflating timestamp with Date.now()
+    // (Inflating with Date.now() would let a stale device overwrite a newer device's coins!)
     const incomingCoins = typeof stats.coins === 'number' ? stats.coins : stats.gems;
-    const incomingTs = stats.coins_updated_at || stats.gems_updated_at || 0;
-    const serverTs = user.coins_updated_at || user.gems_updated_at || 0;
+    const incomingTs = Number(stats.coins_updated_at || stats.gems_updated_at || 0);
+    const serverTs = Number(user.coins_updated_at || user.gems_updated_at || 0);
     if (typeof incomingCoins === 'number' && Number.isFinite(incomingCoins)) {
-      if (incomingTs > serverTs || (serverTs === 0 && incomingCoins > getUserCoins(user))) {
+      const incomingIsNewer = incomingTs > 0 && incomingTs > serverTs;
+      const serverUnstampedHigher = serverTs === 0 && incomingCoins > getUserCoins(user);
+      if (incomingIsNewer || serverUnstampedHigher) {
         user.coins = incomingCoins;
         user.gems = incomingCoins;
-        user.coins_updated_at = Math.max(incomingTs, Date.now());
-        user.gems_updated_at = user.coins_updated_at;
+        if (incomingTs > 0) {
+          user.coins_updated_at = incomingTs;
+          user.gems_updated_at = incomingTs;
+        }
         if (typeof stats.streak_freezes === 'number') {
-          user.streak_freezes = Math.max(user.streak_freezes || 0, stats.streak_freezes);
+          user.streak_freezes = incomingIsNewer
+            ? Math.max(0, stats.streak_freezes)
+            : Math.max(user.streak_freezes || 0, stats.streak_freezes);
         }
         changed = true;
+      }
+    }
+    if (
+      typeof stats.streak_freezes === 'number' &&
+      stats.streak_freezes > (user.streak_freezes || 0) &&
+      incomingTs >= serverTs
+    ) {
+      user.streak_freezes = stats.streak_freezes;
+      changed = true;
+    }
+
+    // Merge daily study time map (taking max seconds & claimed flag per date)
+    if (payload.dailyStudyTime && typeof payload.dailyStudyTime === 'object') {
+      if (!user.daily_study_time || typeof user.daily_study_time !== 'object') {
+        user.daily_study_time = {};
+      }
+      for (const [dateKey, rec] of Object.entries(payload.dailyStudyTime)) {
+        if (!isValidLocalDate(dateKey) || !rec || typeof rec !== 'object') continue;
+        const prev = user.daily_study_time[dateKey] || { seconds: 0, tenMinBonusClaimed: false };
+        const nextSec = Math.max(prev.seconds || 0, Math.round(Number(rec.seconds) || 0));
+        const nextClaimed = !!(prev.tenMinBonusClaimed || rec.tenMinBonusClaimed);
+        if (nextSec !== prev.seconds || nextClaimed !== prev.tenMinBonusClaimed) {
+          user.daily_study_time[dateKey] = { seconds: nextSec, tenMinBonusClaimed: nextClaimed };
+          changed = true;
+        }
       }
     }
 
@@ -675,8 +892,16 @@ export const db = {
             existing.times_correct = vp.times_correct;
             changed = true;
           }
+          if ((vp.times_incorrect || 0) > (existing.times_incorrect || 0)) {
+            existing.times_incorrect = vp.times_incorrect;
+            changed = true;
+          }
           if ((vp.days_learned || 0) > (existing.days_learned || 0)) {
             existing.days_learned = vp.days_learned;
+            changed = true;
+          }
+          if (vp.needs_review === false && existing.needs_review === 1 && (existing.times_correct || 0) >= 3) {
+            existing.needs_review = 0;
             changed = true;
           }
         }
@@ -705,10 +930,53 @@ export const db = {
       }
     }
 
+    // Merge user's custom courses (by course id + latest updatedAt/deletedAt timestamp)
+    if (Array.isArray(payload.customCourses) && payload.customCourses.length > 0) {
+      if (!Array.isArray(data.custom_courses)) data.custom_courses = [];
+      for (const incoming of payload.customCourses) {
+        if (!incoming || !incoming.id || typeof incoming.id !== 'string') continue;
+        const existingIdx = data.custom_courses.findIndex(
+          c => c.user_id === userId && c.id === incoming.id
+        );
+        const incomingTs = Date.parse(incoming.deletedAt || incoming.updatedAt || incoming.createdAt || '') || 0;
+        const normalizedCourse = {
+          id: incoming.id,
+          user_id: userId,
+          title: String(incoming.title || 'Custom Course').slice(0, 120),
+          selectedVerses: Array.isArray(incoming.selectedVerses) ? incoming.selectedVerses : [],
+          includeLearned: !!incoming.includeLearned,
+          learnedVerses: Array.isArray(incoming.learnedVerses) ? incoming.learnedVerses : [],
+          includeHard: !!incoming.includeHard,
+          hardVerses: Array.isArray(incoming.hardVerses) ? incoming.hardVerses : [],
+          createdAt: incoming.createdAt || new Date().toISOString(),
+          updatedAt: incoming.updatedAt || new Date().toISOString(),
+          deletedAt: incoming.deletedAt || null
+        };
+        if (existingIdx < 0) {
+          data.custom_courses.push(normalizedCourse);
+          changed = true;
+        } else {
+          const existing = data.custom_courses[existingIdx];
+          const existingTs = Date.parse(existing.deletedAt || existing.updatedAt || existing.createdAt || '') || 0;
+          if (incomingTs > existingTs) {
+            data.custom_courses[existingIdx] = normalizedCourse;
+            changed = true;
+          }
+        }
+      }
+    }
+
     if (changed) {
+      user.last_synced_at = new Date().toISOString();
       writeDb(data);
     }
     return computeUserStats(data, user);
+  },
+
+  getUserCustomCourses(userId) {
+    const data = readDb();
+    if (!Array.isArray(data.custom_courses)) return [];
+    return data.custom_courses.filter(c => c.user_id === userId);
   },
 
   searchUsers(query, excludeUserId) {

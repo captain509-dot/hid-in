@@ -38,18 +38,42 @@ export default function App() {
   useEffect(() => {
     api.wakeServer();
     const cachedUser = api.syncStreak() || api.getUser();
+    let lastCloudSyncAt = 0;
+
+    const runCloudSync = async ({ force = false } = {}) => {
+      if (!api.getToken()) return;
+      const cooldown = api.hasPendingCloudSync() ? 10000 : 25000;
+      if (!force && Date.now() - lastCloudSyncAt < cooldown) return;
+      lastCloudSyncAt = Date.now();
+
+      try {
+        const res = await api.syncWithCloud({ forcePush: false, retries: force ? 2 : 1 });
+        if (res?.user) {
+          setUser(prev => {
+            if (!prev) return res.user;
+            if (prev.username?.toLowerCase() !== res.user.username?.toLowerCase()) return prev;
+            return res.user;
+          });
+          if (res.pulledUpdates) {
+            setCurriculumVersion(v => v + 1);
+            setDuelVersion(v => v + 1);
+            api.getReviewDeck().then(deck => {
+              if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
+            });
+          }
+        }
+      } catch {}
+    };
+
     if (cachedUser) {
       setUser(cachedUser);
-      api.getMe().then(fresh => {
-        if (fresh) setUser(fresh);
-      });
+      runCloudSync({ force: true });
       api.getReviewDeck().then(deck => {
         if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
       });
     }
     setIsInitialized(true);
 
-    let lastCloudSyncAt = Date.now();
     const handleResume = () => {
       if (document.visibilityState === 'hidden') return;
       const refreshed = api.syncStreak();
@@ -62,26 +86,28 @@ export default function App() {
           return prev;
         });
       }
-      // Keep cloud server synced with this device when returning to the app
-      if (Date.now() - lastCloudSyncAt > 30000 && api.getToken()) {
-        lastCloudSyncAt = Date.now();
-        api.getMe().then(fresh => {
-          if (fresh) {
-            setUser(prev => {
-              if (!prev) return fresh;
-              if (prev.username?.toLowerCase() !== fresh.username?.toLowerCase()) return prev;
-              return fresh;
-            });
-          }
-        }).catch(() => {});
-      }
+      runCloudSync({ force: false });
     };
+
+    const handleOnline = () => {
+      runCloudSync({ force: true });
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      if (api.hasPendingCloudSync() || Date.now() - lastCloudSyncAt > 60000) {
+        runCloudSync({ force: false });
+      }
+    }, 15000);
 
     document.addEventListener('visibilitychange', handleResume);
     window.addEventListener('focus', handleResume);
+    window.addEventListener('online', handleOnline);
     return () => {
+      clearInterval(syncInterval);
       document.removeEventListener('visibilitychange', handleResume);
       window.removeEventListener('focus', handleResume);
+      window.removeEventListener('online', handleOnline);
     };
   }, []);
 
@@ -556,8 +582,15 @@ export default function App() {
             onOpenAuth={() => openAuthModal('login')}
             onStartDuelLesson={handleStartDuelLesson}
             onOpenStreakShop={() => setIsStreakShopOpen(true)}
-            onUserUpdated={(updatedUser) => {
+            onUserUpdated={(updatedUser, { syncedFromCloud = false } = {}) => {
               if (updatedUser) setUser(updatedUser);
+              if (syncedFromCloud) {
+                setCurriculumVersion(v => v + 1);
+                setDuelVersion(v => v + 1);
+                api.getReviewDeck().then(deck => {
+                  if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
+                });
+              }
             }}
           />
         )}

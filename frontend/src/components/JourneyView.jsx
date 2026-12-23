@@ -13,10 +13,15 @@ import {
   ChevronRight,
   ScrollText,
   RefreshCw,
-  Clock
+  Clock,
+  Plus,
+  Pencil,
+  Trash2,
+  Sparkles
 } from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
+import CustomCourseBuilderModal from './CustomCourseBuilderModal';
 import {
   DAILY_STUDY_GOAL_SECONDS,
   DAILY_STUDY_GOAL_BONUS_XP,
@@ -30,6 +35,9 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
   const [activeJourney, setActiveJourney] = useState(null);
   const [journeysList, setJourneysList] = useState([]);
   const [isJourneyPickerOpen, setIsJourneyPickerOpen] = useState(false);
+  const [isCustomBuilderOpen, setIsCustomBuilderOpen] = useState(false);
+  const [editingCourse, setEditingCourse] = useState(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [selectedStage, setSelectedStage] = useState(null);
 
@@ -57,8 +65,49 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
     sound.tap();
     api.setActiveJourneyId(journeyId);
     setIsJourneyPickerOpen(false);
+    setConfirmDeleteId(null);
     setLoading(true);
     await loadCurriculum(journeyId);
+  };
+
+  const handleOpenNewCustomCourse = () => {
+    sound.tap();
+    setEditingCourse(null);
+    setIsJourneyPickerOpen(false);
+    setIsCustomBuilderOpen(true);
+  };
+
+  const handleEditCustomCourse = (courseObj) => {
+    sound.tap();
+    setEditingCourse(courseObj || null);
+    setIsJourneyPickerOpen(false);
+    setIsCustomBuilderOpen(true);
+  };
+
+  const handleDeleteCustomCourse = async (courseId) => {
+    sound.tap();
+    const wasActive = activeJourney?.id === courseId;
+    api.deleteCustomCourse(courseId);
+    setConfirmDeleteId(null);
+    if (wasActive) {
+      setLoading(true);
+      await loadCurriculum('soulwinning');
+    } else {
+      const jList = await api.getJourneys();
+      setJourneysList(jList || []);
+    }
+  };
+
+  const handleCustomCourseSaved = async (savedCourse) => {
+    setIsCustomBuilderOpen(false);
+    setEditingCourse(null);
+    if (savedCourse?.id) {
+      api.setActiveJourneyId(savedCourse.id);
+      setLoading(true);
+      await loadCurriculum(savedCourse.id);
+    } else {
+      await loadCurriculum(api.getActiveJourneyId());
+    }
   };
 
   if (loading) {
@@ -114,14 +163,26 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
       };
     }
 
-    // Doctrinal / non-book tracks (e.g. Soul Winning): pull same-chapter verses if any + prior unit verses for recap
+    // Doctrinal / custom / non-book tracks: preserve custom course Learned & Hard recap verses,
+    // and also gently include prior section verses for multi-section courses.
     const currentUnitVerses = collectUniqueVerses([unit]);
     const prevUnitVerses = uIdx > 0 ? collectUniqueVerses([curriculum[uIdx - 1]]) : [];
     const allTrackVerses = collectUniqueVerses(curriculum);
+    const customRecaps = Array.isArray(lesson.customRecapVerses) ? lesson.customRecapVerses : [];
+
+    const mergedRecaps = [];
+    const seenRecap = new Set();
+    for (const rv of [...customRecaps, ...prevUnitVerses]) {
+      const k = rv?.id || rv?.reference;
+      if (!k || seenRecap.has(k)) continue;
+      seenRecap.add(k);
+      mergedRecaps.push(rv);
+    }
+
     return {
       ...lesson,
       chapterVerses: allTrackVerses.length > 0 ? allTrackVerses : currentUnitVerses,
-      recapVerses: prevUnitVerses
+      recapVerses: mergedRecaps
     };
   }
 
@@ -306,11 +367,11 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
         <div className="flex items-start justify-between gap-3 relative z-10">
           <div className="flex items-start gap-3 min-w-0">
             <div className="w-11 h-11 rounded-xl bg-sanctuary-700 border border-brass-400/50 text-brass-200 flex items-center justify-center shrink-0 shadow-sm">
-              <BookOpen className="w-5 h-5" />
+              {activeJourney?.isCustom ? <Sparkles className="w-5 h-5" /> : <BookOpen className="w-5 h-5" />}
             </div>
             <div className="min-w-0">
               <span className="text-[10px] uppercase font-bold tracking-[0.18em] text-brass-200 block">
-                Active Study Track
+                {activeJourney?.isCustom ? 'Custom Study Track' : 'Active Study Track'}
               </span>
               <h2 className="text-lg font-display font-bold text-parchment-50 leading-tight truncate mt-0.5">
                 {activeJourney?.shortName || activeJourney?.title || 'Soul Winning'}
@@ -318,15 +379,55 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
               <p className="text-[11px] text-sanctuary-200 mt-0.5">
                 {curriculum.length} {curriculum.length === 1 ? 'Section' : 'Sections'} • {overallDone}/{overallTotal} Lessons Mastered
               </p>
+              {activeJourney?.isCustom && (
+                <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-parchment-100">
+                    {activeJourney.verseCount} {activeJourney.verseCount === 1 ? 'Verse' : 'Verses'}
+                  </span>
+                  {activeJourney.learnedRecapCount > 0 && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-brass-400/20 text-brass-200">
+                      +{activeJourney.learnedRecapCount} Learned
+                    </span>
+                  )}
+                  {activeJourney.hardRecapCount > 0 && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-wax-600/40 text-parchment-100">
+                      +{activeJourney.hardRecapCount} Hard
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          <button
-            onClick={() => setIsJourneyPickerOpen(true)}
-            className="px-3 py-1.5 bg-parchment-50/15 hover:bg-parchment-50/25 text-parchment-50 font-bold text-xs rounded-xl border border-brass-200/35 transition active:scale-95 shrink-0"
-          >
-            Switch ▾
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {activeJourney?.isCustom && activeJourney?.courseData ? (
+              <button
+                type="button"
+                onClick={() => handleEditCustomCourse(activeJourney.courseData)}
+                className="px-2.5 py-1.5 bg-parchment-50/15 hover:bg-parchment-50/25 text-brass-200 font-bold text-xs rounded-xl border border-brass-200/35 transition active:scale-95 flex items-center gap-1"
+                title="Edit Custom Course"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>Edit</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleOpenNewCustomCourse}
+                className="px-2.5 py-1.5 bg-brass-400/20 hover:bg-brass-400/30 text-brass-200 font-bold text-xs rounded-xl border border-brass-400/45 transition active:scale-95 flex items-center gap-1"
+                title="Build a Custom Course"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Custom</span>
+              </button>
+            )}
+            <button
+              onClick={() => setIsJourneyPickerOpen(true)}
+              className="px-3 py-1.5 bg-parchment-50/15 hover:bg-parchment-50/25 text-parchment-50 font-bold text-xs rounded-xl border border-brass-200/35 transition active:scale-95 shrink-0"
+            >
+              Switch ▾
+            </button>
+          </div>
         </div>
 
         {/* Track Completion Bar + Daily Coin Callout */}
@@ -760,58 +861,205 @@ export default function JourneyView({ onStartLesson, user, onOpenReview, curricu
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
-              {journeysList.map((j) => {
-                const isActive = activeJourney?.id === j.id;
-                return (
-                  <div
-                    key={j.id}
-                    className={`p-3.5 rounded-xl border transition-all ${
-                      isActive
-                        ? 'bg-sanctuary-50 border-sanctuary-600 shadow-sm'
-                        : 'bg-white border-parchment-300 hover:border-sanctuary-500/50'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3">
-                        <div className={`w-9 h-9 rounded-lg flex items-center justify-center font-bold text-base shrink-0 mt-0.5 ${
-                          isActive ? 'bg-sanctuary-700 text-brass-200' : 'bg-parchment-100 text-ink-800'
-                        }`}>
-                          {j.category?.includes('Soul') ? '✝' : '📜'}
-                        </div>
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <h4 className="font-display font-bold text-sm text-ink-900">{j.title}</h4>
-                            <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded bg-parchment-200 text-ink-600">
-                              {j.category}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-ink-600 mt-1 leading-snug">{j.description}</p>
-                          <span className="text-[10px] text-ink-400 font-semibold mt-1 block">
-                            {j.totalUnits} {j.totalUnits === 1 ? 'Section' : 'Sections'} • Verse by Verse
-                          </span>
-                        </div>
-                      </div>
+            <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+              {/* Build Your Own Custom Course CTA Card */}
+              <button
+                type="button"
+                onClick={handleOpenNewCustomCourse}
+                className="w-full text-left p-3.5 rounded-xl bg-gradient-to-r from-sanctuary-800 to-sanctuary-700 text-parchment-50 border border-brass-400/60 shadow-sm hover:brightness-105 transition active:scale-[0.99] flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-brass-400 text-ink-900 flex items-center justify-center shrink-0 shadow-sm">
+                    <Plus className="w-5 h-5 stroke-[2.75]" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[10px] font-black uppercase tracking-[0.16em] text-brass-200 block">
+                      Custom Course
+                    </span>
+                    <h4 className="font-display font-bold text-sm text-parchment-50 leading-tight">
+                      Build Your Own Course
+                    </h4>
+                    <p className="text-[11px] text-sanctuary-100/90 mt-0.5 leading-snug">
+                      Pick any OT or NT verses + mix in Learned or Hard verses
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-brass-200 shrink-0" />
+              </button>
 
-                      <button
-                        onClick={() => handleSwitchJourney(j.id)}
-                        disabled={isActive}
-                        className={`px-3 py-1.5 rounded-lg font-bold text-xs shrink-0 transition ${
+              {/* User's Saved Custom Courses */}
+              {journeysList.some(j => j.isCustom) && (
+                <div className="space-y-2">
+                  <span className="text-[10px] font-black uppercase tracking-[0.16em] text-ink-600 px-1 block">
+                    Your Custom Courses
+                  </span>
+                  {journeysList
+                    .filter(j => j.isCustom)
+                    .map(j => {
+                      const isActive = activeJourney?.id === j.id;
+                      const isConfirmingDelete = confirmDeleteId === j.id;
+                      return (
+                        <div
+                          key={j.id}
+                          className={`p-3.5 rounded-xl border transition-all ${
+                            isActive
+                              ? 'bg-sanctuary-50 border-sanctuary-600 shadow-sm'
+                              : 'bg-white border-parchment-300 hover:border-sanctuary-500/50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2.5">
+                            <div className="flex items-start gap-3 min-w-0">
+                              <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                                isActive ? 'bg-sanctuary-700 text-brass-200' : 'bg-brass-100 text-brass-700'
+                              }`}>
+                                <Sparkles className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <h4 className="font-display font-bold text-sm text-ink-900 truncate">
+                                    {j.title}
+                                  </h4>
+                                  <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded bg-brass-100 text-brass-700">
+                                    Custom
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-ink-600 mt-1 leading-snug">{j.description}</p>
+                                <span className="text-[10px] text-ink-400 font-semibold mt-1 block">
+                                  {j.totalUnits} {j.totalUnits === 1 ? 'Section' : 'Sections'} • Personalized Track
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleEditCustomCourse(j.courseData)}
+                                className="p-1.5 rounded-lg border border-parchment-300 text-ink-600 hover:text-sanctuary-700 hover:border-sanctuary-500 transition"
+                                title="Edit course"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(isConfirmingDelete ? null : j.id)}
+                                className="p-1.5 rounded-lg border border-parchment-300 text-ink-600 hover:text-wax-600 hover:border-wax-500 transition"
+                                title="Delete course"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => handleSwitchJourney(j.id)}
+                                disabled={isActive}
+                                className={`px-3 py-1.5 rounded-lg font-bold text-xs shrink-0 transition ${
+                                  isActive
+                                    ? 'bg-brass-500 text-ink-900 cursor-default'
+                                    : 'btn-sanctuary'
+                                }`}
+                              >
+                                {isActive ? 'Active' : 'Select'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {isConfirmingDelete && (
+                            <div className="mt-2.5 pt-2.5 border-t border-parchment-200 flex items-center justify-between gap-2 text-xs">
+                              <span className="text-wax-700 font-bold">Delete "{j.title}"?</span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2.5 py-1 rounded-lg bg-parchment-200 text-ink-800 font-bold text-[11px]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCustomCourse(j.id)}
+                                  className="px-2.5 py-1 rounded-lg bg-wax-600 text-parchment-50 font-bold text-[11px]"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+
+              {/* Built-In Study Tracks */}
+              <div className="space-y-2">
+                {journeysList.some(j => j.isCustom) && (
+                  <span className="text-[10px] font-black uppercase tracking-[0.16em] text-ink-600 px-1 block">
+                    Built-In Study Tracks
+                  </span>
+                )}
+                {journeysList
+                  .filter(j => !j.isCustom)
+                  .map((j) => {
+                    const isActive = activeJourney?.id === j.id;
+                    return (
+                      <div
+                        key={j.id}
+                        className={`p-3.5 rounded-xl border transition-all ${
                           isActive
-                            ? 'bg-brass-500 text-ink-900 cursor-default'
-                            : 'btn-sanctuary'
+                            ? 'bg-sanctuary-50 border-sanctuary-600 shadow-sm'
+                            : 'bg-white border-parchment-300 hover:border-sanctuary-500/50'
                         }`}
                       >
-                        {isActive ? 'Active' : 'Select'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-3">
+                            <div className={`w-9 h-9 rounded-lg flex items-center justify-center font-bold text-base shrink-0 mt-0.5 ${
+                              isActive ? 'bg-sanctuary-700 text-brass-200' : 'bg-parchment-100 text-ink-800'
+                            }`}>
+                              {j.category?.includes('Soul') ? '✝' : '📜'}
+                            </div>
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4 className="font-display font-bold text-sm text-ink-900">{j.title}</h4>
+                                <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded bg-parchment-200 text-ink-600">
+                                  {j.category}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-ink-600 mt-1 leading-snug">{j.description}</p>
+                              <span className="text-[10px] text-ink-400 font-semibold mt-1 block">
+                                {j.totalUnits} {j.totalUnits === 1 ? 'Section' : 'Sections'} • Verse by Verse
+                              </span>
+                            </div>
+                          </div>
+
+                          <button
+                            onClick={() => handleSwitchJourney(j.id)}
+                            disabled={isActive}
+                            className={`px-3 py-1.5 rounded-lg font-bold text-xs shrink-0 transition ${
+                              isActive
+                                ? 'bg-brass-500 text-ink-900 cursor-default'
+                                : 'btn-sanctuary'
+                            }`}
+                          >
+                            {isActive ? 'Active' : 'Select'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
             </div>
           </div>
         </div>
       )}
+
+      {/* Custom Course Builder Modal */}
+      <CustomCourseBuilderModal
+        isOpen={isCustomBuilderOpen}
+        onClose={() => {
+          setIsCustomBuilderOpen(false);
+          setEditingCourse(null);
+        }}
+        initialCourse={editingCourse}
+        onSaved={handleCustomCourseSaved}
+      />
     </div>
   );
 }
