@@ -8,16 +8,25 @@ dist/
 dist-ssr/
 *.local
 
-# Gradle / Android build files
+# Gradle / Android / iOS signing & build files
 .gradle/
 build/
 android/.gradle/
 android/app/build/
 android/build/
+frontend/android/keystore.properties
+frontend/ios/App/build/
 *.apk
 *.aab
+*.ipa
 *.jks
 *.keystore
+*.p8
+*.p12
+*.mobileprovision
+
+# Backend runtime local data (NEVER commit user records or hashes)
+backend/data/
 
 # Editor / OS
 .DS_Store

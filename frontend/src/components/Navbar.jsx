@@ -16,7 +16,7 @@ export default function Navbar({
   const userXp = user ? (user.xp || 0) : 0;
 
   return (
-    <header className="sticky top-0 z-40 bg-[#FFFDF8]/95 backdrop-blur-md border-b border-parchment-300 px-4 pt-9 pb-2.5 sm:pt-3 max-w-xl mx-auto w-full shadow-[0_1px_0_rgba(196,139,35,0.18)]">
+    <header className="sticky top-0 z-40 bg-[#FFFDF8]/95 backdrop-blur-md border-b border-parchment-300 px-4 safe-top pb-2.5 max-w-xl mx-auto w-full shadow-[0_1px_0_rgba(196,139,35,0.18)]">
       <div className="flex items-center justify-between gap-2">
         {/* Brand Emblem */}
         <button

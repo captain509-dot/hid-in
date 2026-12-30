@@ -2,6 +2,14 @@ import { CURRICULUM, RESPONSE_QUESTIONS, ALL_VERSES, ALL_JOURNEYS, SOULWINNING_J
 import { normalizeRefKey, resolveVerseByIdSync, loadKjvBible } from './data/kjvBible';
 import { buildCustomJourney, dedupeVerses, suggestCustomCourseTitle } from './utils/customCourses';
 import {
+  clearNativeTokens,
+  getAccessTokenSync,
+  getRefreshTokenSync,
+  hydrateNativeTokens,
+  isCapacitorNative,
+  setNativeTokens
+} from './utils/secureTokenStore';
+import {
   calculateLessonRewards,
   STREAK_KEEP_COST,
   DAILY_STUDY_GOAL_SECONDS,
@@ -13,17 +21,22 @@ import {
 } from './utils/rewards';
 
 // Detect Capacitor Native environment vs Web
-const IS_CAPACITOR = !!(
-  (typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.()) ||
-  window.location.protocol === 'capacitor:' ||
-  window.location.protocol === 'file:' ||
-  (window.location.hostname === 'localhost' && (!window.location.port || window.location.port === '80' || window.location.port === '443'))
-);
+const IS_CAPACITOR = isCapacitorNative();
 
-// If on web browser (dev or prod), use origin/api. If in native container, connect to cloud production backend
+// SEC-21 & R2-21: Unified HTTPS API origin (overrideable via VITE_API_BASE_URL)
+const DEFAULT_CLOUD_API =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) ||
+  'https://api.hidin.app/api';
+
+let inFlightRefreshPromise = null;
+
 const API_BASE = IS_CAPACITOR
-  ? 'https://hid-in.onrender.com/api'
+  ? DEFAULT_CLOUD_API
   : (window.location.origin.includes('localhost:5173') ? 'http://localhost:4000/api' : '/api');
+
+const WEB_ORIGIN_BASE = IS_CAPACITOR
+  ? DEFAULT_CLOUD_API.replace(/\/api\/?$/, '')
+  : (window.location.origin.includes('localhost:5173') ? 'http://localhost:4000' : window.location.origin);
 
 // Storage keys for permanent persistence across app updates
 const STORAGE_KEYS = {
@@ -43,9 +56,47 @@ const STORAGE_KEYS = {
   DAILY_STUDY_TIME: 'kjv_daily_study_time_v1',
   UNIT_EXAM_ATTEMPTS: 'kjv_unit_exam_attempts_v1',
   PENDING_SYNC: 'kjv_pending_cloud_sync_v1',
+  PENDING_COMPLETIONS: 'kjv_pending_completions_v1',
   SYNC_META: 'kjv_cloud_sync_meta_v1',
   CUSTOM_COURSES: 'kjv_custom_courses_v1'
 };
+
+function generateClientEventId() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {}
+  return `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function enqueuePendingCompletion(ownerKey, entry) {
+  if (!ownerKey || !entry?.clientEventId) return;
+  const list = getLocalData(STORAGE_KEYS.PENDING_COMPLETIONS, []);
+  if (list.some((item) => item && item.clientEventId === entry.clientEventId)) return;
+  list.push({ ...entry, owner_username: ownerKey });
+  // Bound queue to 100 entries to prevent unbounded storage growth
+  const trimmed = list.length > 100 ? list.slice(-100) : list;
+  setLocalData(STORAGE_KEYS.PENDING_COMPLETIONS, trimmed);
+}
+
+function removePendingCompletionIds(clientEventIds) {
+  if (!Array.isArray(clientEventIds) || clientEventIds.length === 0) return;
+  const idSet = new Set(clientEventIds.filter(Boolean));
+  if (idSet.size === 0) return;
+  const list = getLocalData(STORAGE_KEYS.PENDING_COMPLETIONS, []);
+  const remaining = list.filter((item) => item && !idSet.has(item.clientEventId));
+  if (remaining.length !== list.length) {
+    setLocalData(STORAGE_KEYS.PENDING_COMPLETIONS, remaining);
+  }
+}
+
+function getPendingCompletionsForUser(user) {
+  if (!user || user.isGuest) return [];
+  const ownerKey = getUserActivityKey(user);
+  const list = getLocalData(STORAGE_KEYS.PENDING_COMPLETIONS, []);
+  return list.filter((item) => item && item.clientEventId && (item.owner_username || '').toLowerCase() === ownerKey);
+}
 
 function markPendingCloudSync(user) {
   if (!user || !user.username || user.isGuest) return;
@@ -89,32 +140,9 @@ function updateStoredSyncMeta(patch = {}) {
   return next;
 }
 
-// Lightweight salted password verifier for offline/rehydration credential checks
-async function hashLocalPassword(username, password) {
-  const input = `hidin_kjv_v1::${String(username || '').trim().toLowerCase()}::${String(password || '')}`;
-  try {
-    if (typeof window !== 'undefined' && window.crypto?.subtle) {
-      const encoded = new TextEncoder().encode(input);
-      const buf = await window.crypto.subtle.digest('SHA-256', encoded);
-      return Array.from(new Uint8Array(buf))
-        .map(b => b.toString(16).padStart(2, '0'))
-        .join('');
-    }
-  } catch {}
-  // Pure JS deterministic fallback hash when WebCrypto subtle is unavailable
-  let h1 = 0xdeadbeef ^ input.length;
-  let h2 = 0x41c6ce57 ^ input.length;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
-}
+// SEC-14: Local password hashing removed — server bcrypt-12 is the sole credential verifier.
 
-function saveRecentAccount(username, contact = '') {
+function saveRecentAccount(username) {
   const cleanUser = (username || '').trim();
   if (!cleanUser || cleanUser.toLowerCase() === 'soulwinner') return;
   try {
@@ -124,7 +152,6 @@ function saveRecentAccount(username, contact = '') {
   const filtered = list.filter(a => a?.username && a.username.toLowerCase() !== cleanUser.toLowerCase());
   filtered.unshift({
     username: cleanUser,
-    contact: (contact || '').trim(),
     lastUsedAt: new Date().toISOString()
   });
   setLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, filtered.slice(0, 6));
@@ -280,9 +307,8 @@ function recordBelongsToUser(record, user) {
   return false;
 }
 
-// One-time safe migration & orphan recovery: relinks legacy local progress rows
-// (whose numeric user_id changed after a Render server restart) back to their owner account
-// (including recovering captain509's orphaned progress on this device!).
+// One-time safe migration: isolates legacy local progress strictly by authenticated user ownerKey
+// (SEC-20: zero hardcoded developer usernames)
 function migrateAndRecoverUserLocalData(user) {
   if (!user || !user.username || user.isGuest) return user;
   const ownerKey = getUserActivityKey(user);
@@ -303,14 +329,7 @@ function migrateAndRecoverUserLocalData(user) {
     }
   }
 
-  // Determine whether this account should claim unowned/orphaned legacy rows on this device
-  const oldestRealAccount = [...offlineUsers]
-    .filter(u => u?.username && !u.isGuest)
-    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))[0];
-  const isPrimaryRecoveryTarget =
-    ownerKey === 'captain509' ||
-    otherRealAccounts.length === 0 ||
-    (oldestRealAccount && oldestRealAccount.username.toLowerCase() === ownerKey);
+  const isPrimaryRecoveryTarget = otherRealAccounts.length === 0;
 
   const myActivityDates = new Set(
     (Array.isArray(allActivityMap[ownerKey]) ? allActivityMap[ownerKey] : [])
@@ -366,8 +385,7 @@ function migrateAndRecoverUserLocalData(user) {
     } else if (
       myActivityDates.size > 0 &&
       myActivityDates.has(normalizeDateString(row.completed_at)) &&
-      isOrphanedId &&
-      !otherRealAccounts.some(o => o.username.toLowerCase() === 'captain509')
+      isOrphanedId
     ) {
       row.owner_username = ownerKey;
       completedChanged = true;
@@ -890,15 +908,32 @@ function evaluateAndSaveStreak(user, isActivity = false, todayStr = getLocalDate
 }
 
 export const api = {
-  getToken() {
-    return localStorage.getItem(STORAGE_KEYS.TOKEN);
+  async initSession() {
+    await hydrateNativeTokens();
   },
 
-  setToken(token) {
-    if (token) {
-      localStorage.setItem(STORAGE_KEYS.TOKEN, token);
+  getLegalUrl(pagePath) {
+    const clean = pagePath.startsWith('/') ? pagePath : `/${pagePath}`;
+    return `${WEB_ORIGIN_BASE}${clean}`;
+  },
+
+  getToken() {
+    // SEC-14: On Web, auth uses HttpOnly cookies (no token in localStorage).
+    // On Capacitor Native, returns in-memory hydrated native token.
+    if (IS_CAPACITOR) {
+      return getAccessTokenSync();
+    }
+    const u = this.getUser();
+    return u && !u.isGuest ? 'cookie-session' : null;
+  },
+
+  async setToken(token, refreshToken) {
+    if (IS_CAPACITOR) {
+      await setNativeTokens(token, refreshToken);
     } else {
-      localStorage.removeItem(STORAGE_KEYS.TOKEN);
+      try {
+        localStorage.removeItem(STORAGE_KEYS.TOKEN);
+      } catch {}
     }
   },
 
@@ -908,19 +943,83 @@ export const api = {
 
   setUser(user) {
     if (user) {
-      setLocalData(STORAGE_KEYS.USER, user);
+      // Never persist sensitive contact PII or password hashes into localStorage
+      const { contact: _c, password_hash: _p, local_pw_hash: _lp, ...safeUser } = user;
+      setLocalData(STORAGE_KEYS.USER, safeUser);
     } else {
       localStorage.removeItem(STORAGE_KEYS.USER);
     }
   },
 
-  logout() {
+  async logout() {
     const current = this.getUser();
     if (current && !current.isGuest && current.username) {
-      saveRecentAccount(current.username, current.contact || '');
+      saveRecentAccount(current.username);
     }
+    try {
+      await this.request('/auth/logout', { method: 'POST', body: JSON.stringify({}) });
+    } catch {}
+    await clearNativeTokens();
     localStorage.removeItem(STORAGE_KEYS.TOKEN);
     localStorage.removeItem(STORAGE_KEYS.USER);
+  },
+
+  async clearAllLocalUserData(usernameToPurge = null) {
+    const targetLower = (usernameToPurge || this.getUser()?.username || '').toLowerCase();
+    await clearNativeTokens();
+    // R2-09: Purge ALL user-scoped keys across localStorage on account deletion
+    const keysToScrub = [
+      STORAGE_KEYS.TOKEN,
+      STORAGE_KEYS.USER,
+      STORAGE_KEYS.PENDING_SYNC,
+      STORAGE_KEYS.PENDING_COMPLETIONS,
+      STORAGE_KEYS.SYNC_META,
+      STORAGE_KEYS.OFFLINE_FRIENDS,
+      STORAGE_KEYS.OFFLINE_CHALLENGES,
+      STORAGE_KEYS.OFFLINE_SUBMISSIONS
+    ];
+    for (const k of keysToScrub) {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    }
+    if (targetLower) {
+      const saved = getLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, []).filter(
+        a => a?.username?.toLowerCase() !== targetLower
+      );
+      setLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, saved);
+      const offline = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []).filter(
+        u => u?.username?.toLowerCase() !== targetLower
+      );
+      setLocalData(STORAGE_KEYS.OFFLINE_USERS, offline);
+      const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(
+        c => (c?.owner_username || '').toLowerCase() !== targetLower
+      );
+      setLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, completed);
+      const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(
+        p => (p?.owner_username || '').toLowerCase() !== targetLower
+      );
+      setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
+      const courses = getLocalData(STORAGE_KEYS.CUSTOM_COURSES, []).filter(
+        c => (c?.owner_username || '').toLowerCase() !== targetLower
+      );
+      setLocalData(STORAGE_KEYS.CUSTOM_COURSES, courses);
+      for (const mapKey of [
+        STORAGE_KEYS.ACTIVITY_DATES,
+        STORAGE_KEYS.DAILY_LESSONS,
+        STORAGE_KEYS.DAILY_STUDY_TIME,
+        STORAGE_KEYS.UNIT_EXAM_ATTEMPTS
+      ]) {
+        const obj = getLocalData(mapKey, {});
+        if (obj && typeof obj === 'object' && targetLower in obj) {
+          delete obj[targetLower];
+          setLocalData(mapKey, obj);
+        }
+      }
+      if ((localStorage.getItem(STORAGE_KEYS.LAST_USERNAME) || '').toLowerCase() === targetLower) {
+        localStorage.removeItem(STORAGE_KEYS.LAST_USERNAME);
+      }
+    }
   },
 
   getSavedAccounts() {
@@ -1382,21 +1481,25 @@ export const api = {
     return user;
   },
 
-  // Network request with automatic failover to offline database
+  // Network request with HttpOnly cookie / native token support, CSRF header, and automatic 401 refresh
   async request(endpoint, options = {}) {
-    const { timeoutMs, ...fetchOptions } = options;
+    const { timeoutMs, _retriedRefresh = false, ...fetchOptions } = options;
     const effectiveTimeout = typeof timeoutMs === 'number'
       ? timeoutMs
       : (endpoint.startsWith('/auth/') ? 35000 : 25000);
 
     const headers = {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'HidInApp',
+      ...(IS_CAPACITOR ? { 'X-Client-Platform': 'capacitor' } : {}),
       ...fetchOptions.headers
     };
 
-    const token = this.getToken();
-    if (token && !token.startsWith('local-jwt-')) {
-      headers['Authorization'] = `Bearer ${token}`;
+    if (IS_CAPACITOR) {
+      const nativeAccess = getAccessTokenSync();
+      if (nativeAccess) {
+        headers['Authorization'] = `Bearer ${nativeAccess}`;
+      }
     }
 
     try {
@@ -1405,14 +1508,30 @@ export const api = {
 
       const res = await fetch(`${API_BASE}${endpoint}`, {
         ...fetchOptions,
+        // R3-01: Native Capacitor uses Bearer tokens + split CORS (credentials: false)
+        credentials: IS_CAPACITOR ? 'omit' : 'include',
         headers,
         signal: controller.signal
       });
       clearTimeout(timeoutId);
 
+      // Transparent single-retry refresh on expired 15m access token
+      if (
+        res.status === 401 &&
+        !_retriedRefresh &&
+        endpoint !== '/auth/login' &&
+        endpoint !== '/auth/register' &&
+        endpoint !== '/auth/refresh' &&
+        endpoint !== '/auth/logout'
+      ) {
+        const refreshed = await this.refreshAccessToken();
+        if (refreshed) {
+          return this.request(endpoint, { ...options, _retriedRefresh: true });
+        }
+      }
+
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        // Returned HTML (e.g. index.html or Render wake page) instead of API JSON response
         return null;
       }
 
@@ -1426,11 +1545,9 @@ export const api = {
       }
       return data;
     } catch (err) {
-      // Never swallow explicit HTTP errors from the API server
       if (err?.isServerError) {
         throw err;
       }
-      // If it's a JSON parse error (HTML doctype) or connection/timeout error, failover to offline
       if (
         err instanceof SyntaxError ||
         err?.name === 'AbortError' ||
@@ -1447,7 +1564,45 @@ export const api = {
     }
   },
 
-  // ---------------- AUTHENTICATION (Online + Complete Offline Failover) ----------------
+  // R2-11: Single-flight refresh mutex prevents concurrent 401s from triggering reuse revocation
+  async refreshAccessToken() {
+    if (inFlightRefreshPromise) {
+      return inFlightRefreshPromise;
+    }
+    inFlightRefreshPromise = (async () => {
+      try {
+        const headers = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'HidInApp',
+          ...(IS_CAPACITOR ? { 'X-Client-Platform': 'capacitor' } : {})
+        };
+        if (IS_CAPACITOR) {
+          const rt = getRefreshTokenSync();
+          if (!rt) return false;
+          headers['X-Refresh-Token'] = rt;
+        }
+        const res = await fetch(`${API_BASE}/auth/refresh`, {
+          method: 'POST',
+          credentials: IS_CAPACITOR ? 'omit' : 'include',
+          headers,
+          body: JSON.stringify({})
+        });
+        if (!res.ok) return false;
+        const data = await res.json().catch(() => null);
+        if (IS_CAPACITOR && data?.token) {
+          await setNativeTokens(data.token, data.refreshToken);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        inFlightRefreshPromise = null;
+      }
+    })();
+    return inFlightRefreshPromise;
+  },
+
+  // ---------------- AUTHENTICATION (Hardened Server-Verified Auth — SEC-01, SEC-02, SEC-14) ----------------
 
   async register(username, contact, password) {
     const trimmedUsername = (username || '').trim();
@@ -1459,87 +1614,29 @@ export const api = {
     if (trimmedUsername.length < 3) {
       throw new Error('Username must be at least 3 characters long.');
     }
-    if (password.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
+    if (password.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
     }
 
     const localDate = getLocalDateString();
-    const localPwHash = await hashLocalPassword(trimmedUsername, password);
-
-    // Try server first (with extended timeout for Render free-tier cold start)
-    try {
-      const serverRes = await this.request('/auth/register', {
-        method: 'POST',
-        timeoutMs: 35000,
-        body: JSON.stringify({ username: trimmedUsername, contact: trimmedContact, password, localDate })
-      });
-
-      if (serverRes && serverRes.token && serverRes.user) {
-        this.setToken(serverRes.token);
-        syncUserToOfflineDb(serverRes.user, {
-          contact: trimmedContact,
-          local_pw_hash: localPwHash,
-          synced_to_server: true
-        });
-        saveRecentAccount(serverRes.user.username, trimmedContact);
-        mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
-        const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
-        this.pushLocalStatsToServer(synced || serverRes.user).catch(() => {});
-        return { ...serverRes, user: synced || serverRes.user };
-      }
-    } catch (err) {
-      // Surface explicit server validation/conflict errors (400, 409)
-      if (err?.isServerError && (err.status === 400 || err.status === 409)) {
-        throw err;
-      }
-    }
-
-    // Offline / Local registration failover (when server is sleeping or offline)
-    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    const existing = offlineUsers.find(u => u?.username?.toLowerCase() === trimmedUsername.toLowerCase());
-    if (existing) {
-      throw new Error('That username is already taken on this device. Try signing in instead.');
-    }
-
-    const newUser = {
-      id: Date.now(),
-      username: trimmedUsername,
-      contact: trimmedContact,
-      local_pw_hash: localPwHash,
-      synced_to_server: false,
-      streak: 0,
-      longest_streak: 0,
-      coins: 100,
-      gems: 100,
-      xp: 0,
-      total_time_seconds: 0,
-      levels_passed: 0,
-      accuracy_sum: 0,
-      accuracy_count: 0,
-      avg_accuracy: 0,
-      verses_practiced: 0,
-      verses_mastered: 0,
-      duel_wins: 0,
-      last_active_date: null,
-      created_at: new Date().toISOString()
-    };
-
-    syncUserToOfflineDb(newUser, {
-      contact: trimmedContact,
-      local_pw_hash: localPwHash,
-      synced_to_server: false
+    const serverRes = await this.request('/auth/register', {
+      method: 'POST',
+      timeoutMs: 35000,
+      body: JSON.stringify({ username: trimmedUsername, contact: trimmedContact, password, localDate })
     });
-    saveRecentAccount(trimmedUsername, trimmedContact);
 
-    const token = 'local-jwt-' + newUser.id;
-    this.setToken(token);
-    this.setUser(newUser);
+    if (!serverRes || !serverRes.user) {
+      throw new Error('Could not reach the server to create your account. Please check your internet connection and try again.');
+    }
 
-    return {
-      message: 'Account created and saved on this device.',
-      token,
-      user: newUser
-    };
+    if (IS_CAPACITOR && serverRes.token) {
+      await this.setToken(serverRes.token, serverRes.refreshToken);
+    }
+    syncUserToOfflineDb(serverRes.user, { synced_to_server: true });
+    saveRecentAccount(serverRes.user.username);
+    mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
+    const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
+    return { ...serverRes, user: synced || serverRes.user };
   },
 
   async login(username, password) {
@@ -1549,120 +1646,32 @@ export const api = {
     }
 
     const localDate = getLocalDateString();
-    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    const localMatch = offlineUsers.find(
-      u =>
-        u?.username &&
-        !u.isGuest &&
-        (u.username.toLowerCase() === trimmedIdentifier.toLowerCase() ||
-          (u.contact && u.contact.toLowerCase() === trimmedIdentifier.toLowerCase()))
-    );
-    const effectiveUsername = localMatch ? localMatch.username : trimmedIdentifier;
-    const localPwHash = await hashLocalPassword(effectiveUsername, password);
+    const serverRes = await this.request('/auth/login', {
+      method: 'POST',
+      timeoutMs: 35000,
+      body: JSON.stringify({ username: trimmedIdentifier, password, localDate })
+    });
 
-    // Try server first (with extended timeout for Render cold start)
-    try {
-      const serverRes = await this.request('/auth/login', {
-        method: 'POST',
-        timeoutMs: 35000,
-        body: JSON.stringify({ username: effectiveUsername, password, localDate })
-      });
-
-      if (serverRes && serverRes.token && serverRes.user) {
-        this.setToken(serverRes.token);
-        const verifiedHash = await hashLocalPassword(serverRes.user.username, password);
-        syncUserToOfflineDb(serverRes.user, {
-          contact: serverRes.user.contact || localMatch?.contact || '',
-          local_pw_hash: verifiedHash,
-          synced_to_server: true
-        });
-        saveRecentAccount(serverRes.user.username, serverRes.user.contact || localMatch?.contact || '');
-        mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
-        mergeServerFriendsIntoLocal(serverRes.user, serverRes.friends);
-        mergeServerDailyStudyTimeIntoLocal(serverRes.user, serverRes.dailyStudyTime);
-        mergeServerCustomCoursesIntoLocal(serverRes.user, serverRes.customCourses);
-        const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
-        updateStoredSyncMeta({
-          status: 'synced',
-          lastSyncedAt: new Date().toISOString(),
-          storageMode: serverRes.storageMode || null,
-          persistentStorage: typeof serverRes.persistentStorage === 'boolean' ? serverRes.persistentStorage : null,
-          lastError: null
-        });
-        this.pushLocalStatsToServer(synced || serverRes.user).catch(() => {});
-        return { ...serverRes, user: synced || serverRes.user };
-      }
-    } catch (err) {
-      if (err?.isServerError) {
-        // Server responded with 401: either wrong password, OR Render free tier wiped its ephemeral DB / user registered offline.
-        if (err.status === 401 && err.code !== 'INVALID_PASSWORD' && localMatch) {
-          const passwordMatchesLocal = !localMatch.local_pw_hash || localMatch.local_pw_hash === localPwHash;
-          if (passwordMatchesLocal) {
-            // Try transparently restoring the local account on the cloud server
-            try {
-              const rehydrateRes = await this.request('/auth/register', {
-                method: 'POST',
-                timeoutMs: 25000,
-                body: JSON.stringify({
-                  username: localMatch.username,
-                  contact: localMatch.contact || `${localMatch.username.toLowerCase()}@hidin.app`,
-                  password,
-                  localDate
-                })
-              });
-              if (rehydrateRes && rehydrateRes.token && rehydrateRes.user) {
-                this.setToken(rehydrateRes.token);
-                syncUserToOfflineDb(rehydrateRes.user, {
-                  contact: localMatch.contact || rehydrateRes.user.contact,
-                  local_pw_hash: localPwHash,
-                  synced_to_server: true
-                });
-                saveRecentAccount(localMatch.username, localMatch.contact || '');
-                mergeServerProgressIntoLocal(rehydrateRes.user, rehydrateRes.completedLessons, rehydrateRes.verseProgress);
-                const synced = this.reconcileServerUser(rehydrateRes.user, { allowAccountSwitch: true });
-                this.pushLocalStatsToServer(synced || rehydrateRes.user).catch(() => {});
-                return { ...rehydrateRes, user: synced || rehydrateRes.user };
-              }
-            } catch (reErr) {
-              // If server says username already exists (409), then the real server account has a different password!
-              if (reErr?.isServerError && reErr.status === 409) {
-                throw new Error('Incorrect password. Try again or tap "Forgot password?".');
-              }
-            }
-
-            // If re-registration wasn't possible due to network, sign in using verified local account
-            syncUserToOfflineDb(localMatch, { local_pw_hash: localPwHash });
-            saveRecentAccount(localMatch.username, localMatch.contact || '');
-            const token = 'local-jwt-' + localMatch.id;
-            this.setToken(token);
-            const refreshed = evaluateAndSaveStreak(localMatch, false);
-            return { message: 'Signed in with saved device account.', token, user: refreshed };
-          }
-        }
-        throw err;
-      }
+    if (!serverRes || !serverRes.user) {
+      throw new Error('Could not reach the server to sign in. Please check your internet connection and try again.');
     }
 
-    // Offline / Local login failover (when server is unreachable or timed out)
-    if (!localMatch) {
-      throw new Error('Account not found on this device and the server could not be reached. Tap "Create Account" to register.');
+    if (IS_CAPACITOR && serverRes.token) {
+      await this.setToken(serverRes.token, serverRes.refreshToken);
     }
-
-    if (localMatch.local_pw_hash && localMatch.local_pw_hash !== localPwHash) {
-      throw new Error('Invalid username or password.');
-    }
-
-    syncUserToOfflineDb(localMatch, { local_pw_hash: localPwHash });
-    saveRecentAccount(localMatch.username, localMatch.contact || '');
-    const token = 'local-jwt-' + localMatch.id;
-    this.setToken(token);
-    const user = evaluateAndSaveStreak(localMatch, false);
-
-    return {
-      message: 'Signed in (Offline Mode)',
-      token,
-      user
-    };
+    syncUserToOfflineDb(serverRes.user, { synced_to_server: true });
+    saveRecentAccount(serverRes.user.username);
+    mergeServerProgressIntoLocal(serverRes.user, serverRes.completedLessons, serverRes.verseProgress);
+    mergeServerFriendsIntoLocal(serverRes.user, serverRes.friends);
+    mergeServerDailyStudyTimeIntoLocal(serverRes.user, serverRes.dailyStudyTime);
+    mergeServerCustomCoursesIntoLocal(serverRes.user, serverRes.customCourses);
+    const synced = this.reconcileServerUser(serverRes.user, { allowAccountSwitch: true });
+    updateStoredSyncMeta({
+      status: 'synced',
+      lastSyncedAt: new Date().toISOString(),
+      lastError: null
+    });
+    return { ...serverRes, user: synced || serverRes.user };
   },
 
   loginAsGuest() {
@@ -1675,7 +1684,6 @@ export const api = {
       guest = {
         id: 'guest-local',
         username: 'Soulwinner',
-        contact: 'guest@local',
         isGuest: true,
         streak: 0,
         longest_streak: 0,
@@ -1697,74 +1705,95 @@ export const api = {
       setLocalData(STORAGE_KEYS.OFFLINE_USERS, offlineUsers);
     }
 
-    // Clear any stale JWT so background API calls don't fail with 403 for a local guest
-    this.setToken(null);
+    clearNativeTokens();
     guest = evaluateAndSaveStreak(guest, false);
     return guest;
   },
 
+  // SEC-02: Server-only out-of-band password reset (no client-side fallback code)
   async forgotPassword(contact) {
     const res = await this.request('/auth/forgot-password', {
       method: 'POST',
-      body: JSON.stringify({ contact })
+      body: JSON.stringify({ contact: (contact || '').trim() })
     });
-
-    if (res) return res;
-
-    // Local fallback
-    const code = '777888';
-    return {
-      message: `Password reset instructions dispatched to ${contact}`,
-      resetCode: code,
-      note: 'Use code 777888 to reset password.'
-    };
+    if (!res) {
+      throw new Error('Could not reach the server. Please check your internet connection and try again.');
+    }
+    return res;
   },
 
   async resetPassword(contact, resetCode, newPassword) {
     const trimmedContact = (contact || '').trim();
-    if (!newPassword || newPassword.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
+    if (!newPassword || newPassword.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
     }
-
-    let serverRes = null;
-    try {
-      serverRes = await this.request('/auth/reset-password', {
-        method: 'POST',
-        timeoutMs: 35000,
-        body: JSON.stringify({ contact: trimmedContact, resetCode, newPassword })
-      });
-    } catch (err) {
-      if (err?.isServerError) throw err;
+    const serverRes = await this.request('/auth/reset-password', {
+      method: 'POST',
+      timeoutMs: 35000,
+      body: JSON.stringify({ contact: trimmedContact, resetCode: (resetCode || '').trim(), newPassword })
+    });
+    if (!serverRes) {
+      throw new Error('Could not reach the server to reset your password.');
     }
-
-    // Keep local offline credential hash in sync for matching saved account
-    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    const match = offlineUsers.find(
-      u =>
-        (u.contact && u.contact.toLowerCase() === trimmedContact.toLowerCase()) ||
-        (u.username && u.username.toLowerCase() === trimmedContact.toLowerCase())
-    );
-    if (match) {
-      const updatedHash = await hashLocalPassword(match.username, newPassword);
-      syncUserToOfflineDb(match, { local_pw_hash: updatedHash });
-    }
-
-    if (serverRes) return serverRes;
-    return { message: 'Password has been successfully updated.' };
+    return serverRes;
   },
 
-  async createDeviceTransfer({ password = '' } = {}) {
+  // SEC-05: In-App Account Deletion
+  async deleteAccount(password, confirmation) {
+    const current = this.getUser();
+    const res = await this.request('/auth/account', {
+      method: 'DELETE',
+      timeoutMs: 35000,
+      body: JSON.stringify({ password, confirmation })
+    });
+    if (!res || !res.ok) {
+      throw new Error(res?.error || 'Could not delete account right now.');
+    }
+    await this.clearAllLocalUserData(current?.username || null);
+    return res;
+  },
+
+  // SEC-09: Report Content & Block Users
+  async reportContent(targetType, targetId, reason, details = '') {
+    const res = await this.request('/reports', {
+      method: 'POST',
+      body: JSON.stringify({ targetType, targetId, reason, details })
+    });
+    if (!res) throw new Error('Could not submit report while offline.');
+    return res;
+  },
+
+  async blockUser(username) {
+    const res = await this.request('/users/block', {
+      method: 'POST',
+      body: JSON.stringify({ username })
+    });
+    if (!res) throw new Error('Could not block user while offline.');
+    return res;
+  },
+
+  async unblockUser(username) {
+    const res = await this.request(`/users/block/${encodeURIComponent(username)}`, {
+      method: 'DELETE'
+    });
+    if (!res) throw new Error('Could not unblock user while offline.');
+    return res;
+  },
+
+  async getBlockedUsers() {
+    const res = await this.request('/users/blocked');
+    return Array.isArray(res) ? res : [];
+  },
+
+  async createDeviceTransfer({ currentPassword = '' } = {}) {
     const current = enrichUserWithLocalStats(this.syncStreak() || this.getUser());
     if (!current || !current.username || current.isGuest) {
       throw new Error('Sign in with a real account on this device first.');
     }
-    if (password && password.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
+    if (!currentPassword) {
+      throw new Error('Enter your current password to generate a transfer code.');
     }
 
-    const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []).filter(
-      c => recordBelongsToUser(c, current)
-    );
     const progress = getLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, []).filter(
       p => recordBelongsToUser(p, current)
     );
@@ -1772,53 +1801,22 @@ export const api = {
     const localFriends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []).filter(
       f => f && f.username && (!f.owner_username || f.owner_username.toLowerCase() === ownerKey)
     );
-    const allStudy = getLocalData(STORAGE_KEYS.DAILY_STUDY_TIME, {});
-    const userStudyTime = (allStudy && typeof allStudy[ownerKey] === 'object') ? allStudy[ownerKey] : {};
     const localCustomCourses = getAllStoredCustomCoursesForUser(current);
 
     const res = await this.request('/auth/device-transfer/create', {
       method: 'POST',
       timeoutMs: 40000,
       body: JSON.stringify({
-        username: current.username,
-        contact: current.contact || '',
-        password: password || '',
+        currentPassword,
         localDate: getLocalDateString(),
-        dailyStudyTime: userStudyTime,
-        stats: {
-          xp: current.xp || 0,
-          coins: getCoinsValue(current),
-          gems: getCoinsValue(current),
-          streak: current.streak || 0,
-          longest_streak: current.longest_streak || current.streak || 0,
-          last_active_date: current.last_active_date || null,
-          streak_freezes: current.streak_freezes || 0,
-          coins_updated_at: current.coins_updated_at || current.gems_updated_at || 0,
-          total_time_seconds: current.total_time_seconds || 0,
-          levels_passed: current.levels_passed || 0,
-          accuracy_sum: current.accuracy_sum || 0,
-          accuracy_count: current.accuracy_count || 0,
-          duel_wins: current.duel_wins || 0
-        },
-        completedLessons: completed
-          .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
-          .map(c => ({
-            lesson_id: c.lesson_id,
-            score: c.score,
-            passed: c.passed !== false,
-            passed_by_attempts: !!c.passed_by_attempts,
-            elapsed_seconds: c.elapsed_seconds || 0,
-            completed_at: c.completed_at
-          })),
-        verseProgress: progress.map(p => ({
+        verseProgress: progress.slice(0, 500).map(p => ({
           verse_id: p.verse_id,
           times_correct: p.times_correct || 0,
           times_incorrect: p.times_incorrect || 0,
-          needs_review: !!p.needs_review,
-          days_learned: p.days_learned || 1
+          needs_review: !!p.needs_review
         })),
-        friendUsernames: localFriends.map(f => f.username),
-        customCourses: localCustomCourses
+        friendUsernames: localFriends.slice(0, 50).map(f => f.username),
+        customCourses: localCustomCourses.slice(0, 20)
       })
     });
 
@@ -1826,21 +1824,10 @@ export const api = {
       throw new Error('Could not reach the cloud server to sync. Please check your internet connection and try again.');
     }
 
-    if (res.token) {
-      this.setToken(res.token);
-    }
-
     let syncedUser = current;
     if (res.user) {
-      const extra = {
-        contact: res.user.contact || current.contact || '',
-        synced_to_server: true
-      };
-      if (password) {
-        extra.local_pw_hash = await hashLocalPassword(res.user.username, password);
-      }
-      syncUserToOfflineDb(res.user, extra);
-      saveRecentAccount(res.user.username, extra.contact);
+      syncUserToOfflineDb(res.user, { synced_to_server: true });
+      saveRecentAccount(res.user.username);
       mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
       mergeServerFriendsIntoLocal(res.user, res.friends);
       mergeServerCustomCoursesIntoLocal(res.user, res.customCourses);
@@ -1853,14 +1840,11 @@ export const api = {
     };
   },
 
-  async claimDeviceTransfer(username, code, newPassword = '') {
+  async claimDeviceTransfer(username, code) {
     const cleanUsername = (username || '').trim();
     const cleanCode = String(code || '').replace(/\s+/g, '').trim();
     if (!cleanUsername || !cleanCode) {
-      throw new Error('Username and 6-digit code are required.');
-    }
-    if (newPassword && newPassword.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
+      throw new Error('Username and transfer code are required.');
     }
 
     const res = await this.request('/auth/device-transfer/claim', {
@@ -1869,25 +1853,19 @@ export const api = {
       body: JSON.stringify({
         username: cleanUsername,
         code: cleanCode,
-        newPassword: newPassword || '',
         localDate: getLocalDateString()
       })
     });
 
-    if (!res || !res.token || !res.user) {
+    if (!res || !res.user) {
       throw new Error('Could not reach the cloud server. Please try again in a moment.');
     }
 
-    this.setToken(res.token);
-    const extra = {
-      contact: res.user.contact || '',
-      synced_to_server: true
-    };
-    if (newPassword) {
-      extra.local_pw_hash = await hashLocalPassword(res.user.username, newPassword);
+    if (IS_CAPACITOR && res.token) {
+      await this.setToken(res.token, res.refreshToken);
     }
-    syncUserToOfflineDb(res.user, extra);
-    saveRecentAccount(res.user.username, extra.contact);
+    syncUserToOfflineDb(res.user, { synced_to_server: true });
+    saveRecentAccount(res.user.username);
     mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
     mergeServerFriendsIntoLocal(res.user, res.friends);
     mergeServerDailyStudyTimeIntoLocal(res.user, res.dailyStudyTime);
@@ -1897,8 +1875,6 @@ export const api = {
     updateStoredSyncMeta({
       status: 'synced',
       lastSyncedAt: new Date().toISOString(),
-      storageMode: res.storageMode || null,
-      persistentStorage: typeof res.persistentStorage === 'boolean' ? res.persistentStorage : null,
       lastError: null
     });
     return {
@@ -1957,6 +1933,9 @@ export const api = {
     const userStudyTime = (allStudy && typeof allStudy[ownerKey] === 'object') ? allStudy[ownerKey] : {};
     const localCustomCourses = getAllStoredCustomCoursesForUser(current);
 
+    const pendingCompletions = getPendingCompletionsForUser(current).slice(0, 50);
+    const pendingEventIds = pendingCompletions.map((item) => item.clientEventId);
+
     try {
       const res = await this.requestWithColdStartRetry(
         '/auth/sync-stats',
@@ -1965,32 +1944,18 @@ export const api = {
           timeoutMs: 35000,
           body: JSON.stringify({
             localDate: getLocalDateString(),
-            dailyStudyTime: userStudyTime,
-            stats: {
-              xp: current.xp || 0,
-              coins: getCoinsValue(current),
-              gems: getCoinsValue(current),
-              streak: current.streak || 0,
-              longest_streak: current.longest_streak || current.streak || 0,
-              last_active_date: current.last_active_date || null,
-              streak_freezes: current.streak_freezes || 0,
-              coins_updated_at: current.coins_updated_at || current.gems_updated_at || 0,
-              total_time_seconds: current.total_time_seconds || 0,
-              levels_passed: current.levels_passed || 0,
-              accuracy_sum: current.accuracy_sum || 0,
-              accuracy_count: current.accuracy_count || 0,
-              duel_wins: current.duel_wins || 0
-            },
-            completedLessons: completed
-              .filter(c => c.passed !== false && c.lesson_id !== 'review-session')
-              .map(c => ({
-                lesson_id: c.lesson_id,
-                score: c.score,
-                passed: c.passed !== false,
-                passed_by_attempts: !!c.passed_by_attempts,
-                elapsed_seconds: c.elapsed_seconds || 0,
-                completed_at: c.completed_at
-              })),
+            pendingCompletions: pendingCompletions.map((item) => ({
+              lessonId: item.lessonId,
+              score: item.score,
+              localDate: item.localDate,
+              elapsedSeconds: item.elapsedSeconds,
+              isUnitCompletion: !!item.isUnitCompletion,
+              isSectionFinal: !!(item.isSectionFinal || item.isUnitCompletion),
+              isPassed: item.isPassed !== false,
+              passedByAttempts: !!item.passedByAttempts,
+              isReviewLesson: !!item.isReviewLesson,
+              clientEventId: item.clientEventId
+            })),
             verseProgress: progress.map(p => ({
               verse_id: p.verse_id,
               times_correct: p.times_correct || 0,
@@ -2005,6 +1970,7 @@ export const api = {
         retries
       );
       if (res?.user) {
+        removePendingCompletionIds(pendingEventIds);
         if (current.username.toLowerCase() === res.user.username?.toLowerCase()) {
           mergeServerProgressIntoLocal(res.user, res.completedLessons, res.verseProgress);
           mergeServerFriendsIntoLocal(res.user, res.friends);
@@ -2761,11 +2727,25 @@ export const api = {
       }
     }
 
-    if (user) {
+    const clientEventId = generateClientEventId();
+
+    if (user && !user.isGuest) {
       markPendingCloudSync(user);
+      enqueuePendingCompletion(ownerKey, {
+        lessonId,
+        score,
+        localDate,
+        elapsedSeconds: elapsedSec,
+        isUnitCompletion: isSectionFinal,
+        isSectionFinal,
+        isPassed,
+        passedByAttempts,
+        isReviewLesson,
+        clientEventId
+      });
     }
 
-    // 2. Sync to cloud server (with extended timeout & full-state push if server lagged/restarted)
+    // 2. Sync to cloud server (with idempotent clientEventId & offline replay queue)
     try {
       const res = await this.requestWithColdStartRetry(
         '/lessons/complete',
@@ -2783,16 +2763,13 @@ export const api = {
             isPassed,
             passedByAttempts,
             isReviewLesson,
-            wasAlreadyCompleted,
-            isFirstLessonOfDay,
-            hitDailyTenMinBonus,
-            hitThreeLessonBonus,
-            lessonsTodayCount
+            clientEventId
           })
         },
         1
       );
       if (res && res.user && user) {
+        removePendingCompletionIds([clientEventId]);
         // Only merge server user if it matches the currently signed-in username
         const serverMatchesActive =
           !res.user.username ||
@@ -2904,7 +2881,9 @@ export const api = {
         body: JSON.stringify({ questionId, verseReference, verseText, explanation })
       });
       if (res) return res;
-    } catch {}
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
 
     // Offline Failover
     const user = this.getUser();
@@ -3267,7 +3246,9 @@ export const api = {
         })
       });
       if (res) return res;
-    } catch {}
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
 
     const journey = ALL_JOURNEYS.find(j => j.id === category) || SOULWINNING_JOURNEY;
     let pool = [];
@@ -3308,7 +3289,9 @@ export const api = {
         body: JSON.stringify({ action, username: currUser ? currUser.username : '' })
       });
       if (res) return res;
-    } catch {}
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
 
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
     const ch = challenges.find(c => c.id === challengeId);

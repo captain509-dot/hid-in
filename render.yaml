@@ -2,13 +2,38 @@ services:
   - type: web
     name: hid-in-kjv
     runtime: node
-    plan: free
-    buildCommand: "cd frontend && npm install && npm run build && cd ../backend && npm install"
+    plan: starter
+    healthCheckPath: /api/health
+    buildCommand: "cd frontend && npm ci && npm run build && cd ../backend && npm ci --omit=dev"
     startCommand: "cd backend && node server.js"
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
       - key: PORT
-        value: 10000
+        value: "10000"
       - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: OTP_HMAC_SECRET
+        generateValue: true
+      - key: PUBLIC_WEB_ORIGIN
+        value: "https://hidin.app"
+      - key: PUBLIC_API_ORIGIN
+        value: "https://api.hidin.app"
+      - key: ALLOWED_ORIGINS
+        value: "https://hidin.app,https://www.hidin.app,https://hid-in-kjv.onrender.com"
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        value: "Hid In <noreply@hidin.app>"
+      - key: ADMIN_MODERATION_EMAIL
+        value: "support@hidin.app"
+      - key: ADMIN_MODERATION_TOKEN
+        sync: false
+      - key: SEED_REVIEWER_ACCOUNTS
+        value: "true"
+      - key: REVIEWER_DEMO_PASSWORD
         sync: false

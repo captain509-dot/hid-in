@@ -11,8 +11,11 @@ import AuthModal from './components/AuthModal';
 import NotificationsModal from './components/NotificationsModal';
 import StreakShopModal from './components/StreakShopModal';
 import IosInstallBanner from './components/IosInstallBanner';
+import ToastHost from './components/ToastHost';
 import { Flame, Coins } from 'lucide-react';
 import { api } from './api';
+import { showToast } from './utils/toast';
+import { initNativeBridge } from './utils/nativeBridge';
 import { STREAK_KEEP_COST } from './utils/rewards';
 
 export default function App() {
@@ -36,7 +39,39 @@ export default function App() {
   const [duelVersion, setDuelVersion] = useState(0);
 
   useEffect(() => {
-    api.wakeServer();
+    let cleanupNative = () => {};
+    initNativeBridge({
+      onBackButton: () => {
+        if (activeLesson) {
+          setActiveLesson(null);
+          setActiveDuelId(null);
+          return true;
+        }
+        if (isNotificationsOpen) {
+          setIsNotificationsOpen(false);
+          return true;
+        }
+        if (isStreakShopOpen) {
+          setIsStreakShopOpen(false);
+          return true;
+        }
+        if (isAuthOpen) {
+          setIsAuthOpen(false);
+          return true;
+        }
+        if (activeTab !== 'journey') {
+          setActiveTab('journey');
+          return true;
+        }
+        return false;
+      }
+    }).then((fn) => {
+      cleanupNative = fn || (() => {});
+    });
+    return () => cleanupNative();
+  }, [activeLesson, isNotificationsOpen, isStreakShopOpen, isAuthOpen, activeTab]);
+
+  useEffect(() => {
     const cachedUser = api.syncStreak() || api.getUser();
     let lastCloudSyncAt = 0;
 
@@ -65,14 +100,19 @@ export default function App() {
       } catch {}
     };
 
-    if (cachedUser) {
-      setUser(cachedUser);
-      runCloudSync({ force: true });
-      api.getReviewDeck().then(deck => {
-        if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
-      });
-    }
-    setIsInitialized(true);
+    // R2-09: Always await Keychain/Keystore token hydration before initial cloud sync
+    (async () => {
+      await api.initSession();
+      api.wakeServer();
+      if (cachedUser) {
+        setUser(cachedUser);
+        runCloudSync({ force: true });
+        api.getReviewDeck().then(deck => {
+          if (deck && deck.weakVerses) setWeakCount(deck.weakVerses.length);
+        });
+      }
+      setIsInitialized(true);
+    })();
 
     const handleResume = () => {
       if (document.visibilityState === 'hidden') return;
@@ -279,7 +319,7 @@ export default function App() {
         verses: invite.verses && invite.verses.length > 0 ? invite.verses : null
       }, invite.id);
     } catch (err) {
-      alert(err.message || 'Error accepting challenge');
+      showToast(err.message || 'Error accepting challenge', 'error');
     }
   };
 
@@ -359,10 +399,10 @@ export default function App() {
     );
   }
 
-  // Heirloom Welcome / Sign-In Screen
+  // Heirloom Welcome / Sign-In Screen (R2-22: safe-top & safe-bottom)
   if (!user) {
     return (
-      <div className="min-h-screen bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0C1D16] text-parchment-50 flex flex-col justify-between p-6 max-w-md mx-auto">
+      <div className="min-h-screen bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0C1D16] text-parchment-50 flex flex-col justify-between p-6 safe-top safe-bottom max-w-md mx-auto">
         <div className="flex-1 flex flex-col items-center justify-center text-center space-y-6">
           <div className="w-20 h-20 rounded-2xl bg-sanctuary-700 border-2 border-brass-400 text-brass-200 flex items-center justify-center text-4xl font-display font-bold shadow-2xl">
             ✝
@@ -421,6 +461,7 @@ export default function App() {
           onClose={() => setIsAuthOpen(false)}
           onAuthSuccess={handleAuthSuccess}
         />
+        <ToastHost />
       </div>
     );
   }
@@ -644,6 +685,7 @@ export default function App() {
           setUser(updatedUser);
         }}
       />
+      <ToastHost />
     </div>
   );
 }

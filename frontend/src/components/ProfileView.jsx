@@ -17,14 +17,17 @@ import {
   Smartphone,
   Copy,
   Check,
-  Lock,
-  Eye,
-  EyeOff,
   RefreshCw,
   Cloud,
-  CloudOff
+  CloudOff,
+  Trash2,
+  Ban,
+  Flag,
+  FileText
 } from 'lucide-react';
 import { api } from '../api';
+import { showToast } from '../utils/toast';
+import { openExternalUrl } from '../utils/nativeBridge';
 import { formatStudyTime, STREAK_KEEP_COST } from '../utils/rewards';
 
 export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLesson, onOpenStreakShop, onUserUpdated }) {
@@ -38,16 +41,25 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
   const [selectedCategory, setSelectedCategory] = useState('soulwinning');
   const [journeys, setJourneys] = useState([]);
 
-  // Cross-Device Cloud Sync & 6-Digit Sign-In Code Modal
+  // Cross-Device Cloud Sync & Transfer Code Modal
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
-  const [syncPassword, setSyncPassword] = useState('');
-  const [showSyncPassword, setShowSyncPassword] = useState(false);
+  const [syncCurrentPassword, setSyncCurrentPassword] = useState('');
   const [syncLoading, setSyncLoading] = useState(false);
   const [syncSlowNotice, setSyncSlowNotice] = useState(false);
   const [syncError, setSyncError] = useState(null);
   const [transferResult, setTransferResult] = useState(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const syncSlowTimerRef = useRef(null);
+
+  // SEC-05: In-App Account Deletion Modal
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteError, setDeleteError] = useState(null);
+
+  // SEC-09: Blocked Users management
+  const [blockedUsers, setBlockedUsers] = useState([]);
 
   // Live Cloud Sync status & one-tap Sync Now button
   const [cloudSyncMeta, setCloudSyncMeta] = useState(() => api.getCloudSyncMeta());
@@ -64,6 +76,9 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     if (user) {
       loadProfile(user.username);
       setCloudSyncMeta(api.getCloudSyncMeta());
+      if (!user.isGuest) {
+        api.getBlockedUsers().then(setBlockedUsers).catch(() => {});
+      }
     } else {
       setLoading(false);
     }
@@ -140,10 +155,11 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     try {
       const res = await api.createChallenge(challengeTargetUser, selectedCategory);
       setProfileActionMsg(res.message || `Challenge sent to ${challengeTargetUser}!`);
+      showToast(res.message || `Challenge sent to ${challengeTargetUser}!`, 'success');
       setChallengeTargetUser(null);
       setTimeout(() => setProfileActionMsg(null), 5000);
     } catch (err) {
-      alert(err.message || 'Unable to send 1v1 challenge');
+      showToast(err.message || 'Unable to send 1v1 challenge', 'error');
     }
   };
 
@@ -151,16 +167,67 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     try {
       await api.addFriend(targetUsername);
       setProfileActionMsg(`Added ${targetUsername} as a friend!`);
+      showToast(`Added ${targetUsername} as a friend!`, 'success');
       setTimeout(() => setProfileActionMsg(null), 3000);
     } catch (err) {
-      alert(err.message || 'Unable to add friend');
+      showToast(err.message || 'Unable to add friend', 'error');
+    }
+  };
+
+  const handleBlockViewedUser = async (targetUsername) => {
+    try {
+      await api.blockUser(targetUsername);
+      setSearchedUser(null);
+      const updated = await api.getBlockedUsers();
+      setBlockedUsers(updated);
+      showToast(`${targetUsername} has been blocked.`, 'info');
+    } catch (err) {
+      showToast(err.message || 'Could not block user.', 'error');
+    }
+  };
+
+  const handleReportViewedUser = async (targetUsername) => {
+    try {
+      await api.reportContent('user', targetUsername, 'Abusive behavior or inappropriate profile');
+      showToast('Report submitted. Thank you for helping keep Hid In safe.', 'success');
+    } catch (err) {
+      showToast(err.message || 'Could not submit report.', 'error');
+    }
+  };
+
+  const handleUnblockUser = async (targetUsername) => {
+    try {
+      await api.unblockUser(targetUsername);
+      setBlockedUsers((prev) => prev.filter((b) => b.username !== targetUsername));
+      showToast(`Unblocked ${targetUsername}.`, 'info');
+    } catch (err) {
+      showToast(err.message || 'Could not unblock user.', 'error');
+    }
+  };
+
+  const handleConfirmDeleteAccount = async (e) => {
+    e.preventDefault();
+    setDeleteError(null);
+    if (deleteConfirmText.trim() !== 'DELETE') {
+      setDeleteError('Type DELETE in all caps to confirm.');
+      return;
+    }
+    setDeleteLoading(true);
+    try {
+      await api.deleteAccount(deletePassword, 'DELETE');
+      setIsDeleteModalOpen(false);
+      showToast('Your account and all data have been permanently deleted.', 'info');
+      onLogout();
+    } catch (err) {
+      setDeleteError(err.message || 'Could not delete account.');
+    } finally {
+      setDeleteLoading(false);
     }
   };
 
   const openSyncModal = () => {
     api.wakeServer();
-    setSyncPassword('');
-    setShowSyncPassword(false);
+    setSyncCurrentPassword('');
     setSyncError(null);
     setTransferResult(null);
     setCopiedCode(false);
@@ -177,9 +244,9 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
     syncSlowTimerRef.current = setTimeout(() => setSyncSlowNotice(true), 3500);
 
     try {
-      const res = await api.createDeviceTransfer({ password: syncPassword.trim() });
+      const res = await api.createDeviceTransfer({ currentPassword: syncCurrentPassword });
       setTransferResult(res);
-      setSyncPassword('');
+      setSyncCurrentPassword('');
       if (res.user && onUserUpdated) {
         onUserUpdated(res.user, { syncedFromCloud: true });
       }
@@ -434,12 +501,6 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                       </button>
                     </div>
 
-                    {cloudSyncMeta.persistentStorage === false && (
-                      <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-300/70 rounded-lg px-2.5 py-1.5 leading-snug">
-                        <strong>Note:</strong> Server is running on temporary free-tier disk storage. Set <code className="font-mono">DATABASE_URL</code> on Render for permanent cross-device sync.
-                      </p>
-                    )}
-
                     {manualSyncNotice && (
                       <p className={`text-[11px] font-semibold rounded-lg px-2.5 py-1.5 ${
                         manualSyncNotice.type === 'success'
@@ -457,7 +518,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                       className="w-full py-2.5 px-4 btn-sanctuary rounded-xl font-bold text-xs flex items-center justify-center gap-2"
                     >
                       <Smartphone className="w-4 h-4 text-brass-200" />
-                      <span>Sign In on Another Device / Get 6-Digit Code</span>
+                      <span>Sign In on Another Device / Transfer Code</span>
                       {user.needsPasswordSync && (
                         <span className="px-1.5 py-0.5 bg-brass-400 text-ink-900 rounded text-[9px] font-black uppercase">
                           Sync
@@ -469,21 +530,39 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
               </div>
             )}
 
-            {/* Duel & Friend Buttons when viewing another believer */}
+            {/* Duel, Friend, Report & Block Buttons when viewing another believer (SEC-09) */}
             {isViewingOther && (
-              <div className="mt-4 pt-4 border-t border-parchment-200 flex flex-col sm:flex-row gap-2">
-                <button
-                  onClick={() => handleDuelFromProfile(searchedUser.username)}
-                  className="flex-1 py-2.5 btn-sanctuary rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5"
-                >
-                  <Swords className="w-4 h-4 text-brass-200" /> Send 1v1 Challenge
-                </button>
-                <button
-                  onClick={() => handleAddFriendFromProfile(searchedUser.username)}
-                  className="px-4 py-2.5 bg-parchment-200 hover:bg-parchment-300 text-ink-800 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5"
-                >
-                  <UserPlus className="w-4 h-4" /> Add Friend
-                </button>
+              <div className="mt-4 pt-4 border-t border-parchment-200 space-y-2">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    onClick={() => handleDuelFromProfile(searchedUser.username)}
+                    className="flex-1 py-2.5 btn-sanctuary rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5"
+                  >
+                    <Swords className="w-4 h-4 text-brass-200" /> Send 1v1 Challenge
+                  </button>
+                  <button
+                    onClick={() => handleAddFriendFromProfile(searchedUser.username)}
+                    className="px-4 py-2.5 bg-parchment-200 hover:bg-parchment-300 text-ink-800 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5"
+                  >
+                    <UserPlus className="w-4 h-4" /> Add Friend
+                  </button>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleReportViewedUser(searchedUser.username)}
+                    className="flex-1 py-2 bg-parchment-100 hover:bg-parchment-200 text-ink-600 rounded-xl font-bold text-[11px] flex items-center justify-center gap-1.5"
+                  >
+                    <Flag className="w-3.5 h-3.5" /> Report User
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleBlockViewedUser(searchedUser.username)}
+                    className="flex-1 py-2 bg-wax-50 hover:bg-wax-100 text-wax-700 border border-wax-500/30 rounded-xl font-bold text-[11px] flex items-center justify-center gap-1.5"
+                  >
+                    <Ban className="w-3.5 h-3.5" /> Block User
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -522,13 +601,87 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
             </div>
           </div>
 
+          {!searchedUser && user && !user.isGuest && blockedUsers.length > 0 && (
+            <div className="card-heirloom rounded-2xl p-4 space-y-2.5">
+              <div className="flex items-center gap-2">
+                <Ban className="w-4 h-4 text-wax-600" />
+                <h3 className="text-xs font-black uppercase tracking-wider text-ink-700">
+                  Blocked Users ({blockedUsers.length})
+                </h3>
+              </div>
+              <div className="space-y-1.5">
+                {blockedUsers.map((b) => (
+                  <div key={b.username} className="flex items-center justify-between bg-parchment-100 rounded-xl px-3 py-2">
+                    <span className="text-xs font-bold text-ink-800">@{b.username}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleUnblockUser(b.username)}
+                      className="text-[11px] font-bold text-sanctuary-700 hover:underline"
+                    >
+                      Unblock
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Legal, Privacy & Account Controls (SEC-05, SEC-06) */}
           {!searchedUser && user && (
-            <button
-              onClick={onLogout}
-              className="w-full py-3 bg-parchment-200 hover:bg-parchment-300 text-wax-700 font-extrabold rounded-xl text-xs flex items-center justify-center gap-2 transition"
-            >
-              <LogOut className="w-4 h-4" /> Sign Out
-            </button>
+            <div className="card-heirloom rounded-2xl p-4 space-y-3">
+              <div className="flex items-center gap-2">
+                <FileText className="w-4 h-4 text-sanctuary-700" />
+                <h3 className="text-xs font-black uppercase tracking-wider text-ink-700">
+                  Privacy, Terms &amp; Account
+                </h3>
+              </div>
+              <div className="flex flex-wrap gap-3 text-xs font-bold text-sanctuary-700">
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(api.getLegalUrl('/privacy'))}
+                  className="underline"
+                >
+                  Privacy Policy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(api.getLegalUrl('/terms'))}
+                  className="underline"
+                >
+                  Terms of Service
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(api.getLegalUrl('/delete-account'))}
+                  className="underline"
+                >
+                  Web Data Deletion
+                </button>
+              </div>
+
+              <div className="pt-2 border-t border-parchment-200 flex flex-col gap-2">
+                <button
+                  onClick={onLogout}
+                  className="w-full py-3 bg-parchment-200 hover:bg-parchment-300 text-ink-900 font-extrabold rounded-xl text-xs flex items-center justify-center gap-2 transition"
+                >
+                  <LogOut className="w-4 h-4" /> Sign Out
+                </button>
+                {!user.isGuest && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeletePassword('');
+                      setDeleteConfirmText('');
+                      setDeleteError(null);
+                      setIsDeleteModalOpen(true);
+                    }}
+                    className="w-full py-2.5 bg-wax-50 hover:bg-wax-100 text-wax-700 border border-wax-500/35 font-extrabold rounded-xl text-xs flex items-center justify-center gap-2 transition"
+                  >
+                    <Trash2 className="w-4 h-4" /> Delete Account &amp; All Data
+                  </button>
+                )}
+              </div>
+            </div>
           )}
         </>
       )}
@@ -645,36 +798,23 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
               {!transferResult ? (
                 <form onSubmit={handleGenerateTransferCode} className="space-y-4">
                   <p className="text-xs text-ink-700 leading-relaxed">
-                    This uploads your latest <strong>XP, streak, coins, completed lessons, and verse progress</strong> to the cloud and creates a <strong>6-digit code</strong> so you can sign in on your computer or another device right away.
+                    Verify your password to sync your latest progress to the cloud and generate an <strong>8-character single-use transfer code</strong> valid for 10 minutes.
                   </p>
 
                   <div>
-                    <label htmlFor="hidin-sync-password" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                      Confirm / Set Password <span className="text-ink-400 font-normal normal-case">(optional)</span>
+                    <label htmlFor="hidin-sync-curpw" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                      Current Password
                     </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 absolute left-3 top-3 text-ink-400" />
-                      <input
-                        id="hidin-sync-password"
-                        type={showSyncPassword ? 'text' : 'password'}
-                        minLength={6}
-                        value={syncPassword}
-                        onChange={(e) => setSyncPassword(e.target.value)}
-                        placeholder="Min 6 chars (lets password sign-in work too)"
-                        className="w-full pl-9 pr-10 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:border-sanctuary-600 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowSyncPassword(v => !v)}
-                        aria-label={showSyncPassword ? 'Hide password' : 'Show password'}
-                        className="absolute right-2.5 top-2.5 p-1 text-ink-400 hover:text-ink-800"
-                      >
-                        {showSyncPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                    <p className="text-[10px] text-ink-500 mt-1">
-                      Entering your password once also enables automatic cloud re-sync whenever you open Hid In on this phone.
-                    </p>
+                    <input
+                      id="hidin-sync-curpw"
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={syncCurrentPassword}
+                      onChange={(e) => setSyncCurrentPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full px-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm"
+                    />
                   </div>
 
                   <button
@@ -682,25 +822,24 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                     disabled={syncLoading}
                     className="w-full py-3 rounded-2xl btn-brass font-black text-sm shadow-md disabled:opacity-50 transition"
                   >
-                    {syncLoading ? 'Syncing Progress...' : 'Sync Now & Get 6-Digit Code'}
+                    {syncLoading ? 'Syncing Progress...' : 'Sync Now & Get Transfer Code'}
                   </button>
                 </form>
               ) : (
                 <div className="space-y-4">
                   <div className="p-3 bg-sanctuary-50 border border-sanctuary-200 rounded-xl text-xs text-sanctuary-900 font-semibold">
                     ✓ Your progress is synced to the cloud!
-                    {transferResult.hasPassword && ' You can now sign in with your password OR the 6-digit code below.'}
                   </div>
 
                   <div className="p-4 bg-brass-50 border-2 border-brass-400 rounded-2xl text-center space-y-2">
                     <span className="block text-[10px] font-black uppercase tracking-widest text-ink-600">
-                      6-Digit Sign-In Code
+                      Single-Use Sign-In Code
                     </span>
-                    <div className="text-3xl font-mono font-black tracking-[0.25em] text-ink-900 select-all">
+                    <div className="text-2xl font-mono font-black tracking-[0.2em] text-ink-900 select-all">
                       {transferResult.code}
                     </div>
                     <p className="text-[10px] text-ink-600 font-semibold">
-                      Valid for {transferResult.expiresInMinutes || 15} minutes • Single use
+                      Valid for {transferResult.expiresInMinutes || 10} minutes • Single use
                     </p>
                     <button
                       type="button"
@@ -729,6 +868,86 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+      {/* SEC-05: Permanent In-App Account Deletion Modal */}
+      {isDeleteModalOpen && user && !user.isGuest && (
+        <div className="fixed inset-0 z-50 bg-ink-900/70 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-[#FFFDF8] w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-wax-500/40">
+            <div className="bg-wax-700 text-parchment-50 p-5 relative">
+              <button
+                type="button"
+                onClick={() => setIsDeleteModalOpen(false)}
+                aria-label="Close"
+                className="absolute top-4 right-4 p-1.5 rounded-full hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <div className="flex items-center gap-2.5">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="text-lg font-display font-bold">Delete Account</h3>
+              </div>
+              <p className="text-[11px] text-parchment-100/90 mt-1">
+                Permanently erases @{user.username} and all progress, courses, duels, and submissions.
+              </p>
+            </div>
+
+            <form onSubmit={handleConfirmDeleteAccount} className="p-5 space-y-3.5">
+              {deleteError && (
+                <div className="p-3 bg-wax-50 border border-wax-500/30 text-wax-700 text-xs rounded-xl font-semibold">
+                  {deleteError}
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="hidin-del-pw" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                  Current Password
+                </label>
+                <input
+                  id="hidin-del-pw"
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className="w-full px-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hidin-del-confirm" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                  Type DELETE to confirm
+                </label>
+                <input
+                  id="hidin-del-confirm"
+                  type="text"
+                  required
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="DELETE"
+                  className="w-full px-3 py-2 bg-white text-ink-900 font-mono font-bold border-2 border-parchment-300 rounded-xl text-sm"
+                />
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsDeleteModalOpen(false)}
+                  className="flex-1 py-2.5 rounded-xl bg-parchment-200 text-ink-800 font-bold text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={deleteLoading || deleteConfirmText.trim() !== 'DELETE'}
+                  className="flex-1 py-2.5 rounded-xl bg-wax-700 hover:bg-wax-800 text-white font-black text-xs disabled:opacity-50"
+                >
+                  {deleteLoading ? 'Deleting...' : 'Delete Permanently'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

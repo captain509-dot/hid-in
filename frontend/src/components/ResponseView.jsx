@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { MessageSquareQuote, Check, Plus, AlertCircle, Sparkles, RefreshCw, Trophy, ArrowRight, Play } from 'lucide-react';
+import { MessageSquareQuote, Check, Plus, AlertCircle, Sparkles, RefreshCw, Trophy, ArrowRight, Play, Flag, Ban } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { api } from '../api';
 import { sound } from '../utils/sound';
+import { showToast } from '../utils/toast';
 
 export default function ResponseView({ user, onOpenAuth }) {
   const [questions, setQuestions] = useState([]);
@@ -21,7 +22,7 @@ export default function ResponseView({ user, onOpenAuth }) {
   const [subReference, setSubReference] = useState('');
   const [subText, setSubText] = useState('');
   const [subExplanation, setSubExplanation] = useState('');
-  const [subSuccess, setSubSuccess] = useState(false);
+  const [subSuccessMsg, setSubSuccessMsg] = useState(null);
 
   useEffect(() => {
     loadQuestions();
@@ -88,7 +89,7 @@ export default function ResponseView({ user, onOpenAuth }) {
     setSubReference('');
     setSubText('');
     setSubExplanation('');
-    setSubSuccess(false);
+    setSubSuccessMsg(null);
     setIsSubmitModalOpen(true);
   };
 
@@ -97,13 +98,44 @@ export default function ResponseView({ user, onOpenAuth }) {
     const activeQ = questions[currentIndex];
     if (!activeQ) return;
     try {
-      await api.submitResponse(activeQ.id, subReference, subText, subExplanation);
-      setSubSuccess(true);
+      const res = await api.submitResponse(activeQ.id, subReference, subText, subExplanation);
+      const msg = res?.message || 'Scripture submitted for community review!';
+      setSubSuccessMsg(msg);
+      showToast(msg, 'success');
+      loadQuestions();
       setTimeout(() => {
         setIsSubmitModalOpen(false);
       }, 1400);
     } catch (err) {
-      alert(err.message);
+      showToast(err.message || 'Unable to submit Scripture.', 'error');
+    }
+  };
+
+  const handleReportSubmission = async (sub) => {
+    if (!user) {
+      onOpenAuth();
+      return;
+    }
+    try {
+      const res = await api.reportContent('response', sub.id, 'Inappropriate or inaccurate Scripture submission');
+      showToast(res?.message || 'Report submitted for review.', 'success');
+      if (res?.autoHidden) loadQuestions();
+    } catch (err) {
+      showToast(err.message || 'Could not submit report.', 'error');
+    }
+  };
+
+  const handleBlockAuthor = async (authorUsername) => {
+    if (!user || !authorUsername) {
+      onOpenAuth();
+      return;
+    }
+    try {
+      await api.blockUser(authorUsername);
+      showToast(`Blocked @${authorUsername}. Their submissions are now hidden.`, 'info');
+      loadQuestions();
+    } catch (err) {
+      showToast(err.message || 'Could not block user.', 'error');
     }
   };
 
@@ -262,6 +294,52 @@ export default function ResponseView({ user, onOpenAuth }) {
             </div>
           )}
 
+          {/* Community Submissions with Moderation, Report & Block Controls (SEC-09) */}
+          {Array.isArray(currentScenario.communitySubmissions) && currentScenario.communitySubmissions.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">
+                Community Suggested Verses
+              </span>
+              {currentScenario.communitySubmissions.map((sub) => (
+                <div key={sub.id} className="p-3 bg-parchment-50 border border-parchment-200 rounded-xl space-y-1 text-left">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-sanctuary-800">{sub.verse_reference}</span>
+                    <div className="flex items-center gap-2">
+                      {sub.status === 'pending_review' && (
+                        <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-brass-100 text-ink-800">
+                          Pending Review
+                        </span>
+                      )}
+                      {user && !user.isGuest && sub.author_username && sub.author_username.toLowerCase() !== user.username?.toLowerCase() && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleReportSubmission(sub)}
+                            title="Report submission"
+                            className="p-1 text-ink-400 hover:text-wax-700"
+                          >
+                            <Flag className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleBlockAuthor(sub.author_username)}
+                            title={`Block @${sub.author_username}`}
+                            className="p-1 text-ink-400 hover:text-wax-700"
+                          >
+                            <Ban className="w-3 h-3" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-xs font-serif text-ink-800 italic">"{sub.verse_text}"</p>
+                  {sub.explanation && <p className="text-[11px] text-ink-600">{sub.explanation}</p>}
+                  <span className="text-[10px] text-ink-400 block">— @{sub.author_username || 'Member'}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Suggest a verse button */}
           <div className="pt-2 border-t border-slate-100 text-center">
             <button
@@ -282,9 +360,9 @@ export default function ResponseView({ user, onOpenAuth }) {
               Suggest Scripture for this Question
             </h3>
 
-            {subSuccess ? (
+            {subSuccessMsg ? (
               <div className="p-4 bg-sanctuary-50 text-sanctuary-900 border border-sanctuary-200 rounded-xl text-center font-bold text-sm">
-                Amen! Scripture suggested — +30 XP &amp; +10 Coins awarded!
+                {subSuccessMsg}
               </div>
             ) : (
               <form onSubmit={handleSubmitNewVerse} className="space-y-3">

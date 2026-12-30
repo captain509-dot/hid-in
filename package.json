@@ -2,9 +2,14 @@
   "name": "hid-in",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=22.22.0"
+  },
   "scripts": {
-    "build": "cd frontend && npm install && npm run build && cd ../backend && npm install",
-    "start": "cd backend && node server.js"
+    "build": "cd frontend && npm ci && npm run build && cd ../backend && npm ci --omit=dev",
+    "start": "cd backend && node server.js",
+    "test:security": "node --test backend/tests/security.test.mjs",
+    "audit:security": "npm --prefix backend audit --audit-level=moderate && npm --prefix frontend audit --omit=dev --audit-level=moderate"
   },
   "dependencies": {
     "@neon/config": "^1.18.2",

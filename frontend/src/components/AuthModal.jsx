@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Lock, User, Mail, Eye, EyeOff, Smartphone } from 'lucide-react';
 import { api } from '../api';
+import { openExternalUrl } from '../utils/nativeBridge';
 
 export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAuthSuccess }) {
   const [mode, setMode] = useState(initialMode); // 'login' | 'register' | 'forgot' | 'transfer'
@@ -11,8 +12,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
   const [resetCode, setResetCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [transferCode, setTransferCode] = useState('');
-  const [transferPassword, setTransferPassword] = useState('');
-  const [generatedCodeNotice, setGeneratedCodeNotice] = useState(null);
+  const [resetRequested, setResetRequested] = useState(false);
   const [savedAccounts, setSavedAccounts] = useState([]);
 
   const [loading, setLoading] = useState(false);
@@ -32,9 +32,8 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
     setError(null);
     setErrorCode(null);
     setSuccessMsg(null);
-    setGeneratedCodeNotice(null);
+    setResetRequested(false);
     setTransferCode('');
-    setTransferPassword('');
     setShowPassword(false);
     setSlowNotice(false);
 
@@ -68,7 +67,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
     setError(null);
     setErrorCode(null);
     setSuccessMsg(null);
-    setGeneratedCodeNotice(null);
+    setResetRequested(false);
     setSlowNotice(false);
   };
 
@@ -138,7 +137,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
     setErrorCode(null);
     startLoading();
     try {
-      const data = await api.claimDeviceTransfer(username, transferCode, transferPassword);
+      const data = await api.claimDeviceTransfer(username, transferCode);
       onAuthSuccess(data.user);
       onClose();
     } catch (err) {
@@ -154,11 +153,10 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
     startLoading();
     try {
       const res = await api.forgotPassword(contact);
-      setSuccessMsg(res.message);
-      if (res.resetCode) {
-        setGeneratedCodeNotice(res.resetCode);
-        setResetCode(res.resetCode);
-      }
+      setSuccessMsg(
+        res.message || 'If an account matches that email or phone number, a 6-digit reset code has been sent.'
+      );
+      setResetRequested(true);
     } catch (err) {
       setError(err.message || 'Could not send reset code.');
     } finally {
@@ -380,7 +378,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                 className="w-full py-2.5 px-3 rounded-xl bg-parchment-100 hover:bg-parchment-200 border border-parchment-300 text-sanctuary-800 font-bold text-xs flex items-center justify-center gap-1.5 transition"
               >
                 <Smartphone className="w-3.5 h-3.5 text-sanctuary-700" />
-                <span>Sign in with 6-Digit Code from Phone</span>
+                <span>Sign in with Transfer Code from Another Device</span>
               </button>
 
               <div className="text-center pt-1">
@@ -399,7 +397,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
           {mode === 'transfer' && (
             <form onSubmit={handleClaimTransfer} className="space-y-3.5">
               <div className="p-3 bg-brass-50 border border-brass-300/70 rounded-xl text-[11px] text-ink-800 leading-relaxed">
-                On your phone, open <strong>Profile</strong> &rarr; tap <strong>Sign In on Another Device</strong> to sync your progress and get a 6-digit code.
+                On your signed-in device, open <strong>Profile</strong> &rarr; tap <strong>Sign In on Another Device</strong> to sync your progress and generate a single-use transfer code.
               </div>
 
               <div>
@@ -418,7 +416,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                     spellCheck={false}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="e.g. captain509"
+                    placeholder="e.g. BrotherTimothy"
                     className="w-full pl-9 pr-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
                   />
                 </div>
@@ -426,47 +424,21 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
 
               <div>
                 <label htmlFor="hidin-transfer-code" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                  6-Digit Code from Phone
+                  Transfer Code from Signed-In Device
                 </label>
                 <input
                   id="hidin-transfer-code"
                   name="one-time-code"
                   type="text"
-                  inputMode="numeric"
                   required
-                  maxLength={8}
+                  maxLength={12}
+                  autoCapitalize="characters"
+                  autoCorrect="off"
                   value={transferCode}
-                  onChange={(e) => setTransferCode(e.target.value.replace(/[^\d\s]/g, ''))}
-                  placeholder="123456"
-                  className="w-full px-3 py-2.5 bg-white text-ink-900 font-mono font-black text-center text-lg tracking-[0.25em] border-2 border-parchment-300 rounded-xl focus:border-sanctuary-600 focus:outline-none"
+                  onChange={(e) => setTransferCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ''))}
+                  placeholder="ABCD-2345"
+                  className="w-full px-3 py-2.5 bg-white text-ink-900 font-mono font-black text-center text-lg tracking-[0.2em] border-2 border-parchment-300 rounded-xl focus:border-sanctuary-600 focus:outline-none"
                 />
-              </div>
-
-              <div>
-                <label htmlFor="hidin-transfer-password" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                  Set / Confirm Password <span className="text-ink-400 font-normal normal-case">(optional)</span>
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 absolute left-3 top-3 text-ink-400" />
-                  <input
-                    id="hidin-transfer-password"
-                    name="new-password"
-                    type={showPassword ? 'text' : 'password'}
-                    minLength={6}
-                    value={transferPassword}
-                    onChange={(e) => setTransferPassword(e.target.value)}
-                    placeholder="Min 6 chars (so password login works too)"
-                    className="w-full pl-9 pr-10 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(v => !v)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-2.5 p-1 text-ink-400 hover:text-ink-800"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
               </div>
 
               <button
@@ -550,11 +522,12 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                     name="password"
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={8}
+                    maxLength={72}
                     autoComplete="new-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="At least 6 characters"
+                    placeholder="At least 8 characters"
                     className="w-full pl-9 pr-10 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
                   />
                   <button
@@ -576,6 +549,25 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                 {loading ? 'Creating Account...' : 'Create Account'}
               </button>
 
+              <p className="text-[10px] text-center text-ink-500 leading-snug">
+                By creating an account, you confirm you are 13+ and agree to our{' '}
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(api.getLegalUrl('/terms'))}
+                  className="text-sanctuary-700 font-bold underline"
+                >
+                  Terms
+                </button>{' '}
+                and{' '}
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(api.getLegalUrl('/privacy'))}
+                  className="text-sanctuary-700 font-bold underline"
+                >
+                  Privacy Policy
+                </button>.
+              </p>
+
               <div className="text-center pt-1">
                 <button
                   type="button"
@@ -588,10 +580,10 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
             </form>
           )}
 
-          {/* FORGOT PASSWORD FORM */}
+          {/* FORGOT PASSWORD FORM (SEC-02: out-of-band OTP only, never displayed in response) */}
           {mode === 'forgot' && (
             <div className="space-y-4">
-              {!generatedCodeNotice ? (
+              {!resetRequested ? (
                 <form onSubmit={handleForgotPassword} className="space-y-3">
                   <div>
                     <label htmlFor="hidin-forgot-contact" className="block text-xs font-bold text-ink-800 uppercase mb-1">
@@ -620,8 +612,10 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
               ) : (
                 <form onSubmit={handleResetPassword} className="space-y-3">
                   <div className="p-3 bg-brass-50 rounded-xl border border-brass-400/50 text-xs text-ink-900">
-                    <p className="font-bold">Reset code sent:</p>
-                    <p className="text-base font-black tracking-widest mt-0.5">{generatedCodeNotice}</p>
+                    <p className="font-bold">Check your email or SMS inbox</p>
+                    <p className="text-[11px] text-ink-700 mt-0.5">
+                      Enter the 6-digit verification code sent to your registered contact below.
+                    </p>
                   </div>
 
                   <div>
@@ -650,11 +644,12 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                       name="new-password"
                       type="password"
                       required
-                      minLength={6}
+                      minLength={8}
+                      maxLength={72}
                       autoComplete="new-password"
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
-                      placeholder="New password (min 6 chars)"
+                      placeholder="New password (min 8 chars)"
                       className="w-full px-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
                     />
                   </div>

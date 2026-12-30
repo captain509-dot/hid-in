@@ -1,0 +1,187 @@
+name: Mobile Store Release (Android AAB & iOS TestFlight IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_channel:
+        description: "Target release channel (internal / testflight)"
+        required: false
+        default: "internal"
+
+jobs:
+  android-release-aab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build Native Web Assets & Sync Android
+        working-directory: frontend
+        env:
+          CAPACITOR_BUILD: "true"
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || 'https://api.hidin.app/api' }}
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Fail Fast if Android Upload Keystore Missing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ERROR: ANDROID_UPLOAD_KEYSTORE_B64 secret is required for release builds."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/hidin-upload.jks"
+
+      - name: Build Signed Release AAB & APK
+        working-directory: frontend/android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/hidin-upload.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew bundleRelease assembleRelease --no-daemon
+
+      - name: Upload Android Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hid-in-android-release
+          path: |
+            frontend/android/app/build/outputs/bundle/release/*.aab
+            frontend/android/app/build/outputs/apk/release/*.apk
+
+  ios-testflight-ipa:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Native Web Assets & Sync iOS
+        working-directory: frontend
+        env:
+          CAPACITOR_BUILD: "true"
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || 'https://api.hidin.app/api' }}
+        run: |
+          npm ci
+          npm run build
+          npx cap sync ios
+
+      - name: Validate PrivacyInfo.xcprivacy
+        run: plutil -lint frontend/ios/App/App/PrivacyInfo.xcprivacy
+
+      - name: Install Apple Signing Certificate & Provisioning Profile
+        id: signing
+        env:
+          BUILD_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
+          BUILD_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          PROVISION_PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_B64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "$BUILD_CERT_P12_B64" ] || [ -z "$PROVISION_PROFILE_B64" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          echo "$BUILD_CERT_P12_B64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$BUILD_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo "$PROVISION_PROFILE_B64" | base64 -d > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Archive, Export & Verify iOS IPA
+        working-directory: frontend/ios/App
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          PROFILE_NAME: ${{ steps.signing.outputs.profile_name }}
+        run: |
+          if [ "$SIGNED" != "true" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            xcodebuild -project App.xcodeproj -scheme App -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
+            exit 0
+          fi
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release \
+            -archivePath "$RUNNER_TEMP/HidIn.xcarchive" archive \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
+
+          python3 - <<'PY'
+          import os, plistlib
+          opts = {
+              "method": "app-store-connect",
+              "signingStyle": "manual",
+              "teamID": os.environ["APPLE_TEAM_ID"],
+              "uploadSymbols": True,
+              "provisioningProfiles": {
+                  "com.hidin.scripture": os.environ["PROFILE_NAME"]
+              },
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist"), "wb") as f:
+              plistlib.dump(opts, f)
+          PY
+          plutil -lint "$RUNNER_TEMP/ExportOptions.plist"
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/HidIn.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+
+          IPA_FILE=$(ls "$RUNNER_TEMP/export"/*.ipa | head -n 1)
+          unzip -l "$IPA_FILE" | grep -q "App.app/PrivacyInfo.xcprivacy"
+
+      - name: Upload to TestFlight via App Store Connect API
+        if: steps.signing.outputs.signed == 'true' && secrets.IOS_ASC_API_KEY_ID != ''
+        env:
+          ASC_KEY_ID: ${{ secrets.IOS_ASC_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
+          ASC_P8_B64: ${{ secrets.IOS_ASC_PRIVATE_KEY_P8_B64 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          echo "$ASC_P8_B64" | base64 -d > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          IPA_FILE=$(ls "$RUNNER_TEMP/export"/*.ipa | head -n 1)
+          xcrun altool --upload-app -f "$IPA_FILE" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Cleanup Signing Keychain & Private Keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
+          rm -rf "$HOME/.appstoreconnect/private_keys" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision" "$RUNNER_TEMP/profile.plist"
+
+      - name: Upload iOS Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hid-in-ios-release
+          path: ${{ runner.temp }}/export/*.ipa
+          if-no-files-found: ignore

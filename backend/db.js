@@ -2,6 +2,19 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
+import bcrypt from 'bcryptjs';
+import {
+  hashOpaqueToken,
+  hmacScopedCode,
+  timingSafeHexEqual
+} from './utils/authTokens.js';
+import {
+  AUTO_HIDE_REPORT_THRESHOLD,
+  MAX_DAILY_REWARDED_SUBMISSIONS,
+  MAX_PENDING_SUBMISSIONS_PER_USER
+} from './utils/moderation.js';
+import { ALL_JOURNEYS, ALL_VERSES } from './seedData.js';
+import { applyMigrationsAndCutover, createPgStore } from './pgStore.js';
 
 const { Pool } = pg;
 
@@ -9,10 +22,38 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'database.json');
+const MIGRATION_FILE = path.join(__dirname, 'migrations', '001_normalized_schema.sql');
+const MIGRATION_FILE_2 = path.join(__dirname, 'migrations', '002_round2_hardening.sql');
+const MIGRATION_FILE_3 = path.join(__dirname, 'migrations', '003_cutover_columns.sql');
+const IS_PROD = process.env.NODE_ENV === 'production';
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+// Server-authoritative section-final lesson set (R2-12)
+const SECTION_FINAL_LESSON_IDS = new Set();
+const KNOWN_LESSON_IDS = new Set(['review-session']);
+for (const j of ALL_JOURNEYS) {
+  for (const u of j.units || []) {
+    const lessons = u.lessons || [];
+    for (let idx = 0; idx < lessons.length; idx++) {
+      const l = lessons[idx];
+      if (!l?.id) continue;
+      KNOWN_LESSON_IDS.add(l.id);
+      if (idx === lessons.length - 1 || /final|exam/i.test(l.id) || /final|exam/i.test(l.title || '')) {
+        SECTION_FINAL_LESSON_IDS.add(l.id);
+      }
+    }
+  }
 }
+
+export function normalizeContact(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('@')) return s.toLowerCase();
+  const digits = s.replace(/[^\d+]/g, '');
+  return digits.toLowerCase();
+}
+
+const MAX_OTP_ATTEMPTS = 5;
+const MAX_TRANSFER_ATTEMPTS = 5;
 
 const defaultData = {
   users: [],
@@ -23,7 +64,11 @@ const defaultData = {
   submitted_responses: [],
   reset_tokens: [],
   device_transfers: [],
-  custom_courses: []
+  custom_courses: [],
+  refresh_tokens: [],
+  user_blocks: [],
+  abuse_reports: [],
+  processed_client_events: []
 };
 
 function normalizeDbData(parsed) {
@@ -37,11 +82,16 @@ function normalizeDbData(parsed) {
     submitted_responses: Array.isArray(base.submitted_responses) ? base.submitted_responses : [],
     reset_tokens: Array.isArray(base.reset_tokens) ? base.reset_tokens : [],
     device_transfers: Array.isArray(base.device_transfers) ? base.device_transfers : [],
-    custom_courses: Array.isArray(base.custom_courses) ? base.custom_courses : []
+    custom_courses: Array.isArray(base.custom_courses) ? base.custom_courses : [],
+    refresh_tokens: Array.isArray(base.refresh_tokens) ? base.refresh_tokens : [],
+    user_blocks: Array.isArray(base.user_blocks) ? base.user_blocks : [],
+    abuse_reports: Array.isArray(base.abuse_reports) ? base.abuse_reports : [],
+    processed_client_events: Array.isArray(base.processed_client_events) ? base.processed_client_events : []
   };
 }
 
 let pgPool = null;
+let pgStore = null;
 let stateCache = null;
 let storageMode = 'ephemeral-json';
 let storageReady = false;
@@ -51,29 +101,35 @@ let persistChain = Promise.resolve();
 
 function readLocalFileDb() {
   try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
     if (!fs.existsSync(DB_FILE)) {
-      const fresh = normalizeDbData(defaultData);
-      fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2), 'utf-8');
-      return fresh;
+      return normalizeDbData(defaultData);
     }
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     return normalizeDbData(JSON.parse(raw));
   } catch (err) {
-    console.error('Error reading database file, resetting to default:', err);
+    console.error('[DB] Error reading local dev database file, starting clean:', err.message);
     return normalizeDbData(defaultData);
   }
 }
 
 function writeLocalFileDb(data) {
+  // Never mirror production PostgreSQL user hashes/PII to plaintext local disk
+  if (pgPool || IS_PROD) return;
   try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
     fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
   } catch (err) {
-    console.error('Error writing database file:', err);
+    console.error('[DB] Error writing local dev database file:', err.message);
   }
 }
 
 function loadEnvFilesIfNeeded() {
-  if (process.env.DATABASE_URL) return;
+  if (process.env.DATABASE_URL && process.env.JWT_SECRET) return;
   const candidateFiles = [
     path.join(__dirname, '.env.local'),
     path.join(__dirname, '.env'),
@@ -98,124 +154,185 @@ function loadEnvFilesIfNeeded() {
           process.env[key] = val;
         }
       }
-      if (process.env.DATABASE_URL) return;
     } catch {}
   }
 }
 
-async function initDatabase() {
-  loadEnvFilesIfNeeded();
-  const connStr = (process.env.DATABASE_URL || '').trim();
-  const localSeed = readLocalFileDb();
+async function initDatabase({ memoryOnly = false, connectionString = null } = {}) {
+  if (pgPool) {
+    try {
+      await pgPool.end();
+    } catch {}
+    pgPool = null;
+    pgStore = null;
+  }
 
-  if (!connStr) {
-    stateCache = localSeed;
-    storageMode = 'ephemeral-json';
+  if (memoryOnly) {
+    pgPool = null;
+    pgStore = null;
+    stateCache = normalizeDbData(defaultData);
+    storageMode = 'memory-test';
     storageReady = true;
-    console.log('[DB] Using local JSON storage (set DATABASE_URL for permanent PostgreSQL persistence).');
+    lastStorageError = null;
     return;
   }
 
-  try {
-    const isLocalHost =
-      connStr.includes('localhost') ||
-      connStr.includes('127.0.0.1') ||
-      connStr.includes('sslmode=disable');
+  loadEnvFilesIfNeeded();
+  const connStr = (connectionString || process.env.DATABASE_URL || '').trim();
 
+  if (!connStr) {
+    if (IS_PROD) {
+      throw new Error('FATAL: DATABASE_URL is required in production. Refusing to start with ephemeral storage.');
+    }
+    stateCache = readLocalFileDb();
+    storageMode = 'local-dev-json';
+    storageReady = true;
+    console.log('[DB] Local dev mode (JSON). Set DATABASE_URL for Neon PostgreSQL.');
+    return;
+  }
+
+  const isLocalHost = /^postgres(ql)?:\/\/[^/]*@(localhost|127\.0\.0\.1)(:|\/)/i.test(connStr);
+
+  // Strict TLS verification for remote PostgreSQL (Neon / Render) — SEC-12
+  const sslConfig = isLocalHost
+    ? false
+    : process.env.DATABASE_SSL_CA
+      ? { rejectUnauthorized: true, ca: process.env.DATABASE_SSL_CA }
+      : { rejectUnauthorized: true };
+
+  try {
     pgPool = new Pool({
       connectionString: connStr,
-      ssl: isLocalHost ? false : { rejectUnauthorized: false },
-      max: 5,
+      ssl: sslConfig,
+      max: 10,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 15000
+      connectionTimeoutMillis: 10000
     });
 
-    await pgPool.query(`
-      CREATE TABLE IF NOT EXISTS app_state (
-        id INTEGER PRIMARY KEY,
-        data JSONB NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
+    const helpers = {
+      normalizeContact,
+      getEffectiveDate,
+      getYesterdayDate,
+      normalizeIsoToDate,
+      diffCalendarDays,
+      isValidLocalDate,
+      getUserCoins,
+      calculateLessonRewards,
+      applyStreakExpiration,
+      applyDailyActivity,
+      SECTION_FINAL_LESSON_IDS,
+      KNOWN_LESSON_IDS,
+      STREAK_KEEP_COST,
+      DAILY_STUDY_GOAL_SECONDS,
+      DAILY_STUDY_GOAL_BONUS_XP,
+      DAILY_LESSON_MILESTONE_STEP,
+      DUEL_REWARDS,
+      RESPONSE_SUBMISSION_XP,
+      RESPONSE_SUBMISSION_COINS,
+      MAX_OTP_ATTEMPTS,
+      MAX_TRANSFER_ATTEMPTS
+    };
 
-    const existing = await pgPool.query('SELECT data, updated_at FROM app_state WHERE id = 1');
-    if (existing.rows.length > 0 && existing.rows[0].data) {
-      stateCache = normalizeDbData(existing.rows[0].data);
-      lastPersistedAt = existing.rows[0].updated_at ? new Date(existing.rows[0].updated_at).toISOString() : new Date().toISOString();
-      writeLocalFileDb(stateCache);
-      console.log(`[DB] Connected to PostgreSQL — loaded ${stateCache.users.length} account(s).`);
-    } else {
-      stateCache = localSeed;
-      await pgPool.query(
-        'INSERT INTO app_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()',
-        [JSON.stringify(stateCache)]
-      );
-      lastPersistedAt = new Date().toISOString();
-      console.log(`[DB] Connected to PostgreSQL — initialized with ${stateCache.users.length} seed account(s).`);
-    }
+    // R2-01: Apply normalized schema migrations & idempotent one-time app_state -> 13-table cutover
+    const cutoverInfo = await applyMigrationsAndCutover(
+      pgPool,
+      [MIGRATION_FILE, MIGRATION_FILE_2, MIGRATION_FILE_3],
+      helpers
+    );
 
+    pgStore = createPgStore(pgPool, helpers);
+    stateCache = null;
     storageMode = 'postgres';
     storageReady = true;
+    lastPersistedAt = new Date().toISOString();
     lastStorageError = null;
+
+    if (cutoverInfo.migrated) {
+      console.log(
+        `[DB] Migrated app_state -> normalized PostgreSQL tables (${cutoverInfo.userCount} account(s), zero data loss).`
+      );
+    } else {
+      console.log(
+        `[DB] Connected to normalized PostgreSQL with strict TLS — ${cutoverInfo.userCount} account(s).`
+      );
+    }
   } catch (err) {
-    console.error('[DB] PostgreSQL initialization failed, falling back to local JSON:', err.message);
+    console.error('[DB] PostgreSQL initialization failed:', err.message);
     lastStorageError = err.message;
+    if (pgPool) {
+      try {
+        await pgPool.end();
+      } catch {}
+    }
     pgPool = null;
-    stateCache = localSeed;
-    storageMode = 'ephemeral-json';
+    pgStore = null;
+    if (IS_PROD) {
+      throw err;
+    }
+    stateCache = readLocalFileDb();
+    storageMode = 'local-dev-json';
     storageReady = true;
   }
 }
 
+async function closeDatabase() {
+  if (pgPool) {
+    const p = pgPool;
+    pgPool = null;
+    pgStore = null;
+    storageReady = false;
+    await p.end();
+  }
+}
+
 function readDb() {
-  if (pgPool && stateCache) {
+  if (stateCache) {
     return stateCache;
   }
-  const loaded = readLocalFileDb();
-  stateCache = loaded;
-  return loaded;
+  stateCache = IS_PROD ? normalizeDbData(defaultData) : readLocalFileDb();
+  return stateCache;
 }
 
 function writeDb(data) {
   const normalized = normalizeDbData(data);
   stateCache = normalized;
-  writeLocalFileDb(normalized);
 
-  if (pgPool) {
-    const snapshot = JSON.stringify(normalized);
-    persistChain = persistChain
-      .then(async () => {
-        await pgPool.query(
-          'INSERT INTO app_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()',
-          [snapshot]
-        );
-        lastPersistedAt = new Date().toISOString();
-        lastStorageError = null;
-      })
-      .catch((err) => {
-        console.error('[DB] Error persisting to PostgreSQL:', err.message);
-        lastStorageError = err.message;
-      });
-  } else {
+  if (storageMode === 'memory-test') {
     lastPersistedAt = new Date().toISOString();
+    return;
+  }
+
+  // PostgreSQL mode writes directly through pgStore (never app_state)
+  if (pgPool) {
+    lastPersistedAt = new Date().toISOString();
+    return;
+  }
+
+  writeLocalFileDb(normalized);
+  lastPersistedAt = new Date().toISOString();
+}
+
+// R2-01: Never silently swallow PostgreSQL write failures
+async function flushDatabase() {
+  if (pgPool) {
+    lastPersistedAt = new Date().toISOString();
+    return;
+  }
+  const current = persistChain;
+  try {
+    await current;
+  } catch (err) {
+    persistChain = Promise.resolve();
+    throw err;
   }
 }
 
-async function flushDatabase() {
-  try {
-    await persistChain;
-  } catch {}
-}
-
 function getStorageInfo() {
-  const data = readDb();
   return {
     mode: storageMode,
     persistent: storageMode === 'postgres',
     ready: storageReady,
-    usersCount: Array.isArray(data.users) ? data.users.length : 0,
-    lastPersistedAt,
-    lastError: lastStorageError
+    lastPersistedAt
   };
 }
 
@@ -250,11 +367,31 @@ function formatStudyTime(totalSeconds = 0) {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
-function getEffectiveDate(localDate) {
-  if (typeof localDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(localDate.trim())) {
-    return localDate.trim();
+function diffCalendarDays(earlierDateStr, laterDateStr) {
+  if (!earlierDateStr || !laterDateStr) return null;
+  const eMatch = String(earlierDateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const lMatch = String(laterDateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!eMatch || !lMatch) return null;
+  const utc1 = Date.UTC(Number(eMatch[1]), Number(eMatch[2]) - 1, Number(eMatch[3]));
+  const utc2 = Date.UTC(Number(lMatch[1]), Number(lMatch[2]) - 1, Number(lMatch[3]));
+  return Math.round((utc2 - utc1) / (1000 * 60 * 60 * 24));
+}
+
+function isValidLocalDate(localDate) {
+  return typeof localDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(localDate.trim());
+}
+
+// SEC-21: Clamp client-supplied localDate to within +-1 calendar day of server UTC
+export function getEffectiveDate(localDate) {
+  const utcToday = new Date().toISOString().split('T')[0];
+  if (isValidLocalDate(localDate)) {
+    const candidate = localDate.trim();
+    const drift = diffCalendarDays(utcToday, candidate);
+    if (drift !== null && Math.abs(drift) <= 1) {
+      return candidate;
+    }
   }
-  return new Date().toISOString().split('T')[0];
+  return utcToday;
 }
 
 function getYesterdayDate(dateStr) {
@@ -293,7 +430,6 @@ function calculateLessonRewards({
 } = {}) {
   const sectionFinal = !!(isSectionFinal || isUnitCompletion);
 
-  // XP (accumulates forever to rank vs Friends — awarded whether passed or failed)
   let baseXp = 5;
   let baseLabel = isPassed ? 'Lesson Complete' : 'Lesson Effort & Practice';
   if (wasAlreadyCompleted && isPassed) {
@@ -304,14 +440,13 @@ function calculateLessonRewards({
     baseLabel = 'First Lesson Today';
   }
 
-  // More points the longer the user actively studies with app open & screen on (+1 XP / 20s, cap +45 XP)
-  const safeSec = typeof elapsedSeconds === 'number' && elapsedSeconds > 0 ? Math.round(elapsedSeconds) : 0;
+  const safeSec = Math.max(0, Math.min(3600, Math.round(Number(elapsedSeconds) || 0)));
   const studyTimeBonus = Math.min(45, Math.floor(safeSec / 20));
   const studyTimeLabel = studyTimeBonus > 0 ? `Study Time Bonus (${formatStudyTime(safeSec)})` : null;
 
   let accuracyBonus = 0;
   let accuracyLabel = null;
-  const safeAcc = typeof accuracy === 'number' ? accuracy : 0;
+  const safeAcc = Math.max(0, Math.min(100, Number(accuracy) || 0));
   if (safeAcc >= 100) {
     accuracyBonus = 10;
     accuracyLabel = 'Perfect 100% Accuracy';
@@ -338,7 +473,6 @@ function calculateLessonRewards({
 
   const totalXp = subtotal * multiplier + dailyStudyTimeBonus + threeLessonBonus;
 
-  // Coins (DOUBLED: 2 per lesson, 10 for first of day, 20 for final in section when passed, 30 if both)
   const earnedSectionFinalCoins = !!(sectionFinal && isPassed);
   const firstOfDayCoins = isFirstLessonOfDay ? 10 : 0;
   const sectionFinalCoins = earnedSectionFinalCoins ? 20 : 0;
@@ -381,26 +515,10 @@ function calculateLessonRewards({
   };
 }
 
-function diffCalendarDays(earlierDateStr, laterDateStr) {
-  if (!earlierDateStr || !laterDateStr) return null;
-  const eMatch = String(earlierDateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
-  const lMatch = String(laterDateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!eMatch || !lMatch) return null;
-  const utc1 = Date.UTC(Number(eMatch[1]), Number(eMatch[2]) - 1, Number(eMatch[3]));
-  const utc2 = Date.UTC(Number(lMatch[1]), Number(lMatch[2]) - 1, Number(lMatch[3]));
-  return Math.round((utc2 - utc1) / (1000 * 60 * 60 * 24));
-}
-
-function isValidLocalDate(localDate) {
-  return typeof localDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(localDate.trim());
-}
-
 function applyStreakExpiration(user, localDate) {
   if (!user) return false;
-  // Never expire a user's streak using UTC server time when the client did not pass
-  // their local calendar date — otherwise US users lose streaks every evening at 00:00 UTC!
   if (!isValidLocalDate(localDate)) return false;
-  const today = localDate.trim();
+  const today = getEffectiveDate(localDate);
   if (!user.last_active_date) return false;
   const diffDays = diffCalendarDays(user.last_active_date, today);
   if (diffDays !== null && diffDays > 1 && (user.streak || 0) > 0) {
@@ -412,7 +530,6 @@ function applyStreakExpiration(user, localDate) {
       user.streak_saved_date = today;
       return true;
     }
-    // Preserve expired streak so user can restore it for 100 coins
     user.lost_streak = user.streak;
     user.lost_streak_date = user.last_active_date;
     user.streak = 0;
@@ -424,6 +541,10 @@ function applyStreakExpiration(user, localDate) {
 function applyDailyActivity(user, localDate) {
   if (!user) return false;
   const today = getEffectiveDate(localDate);
+  // R2-23: Monotonic last_active_date prevents yesterday/today/tomorrow oscillation streak fabrication
+  if (user.last_active_date && today < user.last_active_date) {
+    return false;
+  }
   applyStreakExpiration(user, today);
   let changed = false;
   if (!user.last_active_date) {
@@ -459,11 +580,7 @@ function computeUserStats(data, user) {
   const userChallenges = data.challenges.filter(
     c =>
       c.status === 'completed' &&
-      (c.challenger_id === user.id ||
-        c.opponent_id === user.id ||
-        (user.username &&
-          ((c.challenger_username && c.challenger_username.toLowerCase() === user.username.toLowerCase()) ||
-            (c.opponent_username && c.opponent_username.toLowerCase() === user.username.toLowerCase()))))
+      (c.challenger_id === user.id || c.opponent_id === user.id)
   );
 
   const uniqueLessonsPassed = new Set(
@@ -505,7 +622,7 @@ function computeUserStats(data, user) {
     longest_streak,
     xp: user.xp || 0,
     coins,
-    gems: coins, // backwards-compatible alias
+    gems: coins,
     total_time_seconds,
     levels_passed,
     accuracy_sum: user.accuracy_sum || 0,
@@ -524,39 +641,231 @@ function computeUserStats(data, user) {
   };
 }
 
-export const db = {
+// SEC-17: Strip private/internal fields (id, coins, streak_freezes, contact) when showing another user's profile
+function computePublicUserStats(data, user) {
+  const full = computeUserStats(data, user);
+  if (!full) return null;
+  return {
+    username: full.username,
+    streak: full.streak,
+    longest_streak: full.longest_streak,
+    xp: full.xp,
+    total_time_seconds: full.total_time_seconds,
+    levels_passed: full.levels_passed,
+    avg_accuracy: full.avg_accuracy,
+    verses_practiced: full.verses_practiced,
+    verses_mastered: full.verses_mastered,
+    duel_wins: full.duel_wins
+  };
+}
+
+function isBlockedBetweenData(data, userIdA, userIdB) {
+  if (!userIdA || !userIdB) return false;
+  return data.user_blocks.some(
+    b =>
+      (b.blocker_id === userIdA && b.blocked_id === userIdB) ||
+      (b.blocker_id === userIdB && b.blocked_id === userIdA)
+  );
+}
+
+function getBlockedUserIdSet(data, userId) {
+  const blocked = new Set();
+  if (!userId) return blocked;
+  for (const b of data.user_blocks) {
+    if (b.blocker_id === userId) blocked.add(b.blocked_id);
+    if (b.blocked_id === userId) blocked.add(b.blocker_id);
+  }
+  return blocked;
+}
+
+function recordCompletedLessonInternal(data, userId, lessonId, score, localDate, options = {}) {
+  const today = getEffectiveDate(localDate);
+  const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
+  const isPassed = options.isPassed !== false;
+  const passedByAttempts = !!options.passedByAttempts;
+  const isReviewLesson = !!(options.isReviewLesson || lessonId === 'review-session');
+  const clientEventId = typeof options.clientEventId === 'string' && options.clientEventId.trim()
+    ? options.clientEventId.trim().slice(0, 80)
+    : null;
+
+  // Idempotency guard (SEC-10): prevent duplicate reward farming on offline replay
+  if (clientEventId) {
+    const existingEvent = data.completed_lessons.find(
+      c => c.user_id === userId && c.client_event_id === clientEventId
+    );
+    if (existingEvent) {
+      const user = data.users.find(u => u.id === userId);
+      return {
+        duplicate: true,
+        entry: existingEvent,
+        user: user ? computeUserStats(data, user) : null,
+        reward: { totalXp: 0, totalCoins: 0, baseLabel: 'Already Recorded' },
+        xpBefore: user ? user.xp || 0 : 0,
+        xpAfter: user ? user.xp || 0 : 0,
+        coinsBefore: user ? getUserCoins(user) : 0,
+        coinsAfter: user ? getUserCoins(user) : 0
+      };
+    }
+  }
+
+  // Strictly server-authoritative bonus calculations (R2-12, R2-23)
+  const userCompleted = data.completed_lessons.filter(c => c.user_id === userId);
+  const wasAlreadyCompleted = isReviewLesson
+    ? false
+    : userCompleted.some(c => c.lesson_id === lessonId && c.passed !== false);
+
+  const completedTodayCount = userCompleted.filter(
+    c => (c.local_date || normalizeIsoToDate(c.completed_at)) === today
+  ).length;
+  const nowMs = Date.now();
+  const COOLDOWN_18H_MS = 18 * 60 * 60 * 1000;
+  const user = data.users.find(u => u.id === userId);
+
+  const lastDailyBonusMs = user?.last_daily_bonus_utc ? Date.parse(user.last_daily_bonus_utc) : 0;
+  const isFirstLessonOfDay =
+    completedTodayCount === 0 && (!lastDailyBonusMs || nowMs - lastDailyBonusMs >= COOLDOWN_18H_MS);
+
+  // Derive section final strictly from server curriculum (never trust client flag blindly)
+  const isSectionFinal =
+    SECTION_FINAL_LESSON_IDS.has(lessonId) ||
+    (!KNOWN_LESSON_IDS.has(lessonId) && /custom/i.test(String(lessonId)) && !!(options.isSectionFinal || options.isUnitCompletion));
+
+  const elapsedSec = Math.max(0, Math.min(1200, Math.round(Number(options.elapsedSeconds) || 0)));
+
+  let hitDailyTenMinBonus = false;
+  if (user) {
+    if (!user.daily_study_time || typeof user.daily_study_time !== 'object') {
+      user.daily_study_time = {};
+    }
+    const prevDay = user.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
+    const nextSeconds = Math.min(86400, (prevDay.seconds || 0) + elapsedSec);
+    const lastStudyBonusMs = user.last_study_bonus_utc ? Date.parse(user.last_study_bonus_utc) : 0;
+    const studyCooldownOk = !lastStudyBonusMs || nowMs - lastStudyBonusMs >= COOLDOWN_18H_MS;
+    hitDailyTenMinBonus =
+      studyCooldownOk && !prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS;
+    if (hitDailyTenMinBonus) {
+      user.last_study_bonus_utc = new Date(nowMs).toISOString();
+    }
+    if (isFirstLessonOfDay) {
+      user.last_daily_bonus_utc = new Date(nowMs).toISOString();
+    }
+    user.daily_study_time[today] = {
+      seconds: nextSeconds,
+      tenMinBonusClaimed: !!(prevDay.tenMinBonusClaimed || hitDailyTenMinBonus)
+    };
+  }
+
+  const lessonsTodayCount = completedTodayCount + 1;
+  const hitThreeLessonBonus =
+    lessonsTodayCount > 0 && lessonsTodayCount <= 12 && lessonsTodayCount % DAILY_LESSON_MILESTONE_STEP === 0;
+
+  const reward = calculateLessonRewards({
+    isFirstLessonOfDay,
+    wasAlreadyCompleted,
+    elapsedSeconds: elapsedSec,
+    accuracy: safeScore,
+    isUnitCompletion: isSectionFinal,
+    isSectionFinal,
+    isPassed,
+    hitDailyTenMinBonus,
+    hitThreeLessonBonus,
+    lessonsTodayCount
+  });
+
+  const entry = {
+    id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id || 0)) + 1 : 1,
+    user_id: userId,
+    lesson_id: String(lessonId).slice(0, 120),
+    client_event_id: clientEventId,
+    score: safeScore,
+    passed: isPassed,
+    passed_by_attempts: passedByAttempts,
+    elapsed_seconds: elapsedSec,
+    xp_earned: reward.totalXp,
+    coins_earned: reward.totalCoins,
+    local_date: today,
+    completed_at: new Date().toISOString()
+  };
+  data.completed_lessons.push(entry);
+
+  const xpBefore = user ? (user.xp || 0) : 0;
+  const coinsBefore = user ? getUserCoins(user) : 0;
+
+  if (user) {
+    applyDailyActivity(user, today);
+    user.xp = xpBefore + reward.totalXp;
+    user.coins = coinsBefore + reward.totalCoins;
+    user.gems = user.coins;
+    user.coins_updated_at = Date.now();
+    user.gems_updated_at = user.coins_updated_at;
+    user.total_time_seconds = (user.total_time_seconds || 0) + elapsedSec;
+    user.accuracy_sum = (user.accuracy_sum || 0) + safeScore;
+    user.accuracy_count = (user.accuracy_count || 0) + 1;
+    const uniqueIds = new Set(
+      data.completed_lessons
+        .filter(c => c.user_id === userId && c.passed !== false && c.lesson_id !== 'review-session')
+        .map(c => c.lesson_id)
+    );
+    user.levels_passed = Math.max(user.levels_passed || 0, uniqueIds.size);
+  }
+
+  return {
+    duplicate: false,
+    entry,
+    user: user ? computeUserStats(data, user) : null,
+    reward,
+    xpBefore,
+    xpAfter: user ? user.xp : xpBefore + reward.totalXp,
+    coinsBefore,
+    coinsAfter: user ? user.coins : coinsBefore + reward.totalCoins
+  };
+}
+
+const memoryDb = {
   init: initDatabase,
+  close: closeDatabase,
   flush: flushDatabase,
   getStorageInfo,
-  get: readDb,
-  save: writeDb,
+  getEffectiveDate,
   computeUserStats(user) {
     const data = readDb();
     return computeUserStats(data, user);
   },
+  computePublicUserStats(user) {
+    const data = readDb();
+    return computePublicUserStats(data, user);
+  },
 
-  // User queries
   findUserByUsername(username) {
     const data = readDb();
-    return data.users.find(u => u.username.toLowerCase() === username.toLowerCase());
+    const q = (username || '').trim().toLowerCase();
+    if (!q) return undefined;
+    return data.users.find(u => u.username && u.username.toLowerCase() === q);
   },
 
   findUserById(id) {
     const data = readDb();
-    return data.users.find(u => u.id === id);
+    const numId = Number(id);
+    if (!Number.isFinite(numId)) return undefined;
+    return data.users.find(u => u.id === numId);
   },
 
   findUserByContact(contact) {
     const data = readDb();
-    const q = (contact || '').trim().toLowerCase();
-    if (!q) return undefined;
-    return data.users.find(u => u.contact && u.contact.toLowerCase() === q);
+    const norm = normalizeContact(contact);
+    if (!norm) return undefined;
+    return data.users.find(
+      u => (u.contact_normalized || normalizeContact(u.contact)) === norm
+    );
   },
 
   createUser(user) {
     const data = readDb();
+    const contact_normalized = normalizeContact(user.contact);
     const newUser = {
       id: data.users.length > 0 ? Math.max(...data.users.map(u => u.id)) + 1 : 1,
+      token_version: 1,
+      contact_normalized,
       streak: 0,
       longest_streak: 0,
       last_active_date: null,
@@ -579,48 +888,145 @@ export const db = {
     return newUser;
   },
 
-  rehydrateUserFromJwt({ username, contact = '', password_hash = '' }) {
-    const cleanName = (username || '').trim();
-    if (!cleanName) return null;
+  bumpTokenVersion(userId) {
     const data = readDb();
-    const existing = data.users.find(u => u.username && u.username.toLowerCase() === cleanName.toLowerCase());
-    if (existing) {
-      let updated = false;
-      if (!existing.password_hash && password_hash) {
-        existing.password_hash = password_hash;
-        updated = true;
-      }
-      if (!existing.contact && contact && contact.trim()) {
-        existing.contact = contact.trim();
-        updated = true;
-      }
-      if (updated) writeDb(data);
-      return existing;
-    }
-    const newUser = {
-      id: data.users.length > 0 ? Math.max(...data.users.map(u => u.id)) + 1 : 1,
-      username: cleanName,
-      contact: (contact || '').trim(),
-      password_hash: password_hash || '',
-      streak: 0,
-      longest_streak: 0,
-      last_active_date: null,
-      streak_freezes: 0,
-      lost_streak: 0,
-      lost_streak_date: null,
-      coins: 100,
-      gems: 100,
-      xp: 0,
-      total_time_seconds: 0,
-      levels_passed: 0,
-      accuracy_sum: 0,
-      accuracy_count: 0,
-      duel_wins: 0,
-      created_at: new Date().toISOString()
-    };
-    data.users.push(newUser);
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return null;
+    user.token_version = (Number(user.token_version) || 1) + 1;
     writeDb(data);
-    return newUser;
+    return user;
+  },
+
+  // Rotating Refresh Tokens with Family Reuse Detection (SEC-01)
+  storeRefreshToken({ userId, familyId, rawToken, expiresAtIso }) {
+    const data = readDb();
+    const now = Date.now();
+    data.refresh_tokens = data.refresh_tokens.filter(
+      t => t && new Date(t.expires_at).getTime() > now
+    );
+    const entry = {
+      id: data.refresh_tokens.length > 0 ? Math.max(...data.refresh_tokens.map(t => t.id || 0)) + 1 : 1,
+      user_id: userId,
+      family_id: familyId,
+      token_hash: hashOpaqueToken(rawToken),
+      expires_at: expiresAtIso,
+      revoked_at: null,
+      created_at: new Date(now).toISOString()
+    };
+    data.refresh_tokens.push(entry);
+    writeDb(data);
+    return entry;
+  },
+
+  consumeAndRotateRefreshToken({ rawToken, nextRawToken, nextExpiresAtIso }) {
+    const data = readDb();
+    const incomingHash = hashOpaqueToken(rawToken);
+    const match = data.refresh_tokens.find(t => timingSafeHexEqual(t.token_hash, incomingHash));
+    if (!match) return { error: 'INVALID_REFRESH' };
+
+    const now = Date.now();
+    // Reuse detection: if a previously rotated/revoked token is replayed, revoke the entire family!
+    if (match.revoked_at) {
+      for (const t of data.refresh_tokens) {
+        if (t.family_id === match.family_id) {
+          t.revoked_at = t.revoked_at || new Date(now).toISOString();
+        }
+      }
+      const user = data.users.find(u => u.id === match.user_id);
+      if (user) {
+        user.token_version = (Number(user.token_version) || 1) + 1;
+      }
+      writeDb(data);
+      return { error: 'TOKEN_REUSE_DETECTED' };
+    }
+
+    if (new Date(match.expires_at).getTime() <= now) {
+      match.revoked_at = new Date(now).toISOString();
+      writeDb(data);
+      return { error: 'EXPIRED_REFRESH' };
+    }
+
+    const user = data.users.find(u => u.id === match.user_id);
+    if (!user) return { error: 'USER_NOT_FOUND' };
+
+    match.revoked_at = new Date(now).toISOString();
+    data.refresh_tokens.push({
+      id: data.refresh_tokens.length > 0 ? Math.max(...data.refresh_tokens.map(t => t.id || 0)) + 1 : 1,
+      user_id: user.id,
+      family_id: match.family_id,
+      token_hash: hashOpaqueToken(nextRawToken),
+      expires_at: nextExpiresAtIso,
+      revoked_at: null,
+      created_at: new Date(now).toISOString()
+    });
+    writeDb(data);
+    return { user, familyId: match.family_id };
+  },
+
+  revokeAllRefreshTokensForUser(userId) {
+    const data = readDb();
+    const nowIso = new Date().toISOString();
+    for (const t of data.refresh_tokens) {
+      if (t.user_id === userId && !t.revoked_at) {
+        t.revoked_at = nowIso;
+      }
+    }
+    writeDb(data);
+  },
+
+  // R2-11: Revoke refresh token family & bump token_version when logging out after access token expiry
+  revokeRefreshTokenByRaw(rawToken) {
+    if (!rawToken) return false;
+    const data = readDb();
+    const incomingHash = hashOpaqueToken(rawToken);
+    const match = data.refresh_tokens.find(t => timingSafeHexEqual(t.token_hash, incomingHash));
+    if (!match) return false;
+    const nowIso = new Date().toISOString();
+    for (const t of data.refresh_tokens) {
+      if (t.family_id === match.family_id || t.user_id === match.user_id) {
+        t.revoked_at = t.revoked_at || nowIso;
+      }
+    }
+    const user = data.users.find(u => u.id === match.user_id);
+    if (user) {
+      user.token_version = (Number(user.token_version) || 1) + 1;
+    }
+    writeDb(data);
+    return true;
+  },
+
+  // SEC-05: Full transactional account & data erasure (Apple 5.1.1(v) & Google Play)
+  deleteUserAccount(userId) {
+    const data = readDb();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) return false;
+    const unameLower = (user.username || '').toLowerCase();
+    const contactLower = (user.contact || '').toLowerCase();
+
+    data.users = data.users.filter(u => u.id !== userId);
+    data.user_progress = data.user_progress.filter(p => p.user_id !== userId);
+    data.completed_lessons = data.completed_lessons.filter(c => c.user_id !== userId);
+    data.friends = data.friends.filter(f => f.user_id !== userId && f.friend_id !== userId);
+    data.challenges = data.challenges.filter(
+      c =>
+        c.challenger_id !== userId &&
+        c.opponent_id !== userId &&
+        (c.challenger_username || '').toLowerCase() !== unameLower &&
+        (c.opponent_username || '').toLowerCase() !== unameLower
+    );
+    data.submitted_responses = data.submitted_responses.filter(r => r.user_id !== userId);
+    // R2-08: Only purge tokens belonging to this user_id (never another user's contact)
+    data.reset_tokens = data.reset_tokens.filter(t => t.user_id !== userId);
+    data.device_transfers = data.device_transfers.filter(t => t.user_id !== userId);
+    data.custom_courses = data.custom_courses.filter(c => c.user_id !== userId);
+    data.refresh_tokens = data.refresh_tokens.filter(t => t.user_id !== userId);
+    data.user_blocks = data.user_blocks.filter(
+      b => b.blocker_id !== userId && b.blocked_id !== userId
+    );
+    data.abuse_reports = data.abuse_reports.filter(r => r.reporter_id !== userId);
+
+    writeDb(data);
+    return true;
   },
 
   syncUserStreak(userId, localDate) {
@@ -712,192 +1118,75 @@ export const db = {
     return null;
   },
 
-  // Merge higher client-side stats, completed lessons, and verse progress into the cloud DB
-  // so other accounts on other devices always see up-to-date stats, streaks, XP, and progress.
+  // SEC-10: Strictly server-authoritative sync!
+  // Never overwrites xp, coins, streak, duel_wins, or levels_passed from untrusted client fields.
+  // Processes bounded idempotent pendingCompletions, bounded verseProgress, customCourses, and friends.
   syncClientStats(userId, payload = {}) {
     const data = readDb();
     const user = data.users.find(u => u.id === userId);
     if (!user) return null;
 
-    const stats = payload.stats || {};
     const localDate = getEffectiveDate(payload.localDate);
     let changed = false;
 
-    const numMax = (field, incoming) => {
-      if (typeof incoming === 'number' && Number.isFinite(incoming) && incoming > (user[field] || 0)) {
-        user[field] = incoming;
-        changed = true;
-      }
-    };
-
-    numMax('xp', stats.xp);
-    numMax('longest_streak', Math.max(stats.longest_streak || 0, stats.streak || 0));
-    numMax('total_time_seconds', stats.total_time_seconds);
-    numMax('levels_passed', stats.levels_passed);
-    numMax('duel_wins', stats.duel_wins);
-
-    if (typeof stats.accuracy_count === 'number' && stats.accuracy_count > (user.accuracy_count || 0)) {
-      user.accuracy_count = stats.accuracy_count;
-      user.accuracy_sum = typeof stats.accuracy_sum === 'number'
-        ? Math.max(user.accuracy_sum || 0, stats.accuracy_sum)
-        : (user.accuracy_sum || 0);
-      changed = true;
-    }
-
-    // Preserve active streak if client's streak is valid for today/yesterday and higher or newer
-    if (typeof stats.streak === 'number' && stats.streak > 0) {
-      const clientLast = normalizeIsoToDate(stats.last_active_date) || localDate;
-      const clientGap = diffCalendarDays(clientLast, localDate);
-      const serverLast = normalizeIsoToDate(user.last_active_date);
-      const serverGap = diffCalendarDays(serverLast, localDate);
-      const clientValid = clientGap !== null && clientGap <= 1;
-      const serverValid = serverGap !== null && serverGap <= 1;
-
-      if (clientValid && (!serverValid || stats.streak > (user.streak || 0) || (clientLast > (serverLast || '')))) {
-        user.streak = Math.max(user.streak || 0, stats.streak);
-        user.last_active_date = clientLast;
-        user.longest_streak = Math.max(user.longest_streak || 0, user.streak);
-        if (user.streak > 0 && (user.lost_streak || 0) > 0) {
-          user.lost_streak = 0;
-          user.lost_streak_date = null;
-        }
-        changed = true;
-      }
-    }
-
-    // Respect genuinely newer coin / streak freeze timestamp without inflating timestamp with Date.now()
-    // (Inflating with Date.now() would let a stale device overwrite a newer device's coins!)
-    const incomingCoins = typeof stats.coins === 'number' ? stats.coins : stats.gems;
-    const incomingTs = Number(stats.coins_updated_at || stats.gems_updated_at || 0);
-    const serverTs = Number(user.coins_updated_at || user.gems_updated_at || 0);
-    if (typeof incomingCoins === 'number' && Number.isFinite(incomingCoins)) {
-      const incomingIsNewer = incomingTs > 0 && incomingTs > serverTs;
-      const serverUnstampedHigher = serverTs === 0 && incomingCoins > getUserCoins(user);
-      if (incomingIsNewer || serverUnstampedHigher) {
-        user.coins = incomingCoins;
-        user.gems = incomingCoins;
-        if (incomingTs > 0) {
-          user.coins_updated_at = incomingTs;
-          user.gems_updated_at = incomingTs;
-        }
-        if (typeof stats.streak_freezes === 'number') {
-          user.streak_freezes = incomingIsNewer
-            ? Math.max(0, stats.streak_freezes)
-            : Math.max(user.streak_freezes || 0, stats.streak_freezes);
-        }
-        changed = true;
-      }
-    }
-    if (
-      typeof stats.streak_freezes === 'number' &&
-      stats.streak_freezes > (user.streak_freezes || 0) &&
-      incomingTs >= serverTs
-    ) {
-      user.streak_freezes = stats.streak_freezes;
-      changed = true;
-    }
-
-    // Merge daily study time map (taking max seconds & claimed flag per date)
-    if (payload.dailyStudyTime && typeof payload.dailyStudyTime === 'object') {
-      if (!user.daily_study_time || typeof user.daily_study_time !== 'object') {
-        user.daily_study_time = {};
-      }
-      for (const [dateKey, rec] of Object.entries(payload.dailyStudyTime)) {
-        if (!isValidLocalDate(dateKey) || !rec || typeof rec !== 'object') continue;
-        const prev = user.daily_study_time[dateKey] || { seconds: 0, tenMinBonusClaimed: false };
-        const nextSec = Math.max(prev.seconds || 0, Math.round(Number(rec.seconds) || 0));
-        const nextClaimed = !!(prev.tenMinBonusClaimed || rec.tenMinBonusClaimed);
-        if (nextSec !== prev.seconds || nextClaimed !== prev.tenMinBonusClaimed) {
-          user.daily_study_time[dateKey] = { seconds: nextSec, tenMinBonusClaimed: nextClaimed };
-          changed = true;
-        }
-      }
-    }
-
-    // Merge completed lessons missing from server
-    if (Array.isArray(payload.completedLessons) && payload.completedLessons.length > 0) {
-      let nextLessonRowId = data.completed_lessons.length > 0
-        ? Math.max(...data.completed_lessons.map(c => c.id || 0)) + 1
-        : 1;
-      for (const item of payload.completedLessons) {
-        if (!item || !item.lesson_id) continue;
-        const existing = data.completed_lessons.find(
-          c => c.user_id === userId && c.lesson_id === item.lesson_id
+    // 1. Apply bounded offline pendingCompletions through server-authoritative reward engine
+    if (Array.isArray(payload.pendingCompletions) && payload.pendingCompletions.length > 0) {
+      const capped = payload.pendingCompletions.slice(0, 50);
+      for (const item of capped) {
+        if (!item || !item.lessonId) continue;
+        const res = recordCompletedLessonInternal(
+          data,
+          userId,
+          item.lessonId,
+          item.score,
+          item.localDate || localDate,
+          {
+            elapsedSeconds: item.elapsedSeconds,
+            isUnitCompletion: !!item.isUnitCompletion,
+            isSectionFinal: !!(item.isSectionFinal || item.isUnitCompletion),
+            isPassed: item.isPassed !== false,
+            passedByAttempts: !!item.passedByAttempts,
+            isReviewLesson: !!item.isReviewLesson,
+            clientEventId: item.clientEventId
+          }
         );
-        if (!existing) {
-          data.completed_lessons.push({
-            id: nextLessonRowId++,
-            user_id: userId,
-            lesson_id: item.lesson_id,
-            score: typeof item.score === 'number' ? item.score : 100,
-            passed: item.passed !== false,
-            passed_by_attempts: !!(item.passed_by_attempts || item.passedByAttempts),
-            elapsed_seconds: typeof item.elapsed_seconds === 'number' ? item.elapsed_seconds : 0,
-            local_date: normalizeIsoToDate(item.completed_at) || localDate,
-            completed_at: item.completed_at || new Date().toISOString()
-          });
-          changed = true;
-        } else {
-          if (item.passed !== false && existing.passed === false) {
-            existing.passed = true;
-            changed = true;
-          }
-          if ((item.passed_by_attempts || item.passedByAttempts) && !existing.passed_by_attempts) {
-            existing.passed_by_attempts = true;
-            existing.passed = true;
-            changed = true;
-          }
-          if (typeof item.score === 'number' && item.score > (existing.score || 0)) {
-            existing.score = item.score;
-            changed = true;
-          }
-        }
-      }
-      const uniqueIds = new Set(
-        data.completed_lessons
-          .filter(c => c.user_id === userId && c.passed !== false && c.lesson_id !== 'review-session')
-          .map(c => c.lesson_id)
-      );
-      if (uniqueIds.size > (user.levels_passed || 0)) {
-        user.levels_passed = uniqueIds.size;
-        changed = true;
+        if (!res.duplicate) changed = true;
       }
     }
 
-    // Merge verse progress missing from server
+    // 2. Merge bounded verse progress (capped at 500 entries)
     if (Array.isArray(payload.verseProgress) && payload.verseProgress.length > 0) {
       let nextProgId = data.user_progress.length > 0
         ? Math.max(...data.user_progress.map(p => p.id || 0)) + 1
         : 1;
-      for (const vp of payload.verseProgress) {
-        if (!vp || !vp.verse_id) continue;
+      for (const vp of payload.verseProgress.slice(0, 500)) {
+        if (!vp || typeof vp.verse_id !== 'string' || !vp.verse_id.trim()) continue;
+        const vid = vp.verse_id.trim().slice(0, 80);
+        const tc = Math.max(0, Math.min(1000, Math.round(Number(vp.times_correct) || 0)));
+        const ti = Math.max(0, Math.min(1000, Math.round(Number(vp.times_incorrect) || 0)));
         const existing = data.user_progress.find(
-          p => p.user_id === userId && p.verse_id === vp.verse_id
+          p => p.user_id === userId && p.verse_id === vid
         );
         if (!existing) {
           data.user_progress.push({
             id: nextProgId++,
             user_id: userId,
-            verse_id: vp.verse_id,
+            verse_id: vid,
             first_learned_date: localDate,
             last_reviewed_date: localDate,
-            times_correct: vp.times_correct || 1,
-            times_incorrect: vp.times_incorrect || 0,
+            times_correct: Math.max(1, tc),
+            times_incorrect: ti,
             needs_review: vp.needs_review ? 1 : 0,
-            days_learned: vp.days_learned || 1
+            days_learned: 1
           });
           changed = true;
         } else {
-          if ((vp.times_correct || 0) > (existing.times_correct || 0)) {
-            existing.times_correct = vp.times_correct;
+          if (tc > (existing.times_correct || 0)) {
+            existing.times_correct = tc;
             changed = true;
           }
-          if ((vp.times_incorrect || 0) > (existing.times_incorrect || 0)) {
-            existing.times_incorrect = vp.times_incorrect;
-            changed = true;
-          }
-          if ((vp.days_learned || 0) > (existing.days_learned || 0)) {
-            existing.days_learned = vp.days_learned;
+          if (ti > (existing.times_incorrect || 0)) {
+            existing.times_incorrect = ti;
             changed = true;
           }
           if (vp.needs_review === false && existing.needs_review === 1 && (existing.times_correct || 0) >= 3) {
@@ -908,13 +1197,14 @@ export const db = {
       }
     }
 
-    // Restore friendships if friend usernames are provided and exist on server
+    // 3. Restore friendships (excluding blocked users, capped at 50)
     if (Array.isArray(payload.friendUsernames) && payload.friendUsernames.length > 0) {
       let nextFriendId = data.friends.length > 0 ? Math.max(...data.friends.map(f => f.id || 0)) + 1 : 1;
-      for (const fname of payload.friendUsernames) {
+      for (const fname of payload.friendUsernames.slice(0, 50)) {
         if (!fname || typeof fname !== 'string') continue;
         const target = data.users.find(u => u.username && u.username.toLowerCase() === fname.trim().toLowerCase());
         if (!target || target.id === userId) continue;
+        if (isBlockedBetweenData(data, userId, target.id)) continue;
         const exists = data.friends.some(
           f => (f.user_id === userId && f.friend_id === target.id) || (f.user_id === target.id && f.friend_id === userId)
         );
@@ -930,24 +1220,27 @@ export const db = {
       }
     }
 
-    // Merge user's custom courses (by course id + latest updatedAt/deletedAt timestamp)
+    // 4. Merge bounded custom courses (max 20 per user, max 50 verses per course)
     if (Array.isArray(payload.customCourses) && payload.customCourses.length > 0) {
       if (!Array.isArray(data.custom_courses)) data.custom_courses = [];
-      for (const incoming of payload.customCourses) {
+      const userExistingCourses = data.custom_courses.filter(c => c.user_id === userId && !c.deletedAt);
+      for (const incoming of payload.customCourses.slice(0, 20)) {
         if (!incoming || !incoming.id || typeof incoming.id !== 'string') continue;
+        const cid = incoming.id.trim().slice(0, 80);
         const existingIdx = data.custom_courses.findIndex(
-          c => c.user_id === userId && c.id === incoming.id
+          c => c.user_id === userId && c.id === cid
         );
+        if (existingIdx < 0 && userExistingCourses.length >= 20) continue;
         const incomingTs = Date.parse(incoming.deletedAt || incoming.updatedAt || incoming.createdAt || '') || 0;
         const normalizedCourse = {
-          id: incoming.id,
+          id: cid,
           user_id: userId,
-          title: String(incoming.title || 'Custom Course').slice(0, 120),
-          selectedVerses: Array.isArray(incoming.selectedVerses) ? incoming.selectedVerses : [],
+          title: String(incoming.title || 'Custom Course').trim().slice(0, 120),
+          selectedVerses: Array.isArray(incoming.selectedVerses) ? incoming.selectedVerses.slice(0, 50) : [],
           includeLearned: !!incoming.includeLearned,
-          learnedVerses: Array.isArray(incoming.learnedVerses) ? incoming.learnedVerses : [],
+          learnedVerses: Array.isArray(incoming.learnedVerses) ? incoming.learnedVerses.slice(0, 50) : [],
           includeHard: !!incoming.includeHard,
-          hardVerses: Array.isArray(incoming.hardVerses) ? incoming.hardVerses : [],
+          hardVerses: Array.isArray(incoming.hardVerses) ? incoming.hardVerses.slice(0, 50) : [],
           createdAt: incoming.createdAt || new Date().toISOString(),
           updatedAt: incoming.updatedAt || new Date().toISOString(),
           deletedAt: incoming.deletedAt || null
@@ -979,15 +1272,24 @@ export const db = {
     return data.custom_courses.filter(c => c.user_id === userId);
   },
 
+  // SEC-17: Min 3 chars, capped at 15 results, excludes blocked users, strips private fields
   searchUsers(query, excludeUserId) {
     const data = readDb();
-    const q = query.toLowerCase();
+    const q = String(query || '').trim().toLowerCase();
+    if (q.length < 3) return [];
+    const blocked = getBlockedUserIdSet(data, excludeUserId);
     return data.users
-      .filter(u => u.id !== excludeUserId && u.username.toLowerCase().includes(q))
-      .map(u => computeUserStats(data, u));
+      .filter(
+        u =>
+          u.id !== excludeUserId &&
+          !blocked.has(u.id) &&
+          u.username &&
+          u.username.toLowerCase().includes(q)
+      )
+      .slice(0, 15)
+      .map(u => computePublicUserStats(data, u));
   },
 
-  // User Progress
   getUserProgress(userId) {
     const data = readDb();
     return data.user_progress.filter(p => p.user_id === userId);
@@ -996,13 +1298,14 @@ export const db = {
   recordVerseResult(userId, verseId, isCorrect, localDate) {
     const data = readDb();
     const today = getEffectiveDate(localDate);
-    let record = data.user_progress.find(p => p.user_id === userId && p.verse_id === verseId);
+    const vid = String(verseId || '').trim().slice(0, 80);
+    let record = data.user_progress.find(p => p.user_id === userId && p.verse_id === vid);
 
     if (!record) {
       record = {
         id: data.user_progress.length > 0 ? Math.max(...data.user_progress.map(p => p.id)) + 1 : 1,
         user_id: userId,
-        verse_id: verseId,
+        verse_id: vid,
         first_learned_date: today,
         last_reviewed_date: today,
         times_correct: isCorrect ? 1 : 0,
@@ -1022,7 +1325,6 @@ export const db = {
         record.times_incorrect += 1;
         record.needs_review = 1;
       }
-
       const diffDays = Math.max(1, (diffCalendarDays(record.first_learned_date, today) || 0) + 1);
       record.days_learned = diffDays;
     }
@@ -1031,140 +1333,33 @@ export const db = {
     return record;
   },
 
-  // Completed Lessons
   recordCompletedLesson(userId, lessonId, score, localDate, options = {}) {
     const data = readDb();
-    const today = getEffectiveDate(localDate);
-    const isPassed = options.isPassed !== false;
-    const passedByAttempts = !!options.passedByAttempts;
-    const isReviewLesson = !!(options.isReviewLesson || lessonId === 'review-session');
-
-    const userCompleted = data.completed_lessons.filter(c => c.user_id === userId);
-    const wasAlreadyCompleted = isReviewLesson
-      ? false
-      : typeof options.wasAlreadyCompleted === 'boolean'
-        ? options.wasAlreadyCompleted
-        : userCompleted.some(c => c.lesson_id === lessonId && c.passed !== false);
-
-    const completedTodayCount = userCompleted.filter(
-      c => (c.local_date || normalizeIsoToDate(c.completed_at)) === today
-    ).length;
-    const isFirstLessonOfDay =
-      typeof options.isFirstLessonOfDay === 'boolean'
-        ? options.isFirstLessonOfDay
-        : completedTodayCount === 0;
-    const isSectionFinal = !!(options.isSectionFinal || options.isUnitCompletion);
-
-    const elapsedSec =
-      typeof options.elapsedSeconds === 'number' && options.elapsedSeconds > 0
-        ? Math.round(options.elapsedSeconds)
-        : 0;
-
-    const user = data.users.find(u => u.id === userId);
-    let hitDailyTenMinBonus = typeof options.hitDailyTenMinBonus === 'boolean' ? options.hitDailyTenMinBonus : false;
-    if (user) {
-      if (!user.daily_study_time || typeof user.daily_study_time !== 'object') {
-        user.daily_study_time = {};
-      }
-      const prevDay = user.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
-      const nextSeconds = (prevDay.seconds || 0) + elapsedSec;
-      if (typeof options.hitDailyTenMinBonus !== 'boolean') {
-        hitDailyTenMinBonus = !prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS;
-      }
-      user.daily_study_time[today] = {
-        seconds: nextSeconds,
-        tenMinBonusClaimed: !!(prevDay.tenMinBonusClaimed || hitDailyTenMinBonus)
-      };
+    const result = recordCompletedLessonInternal(data, userId, lessonId, score, localDate, options);
+    if (!result.duplicate) {
+      writeDb(data);
     }
-
-    const lessonsTodayCount =
-      typeof options.lessonsTodayCount === 'number' && options.lessonsTodayCount > 0
-        ? options.lessonsTodayCount
-        : completedTodayCount + 1;
-    const hitThreeLessonBonus =
-      typeof options.hitThreeLessonBonus === 'boolean'
-        ? options.hitThreeLessonBonus
-        : (lessonsTodayCount > 0 && lessonsTodayCount % DAILY_LESSON_MILESTONE_STEP === 0);
-
-    const reward = calculateLessonRewards({
-      isFirstLessonOfDay,
-      wasAlreadyCompleted,
-      elapsedSeconds: elapsedSec,
-      accuracy: score,
-      isUnitCompletion: sectionFinalFlag(options),
-      isSectionFinal,
-      isPassed,
-      hitDailyTenMinBonus,
-      hitThreeLessonBonus,
-      lessonsTodayCount
-    });
-
-    const entry = {
-      id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
-      user_id: userId,
-      lesson_id: lessonId,
-      score,
-      passed: isPassed,
-      passed_by_attempts: passedByAttempts,
-      elapsed_seconds: elapsedSec,
-      xp_earned: reward.totalXp,
-      coins_earned: reward.totalCoins,
-      local_date: today,
-      completed_at: new Date().toISOString()
-    };
-    data.completed_lessons.push(entry);
-
-    const xpBefore = user ? (user.xp || 0) : 0;
-    const coinsBefore = user ? getUserCoins(user) : 0;
-
-    if (user) {
-      applyDailyActivity(user, localDate);
-      user.xp = xpBefore + reward.totalXp;
-      user.coins = coinsBefore + reward.totalCoins;
-      user.gems = user.coins;
-      user.coins_updated_at = Date.now();
-      user.gems_updated_at = user.coins_updated_at;
-      user.total_time_seconds = (user.total_time_seconds || 0) + elapsedSec;
-      user.accuracy_sum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
-      user.accuracy_count = (user.accuracy_count || 0) + 1;
-      const uniqueIds = new Set(
-        data.completed_lessons
-          .filter(c => c.user_id === userId && c.passed !== false && c.lesson_id !== 'review-session')
-          .map(c => c.lesson_id)
-      );
-      user.levels_passed = Math.max(user.levels_passed || 0, uniqueIds.size);
-    }
-
-    writeDb(data);
-    const userStats = user ? computeUserStats(data, user) : null;
-    return {
-      entry,
-      user: userStats || user,
-      reward,
-      xpBefore,
-      xpAfter: user ? user.xp : xpBefore + reward.totalXp,
-      coinsBefore,
-      coinsAfter: user ? user.coins : coinsBefore + reward.totalCoins
-    };
+    return result;
   },
 
   passUnitExamByAttempts(userId, lessonId, score = 0, localDate) {
     const data = readDb();
     const today = getEffectiveDate(localDate);
+    const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
     const existing = data.completed_lessons.find(
       c => c.user_id === userId && c.lesson_id === lessonId
     );
     if (existing) {
       existing.passed = true;
       existing.passed_by_attempts = true;
-      existing.score = Math.max(existing.score || 0, typeof score === 'number' ? score : 0);
+      existing.score = Math.max(existing.score || 0, safeScore);
       existing.completed_at = new Date().toISOString();
     } else {
       data.completed_lessons.push({
         id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
         user_id: userId,
-        lesson_id: lessonId,
-        score: typeof score === 'number' ? score : 0,
+        lesson_id: String(lessonId).slice(0, 120),
+        score: safeScore,
         passed: true,
         passed_by_attempts: true,
         elapsed_seconds: 0,
@@ -1193,9 +1388,73 @@ export const db = {
     return data.completed_lessons.filter(c => c.user_id === userId);
   },
 
-  // Friends & Leaderboard
+  // Friends & Blocking (SEC-09)
+  isBlockedBetween(userIdA, userIdB) {
+    const data = readDb();
+    return isBlockedBetweenData(data, userIdA, userIdB);
+  },
+
+  blockUser(blockerId, blockedId) {
+    const data = readDb();
+    if (!blockerId || !blockedId || blockerId === blockedId) return false;
+    const exists = data.user_blocks.some(
+      b => b.blocker_id === blockerId && b.blocked_id === blockedId
+    );
+    if (!exists) {
+      data.user_blocks.push({
+        blocker_id: blockerId,
+        blocked_id: blockedId,
+        created_at: new Date().toISOString()
+      });
+    }
+    // Sever any friendship and auto-decline active challenges between the two users
+    data.friends = data.friends.filter(
+      f =>
+        !(
+          (f.user_id === blockerId && f.friend_id === blockedId) ||
+          (f.user_id === blockedId && f.friend_id === blockerId)
+        )
+    );
+    for (const ch of data.challenges) {
+      const involvesPair =
+        (ch.challenger_id === blockerId && ch.opponent_id === blockedId) ||
+        (ch.challenger_id === blockedId && ch.opponent_id === blockerId);
+      if (involvesPair && ch.status !== 'completed') {
+        ch.status = 'declined';
+      }
+    }
+    writeDb(data);
+    return true;
+  },
+
+  unblockUser(blockerId, blockedId) {
+    const data = readDb();
+    const before = data.user_blocks.length;
+    data.user_blocks = data.user_blocks.filter(
+      b => !(b.blocker_id === blockerId && b.blocked_id === blockedId)
+    );
+    if (data.user_blocks.length !== before) {
+      writeDb(data);
+      return true;
+    }
+    return false;
+  },
+
+  getBlockedUsers(blockerId) {
+    const data = readDb();
+    const ids = new Set(
+      data.user_blocks.filter(b => b.blocker_id === blockerId).map(b => b.blocked_id)
+    );
+    return data.users
+      .filter(u => ids.has(u.id))
+      .map(u => ({ username: u.username }));
+  },
+
   addFriend(userId, friendId) {
     const data = readDb();
+    if (isBlockedBetweenData(data, userId, friendId)) {
+      return { blocked: true };
+    }
     const exists = data.friends.some(f =>
       (f.user_id === userId && f.friend_id === friendId) ||
       (f.user_id === friendId && f.friend_id === userId)
@@ -1209,39 +1468,50 @@ export const db = {
       };
       data.friends.push(newFriendship);
       writeDb(data);
-      return newFriendship;
+      return { friendship: newFriendship };
     }
-    return null;
+    return { alreadyFriends: true };
   },
 
   getFriends(userId) {
     const data = readDb();
+    const blocked = getBlockedUserIdSet(data, userId);
     const friendRelations = data.friends.filter(f => f.user_id === userId || f.friend_id === userId);
-    const friendIds = friendRelations.map(f => f.user_id === userId ? f.friend_id : f.user_id);
+    const friendIds = friendRelations
+      .map(f => (f.user_id === userId ? f.friend_id : f.user_id))
+      .filter(id => !blocked.has(id));
     return data.users
       .filter(u => friendIds.includes(u.id))
-      .map(u => computeUserStats(data, u));
+      .map(u => computePublicUserStats(data, u));
   },
 
   getFriendsLeaderboard(userId) {
     const data = readDb();
+    const blocked = getBlockedUserIdSet(data, userId);
     const me = data.users.find(u => u.id === userId);
     const friendRelations = data.friends.filter(f => f.user_id === userId || f.friend_id === userId);
-    const friendIds = new Set(friendRelations.map(f => f.user_id === userId ? f.friend_id : f.user_id));
+    const friendIds = new Set(
+      friendRelations
+        .map(f => (f.user_id === userId ? f.friend_id : f.user_id))
+        .filter(id => !blocked.has(id))
+    );
     if (me) friendIds.add(me.id);
 
     return data.users
       .filter(u => friendIds.has(u.id))
       .map(u => ({
-        ...computeUserStats(data, u),
+        ...computePublicUserStats(data, u),
         isCurrentUser: u.id === userId
       }))
       .sort((a, b) => (b.xp || 0) - (a.xp || 0));
   },
 
-  // 1v1 Challenges
+  // SEC-04: Hardened 1v1 Challenges with strict ownership & state machine
   createChallenge(challengerId, opponentId, challengerUsername, opponentUsername, versesJson, categoryTitle = 'Soul Winning') {
     const data = readDb();
+    if (isBlockedBetweenData(data, challengerId, opponentId)) {
+      return { error: 'Cannot challenge this user.' };
+    }
     const newChallenge = {
       id: data.challenges.length > 0 ? Math.max(...data.challenges.map(c => c.id)) + 1 : 1,
       challenger_id: challengerId,
@@ -1260,21 +1530,17 @@ export const db = {
     };
     data.challenges.push(newChallenge);
     writeDb(data);
-    return newChallenge;
+    return { challenge: newChallenge };
   },
 
-  getUserChallenges(username, userId) {
+  getUserChallenges(userId) {
     const data = readDb();
-    const uLower = (username || '').toLowerCase().trim();
+    const blocked = getBlockedUserIdSet(data, userId);
     return data.challenges
       .filter(c => {
-        if (uLower) {
-          return (
-            (c.opponent_username && c.opponent_username.toLowerCase() === uLower) ||
-            (c.challenger_username && c.challenger_username.toLowerCase() === uLower)
-          );
-        }
-        return !!(userId && (c.challenger_id === userId || c.opponent_id === userId));
+        if (c.challenger_id !== userId && c.opponent_id !== userId) return false;
+        const otherId = c.challenger_id === userId ? c.opponent_id : c.challenger_id;
+        return !blocked.has(otherId);
       })
       .map(c => {
         const challenger = data.users.find(u => u.id === c.challenger_id);
@@ -1287,46 +1553,80 @@ export const db = {
         }
         return {
           ...c,
-          challenger_username: c.challenger_username || (challenger ? challenger.username : 'Unknown'),
-          opponent_username: c.opponent_username || (opponent ? opponent.username : 'Unknown'),
+          challenger_username: challenger ? challenger.username : (c.challenger_username || 'Unknown'),
+          opponent_username: opponent ? opponent.username : (c.opponent_username || 'Unknown'),
           verses
         };
       })
       .reverse();
   },
 
-  updateChallengeScore(challengeId, userId, username, score, timeSeconds, localDate, options = {}) {
+  respondToChallenge(challengeId, userId, action) {
     const data = readDb();
     const ch = data.challenges.find(c => c.id === challengeId);
-    if (!ch) return null;
+    if (!ch) return { status: 404, error: 'Challenge not found' };
 
-    const uLower = (username || '').toLowerCase().trim();
-    const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? Math.round(timeSeconds) : 30;
+    if (ch.opponent_id !== userId) {
+      return { status: 403, error: 'Only the challenged opponent can accept or decline this duel.' };
+    }
+    if (ch.status !== 'pending_acceptance') {
+      return { status: 409, error: `Challenge is already ${ch.status} and cannot be changed.` };
+    }
+
+    ch.status = action === 'accept' ? 'accepted' : 'declined';
+    if (action === 'accept') {
+      ch.accepted_at = new Date().toISOString();
+    }
+    writeDb(data);
+    return { status: 200, challenge: ch };
+  },
+
+  updateChallengeScore(challengeId, userId, score, timeSeconds, localDate) {
+    const data = readDb();
+    const ch = data.challenges.find(c => c.id === challengeId);
+    if (!ch) return { status: 404, error: 'Challenge not found' };
+
+    const isChallenger = ch.challenger_id === userId;
+    const isOpponent = ch.opponent_id === userId;
+    if (!isChallenger && !isOpponent) {
+      return { status: 403, error: 'You are not a participant in this challenge.' };
+    }
+
+    if (ch.status === 'pending_acceptance' || ch.status === 'declined') {
+      return { status: 409, error: 'Challenge must be accepted before submitting scores.' };
+    }
+    if (ch.status === 'completed') {
+      return { status: 409, error: 'This challenge is already completed.' };
+    }
+
+    // Reject duplicate score submissions (SEC-04)
+    if (isOpponent && ch.opponent_score !== null && ch.opponent_score !== undefined) {
+      return { status: 409, error: 'You have already submitted your score for this challenge.' };
+    }
+    if (isChallenger && ch.challenger_score !== null && ch.challenger_score !== undefined) {
+      return { status: 409, error: 'You have already submitted your score for this challenge.' };
+    }
+
+    const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
+    const safeTime = Math.max(1, Math.min(3600, Math.round(Number(timeSeconds) || 30)));
     const today = getEffectiveDate(localDate);
+    const player = data.users.find(u => u.id === userId);
 
-    // Resolve player strictly by username first so stale numeric IDs across server restarts
-    // can NEVER credit XP/stats or assign a duel turn to another account.
-    const player =
-      (uLower ? data.users.find(u => u.username && u.username.toLowerCase() === uLower) : null) ||
-      (!uLower && userId ? data.users.find(u => u.id === userId) : null);
     if (player) {
-      applyDailyActivity(player, localDate);
+      applyDailyActivity(player, today);
       if (!player.daily_study_time || typeof player.daily_study_time !== 'object') {
         player.daily_study_time = {};
       }
       const prevDay = player.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
-      const nextSeconds = (prevDay.seconds || 0) + safeTime;
-      const hitTenMinBonus =
-        typeof options.hitDailyTenMinBonus === 'boolean'
-          ? options.hitDailyTenMinBonus
-          : (!prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS);
+      const nextSeconds = Math.min(86400, (prevDay.seconds || 0) + safeTime);
+      const hitTenMinBonus = !prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS;
       player.daily_study_time[today] = {
         seconds: nextSeconds,
         tenMinBonusClaimed: !!(prevDay.tenMinBonusClaimed || hitTenMinBonus)
       };
 
       player.total_time_seconds = (player.total_time_seconds || 0) + safeTime;
-      player.accuracy_sum = (player.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
+      player.accuracy_sum = (player.accuracy_sum || 0) + safeScore;
       player.accuracy_count = (player.accuracy_count || 0) + 1;
       player.xp = (player.xp || 0) + DUEL_REWARDS.PARTICIPATION_XP + (hitTenMinBonus ? DAILY_STUDY_GOAL_BONUS_XP : 0);
       player.coins = getUserCoins(player) + DUEL_REWARDS.PARTICIPATION_COINS;
@@ -1335,41 +1635,18 @@ export const db = {
       player.gems_updated_at = player.coins_updated_at;
     }
 
-    const matchesOpponentName = !!(
-      uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower
-    );
-    const matchesChallengerName = !!(
-      uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower
-    );
-
-    // Match by username FIRST so stale numeric IDs across server restarts can never assign
-    // the opponent's score to the challenger (or vice versa).
-    let role = null;
-    if (matchesOpponentName && !matchesChallengerName) {
-      role = 'opponent';
-    } else if (matchesChallengerName && !matchesOpponentName) {
-      role = 'challenger';
-    } else if (userId && ch.opponent_id === userId && ch.challenger_id !== userId) {
-      role = 'opponent';
-    } else if (userId && ch.challenger_id === userId && ch.opponent_id !== userId) {
-      role = 'challenger';
-    } else {
-      // Opponent always plays first after accepting; challenger plays second once opponent_score is set
-      role = (ch.opponent_score === null || ch.opponent_score === undefined) ? 'opponent' : 'challenger';
-    }
-
-    if (role === 'opponent') {
-      ch.opponent_score = score;
+    if (isOpponent) {
+      ch.opponent_score = safeScore;
       ch.opponent_time = safeTime;
-      if (player) ch.opponent_id = player.id;
     } else {
-      ch.challenger_score = score;
+      ch.challenger_score = safeScore;
       ch.challenger_time = safeTime;
-      if (player) ch.challenger_id = player.id;
     }
 
-    if ((ch.challenger_score !== null && ch.opponent_score === null) ||
-        (ch.opponent_score !== null && ch.challenger_score === null)) {
+    if (
+      (ch.challenger_score !== null && ch.opponent_score === null) ||
+      (ch.opponent_score !== null && ch.challenger_score === null)
+    ) {
       ch.status = 'ready';
     }
 
@@ -1388,7 +1665,6 @@ export const db = {
       } else {
         const cTime = typeof ch.challenger_time === 'number' ? ch.challenger_time : 999;
         const oTime = typeof ch.opponent_time === 'number' ? ch.opponent_time : 999;
-
         if (cTime < oTime) {
           winnerUsername = ch.challenger_username;
           winnerId = ch.challenger_id;
@@ -1401,17 +1677,8 @@ export const db = {
       }
 
       ch.winner_username = winnerUsername;
-
-      const findByNameOrId = (uname, uid) => {
-        if (uname) {
-          const byName = data.users.find(u => u.username && u.username.toLowerCase() === uname.toLowerCase());
-          if (byName) return byName;
-        }
-        return uid ? data.users.find(u => u.id === uid) : null;
-      };
-
-      const challengerUser = findByNameOrId(ch.challenger_username, ch.challenger_id);
-      const opponentUser = findByNameOrId(ch.opponent_username, ch.opponent_id);
+      const challengerUser = data.users.find(u => u.id === ch.challenger_id);
+      const opponentUser = data.users.find(u => u.id === ch.opponent_id);
 
       if (winnerUsername === 'Tie') {
         for (const u of [challengerUser, opponentUser]) {
@@ -1423,12 +1690,8 @@ export const db = {
           u.gems_updated_at = u.coins_updated_at;
         }
       } else {
-        const winner = findByNameOrId(winnerUsername, winnerId);
-        const loser =
-          challengerUser && winner && challengerUser.id === winner.id
-            ? opponentUser
-            : challengerUser;
-
+        const winner = data.users.find(u => u.id === winnerId);
+        const loser = winner && challengerUser && winner.id === challengerUser.id ? opponentUser : challengerUser;
         if (winner) {
           winner.xp = (winner.xp || 0) + DUEL_REWARDS.WINNER_BONUS_XP;
           winner.coins = getUserCoins(winner) + DUEL_REWARDS.WINNER_BONUS_COINS;
@@ -1437,7 +1700,6 @@ export const db = {
           winner.gems_updated_at = winner.coins_updated_at;
           winner.duel_wins = (winner.duel_wins || 0) + 1;
         }
-        // Award runner-up / loser XP & Coins for competing in the duel!
         if (loser && (!winner || loser.id !== winner.id)) {
           loser.xp = (loser.xp || 0) + DUEL_REWARDS.LOSER_BONUS_XP;
           loser.coins = getUserCoins(loser) + DUEL_REWARDS.LOSER_BONUS_COINS;
@@ -1450,122 +1712,230 @@ export const db = {
 
     writeDb(data);
     return {
+      status: 200,
       challenge: ch,
       user: player ? computeUserStats(data, player) : null
     };
   },
 
-  respondToChallenge(challengeId, userId, action, username = '') {
+  // SEC-09: Community Submissions with moderation status, block filtering, and daily reward cap
+  getSubmittedResponses(questionId, viewerUserId = null) {
     const data = readDb();
-    const ch = data.challenges.find(c => c.id === challengeId);
-    if (!ch) return null;
-
-    const uLower = (username || '').toLowerCase().trim();
-    const isOpponentByName = !!(uLower && ch.opponent_username && ch.opponent_username.toLowerCase() === uLower);
-    const isChallengerByName = !!(uLower && ch.challenger_username && ch.challenger_username.toLowerCase() === uLower);
-
-    if (isChallengerByName && !isOpponentByName) {
-      return { error: 'Only the challenged opponent can accept or decline' };
-    }
-    if (!isOpponentByName && userId && ch.opponent_id && ch.opponent_id !== userId) {
-      return { error: 'Only the challenged opponent can accept or decline' };
-    }
-
-    if (action === 'accept') {
-      ch.status = 'accepted';
-    } else if (action === 'decline') {
-      ch.status = 'declined';
-    }
-
-    writeDb(data);
-    return ch;
-  },
-
-  // Community Submitted Verses for Responses
-  getSubmittedResponses(questionId) {
-    const data = readDb();
+    const blocked = getBlockedUserIdSet(data, viewerUserId);
     return data.submitted_responses
-      .filter(r => !questionId || r.question_id === questionId)
+      .filter(r => {
+        if (questionId && r.question_id !== questionId) return false;
+        if (blocked.has(r.user_id)) return false;
+        const st = r.status || 'approved';
+        if (st === 'approved') return true;
+        // Let the submitting author see their own pending_review submission
+        if (st === 'pending_review' && viewerUserId && r.user_id === viewerUserId) return true;
+        return false;
+      })
       .map(r => {
         const author = data.users.find(u => u.id === r.user_id);
         return {
-          ...r,
-          author_username: author ? author.username : 'Anonymous'
+          id: r.id,
+          question_id: r.question_id,
+          verse_reference: r.verse_reference,
+          verse_text: r.verse_text,
+          explanation: r.explanation || '',
+          status: r.status || 'approved',
+          votes: r.votes || 1,
+          created_at: r.created_at,
+          author_username: author ? author.username : 'Member'
         };
       });
   },
 
   submitResponse(userId, questionId, verseReference, verseText, explanation) {
     const data = readDb();
+    const pendingCount = data.submitted_responses.filter(
+      r => r.user_id === userId && r.status === 'pending_review'
+    ).length;
+    if (pendingCount >= MAX_PENDING_SUBMISSIONS_PER_USER) {
+      return {
+        error: `You already have ${MAX_PENDING_SUBMISSIONS_PER_USER} submissions awaiting review. Please wait for moderation before submitting more.`
+      };
+    }
+
+    const today = getEffectiveDate();
+    const todaySubsCount = data.submitted_responses.filter(
+      r => r.user_id === userId && normalizeIsoToDate(r.created_at) === today
+    ).length;
+
     const newEntry = {
       id: data.submitted_responses.length > 0 ? Math.max(...data.submitted_responses.map(r => r.id)) + 1 : 1,
       user_id: userId,
-      question_id: questionId,
+      question_id: String(questionId).slice(0, 80),
       verse_reference: verseReference,
       verse_text: verseText,
       explanation: explanation || '',
+      status: 'pending_review',
       votes: 1,
       created_at: new Date().toISOString()
     };
     data.submitted_responses.push(newEntry);
 
-    const user = data.users.find(u => u.id === userId);
-    if (user) {
-      user.xp = (user.xp || 0) + RESPONSE_SUBMISSION_XP;
-      user.coins = getUserCoins(user) + RESPONSE_SUBMISSION_COINS;
-      user.gems = user.coins;
-      user.coins_updated_at = Date.now();
-      user.gems_updated_at = user.coins_updated_at;
+    let rewarded = false;
+    if (todaySubsCount < MAX_DAILY_REWARDED_SUBMISSIONS) {
+      const user = data.users.find(u => u.id === userId);
+      if (user) {
+        user.xp = (user.xp || 0) + RESPONSE_SUBMISSION_XP;
+        user.coins = getUserCoins(user) + RESPONSE_SUBMISSION_COINS;
+        user.gems = user.coins;
+        user.coins_updated_at = Date.now();
+        user.gems_updated_at = user.coins_updated_at;
+        rewarded = true;
+      }
     }
 
     writeDb(data);
-    return newEntry;
+    return { submission: newEntry, rewarded };
   },
 
-  // Password reset tokens
-  createResetToken(contact, token) {
+  // R2-16: Verify target existence before recording abuse report
+  reportContent(reporterId, targetType, targetId, reason, details = '') {
     const data = readDb();
-    data.reset_tokens = data.reset_tokens.filter(t => t.contact !== contact);
+    const cleanTargetId = String(targetId).trim().slice(0, 80);
+
+    if (targetType === 'response') {
+      const exists = data.submitted_responses.some(s => String(s.id) === cleanTargetId);
+      if (!exists) return { notFound: true, error: 'Reported submission not found.' };
+    } else if (targetType === 'user') {
+      const exists = data.users.some(
+        u => String(u.id) === cleanTargetId || (u.username || '').toLowerCase() === cleanTargetId.toLowerCase()
+      );
+      if (!exists) return { notFound: true, error: 'Reported user not found.' };
+    } else if (targetType === 'challenge') {
+      const exists = data.challenges.some(c => String(c.id) === cleanTargetId);
+      if (!exists) return { notFound: true, error: 'Reported challenge not found.' };
+    }
+
+    const already = data.abuse_reports.some(
+      r =>
+        r.reporter_id === reporterId &&
+        r.target_type === targetType &&
+        r.target_id === cleanTargetId
+    );
+    if (!already) {
+      data.abuse_reports.push({
+        id: data.abuse_reports.length > 0 ? Math.max(...data.abuse_reports.map(r => r.id || 0)) + 1 : 1,
+        reporter_id: reporterId,
+        target_type: targetType,
+        target_id: cleanTargetId,
+        reason: String(reason).trim().slice(0, 100),
+        details: String(details || '').trim().slice(0, 500),
+        created_at: new Date().toISOString()
+      });
+    }
+
+    let autoHidden = false;
+    if (targetType === 'response') {
+      const uniqueReporters = new Set(
+        data.abuse_reports
+          .filter(r => r.target_type === 'response' && r.target_id === cleanTargetId)
+          .map(r => r.reporter_id)
+      ).size;
+      if (uniqueReporters >= AUTO_HIDE_REPORT_THRESHOLD) {
+        const sub = data.submitted_responses.find(s => String(s.id) === cleanTargetId);
+        if (sub && sub.status !== 'hidden') {
+          sub.status = 'hidden';
+          autoHidden = true;
+        }
+      }
+    }
+
+    writeDb(data);
+    return { recorded: true, autoHidden };
+  },
+
+  // R2-16: Admin moderation queue & status management
+  adminGetModerationQueue() {
+    const data = readDb();
+    return {
+      pendingResponses: data.submitted_responses.filter(
+        r => r.status === 'pending_review' || r.status === 'hidden'
+      ),
+      reports: data.abuse_reports.slice(-100).reverse()
+    };
+  },
+
+  adminSetResponseStatus(responseId, status) {
+    const data = readDb();
+    const sub = data.submitted_responses.find(r => String(r.id) === String(responseId));
+    if (!sub) return null;
+    sub.status = status;
+    writeDb(data);
+    return sub;
+  },
+
+  // SEC-02 & R2-08: Scope reset tokens strictly by user_id & normalized contact
+  createResetToken(userId, contact, rawCode) {
+    const data = readDb();
+    const contactNorm = normalizeContact(contact);
+    data.reset_tokens = data.reset_tokens.filter(t => t.user_id !== userId);
     data.reset_tokens.push({
-      contact,
-      token,
-      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+      user_id: userId,
+      contact: contactNorm,
+      code_hmac: hmacScopedCode('reset', contactNorm, rawCode),
+      attempts: 0,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      created_at: new Date().toISOString()
     });
     writeDb(data);
   },
 
-  verifyResetToken(contact, token) {
+  verifyAndConsumeResetToken(contact, rawCode) {
     const data = readDb();
-    const record = data.reset_tokens.find(t =>
-      t.contact.toLowerCase() === contact.toLowerCase() &&
-      t.token === token &&
-      new Date(t.expires_at) > new Date()
+    const contactNorm = normalizeContact(contact);
+    const now = Date.now();
+    const idx = data.reset_tokens.findIndex(
+      t => normalizeContact(t.contact) === contactNorm
     );
-    return !!record;
-  },
+    if (idx === -1) return { ok: false, locked: false };
 
-  clearResetToken(contact) {
-    const data = readDb();
-    data.reset_tokens = data.reset_tokens.filter(t => t.contact.toLowerCase() !== contact.toLowerCase());
+    const rec = data.reset_tokens[idx];
+    if (new Date(rec.expires_at).getTime() <= now) {
+      data.reset_tokens.splice(idx, 1);
+      writeDb(data);
+      return { ok: false, expired: true };
+    }
+
+    const expectedHmac = hmacScopedCode('reset', contactNorm, rawCode);
+    if (timingSafeHexEqual(rec.code_hmac, expectedHmac)) {
+      data.reset_tokens.splice(idx, 1);
+      writeDb(data);
+      return { ok: true, userId: rec.user_id };
+    }
+
+    rec.attempts = (Number(rec.attempts) || 0) + 1;
+    const locked = rec.attempts >= MAX_OTP_ATTEMPTS;
+    if (locked) {
+      data.reset_tokens.splice(idx, 1);
+    }
     writeDb(data);
+    return { ok: false, locked };
   },
 
-  // Cross-device 6-digit Sign-In / Transfer Codes (15-minute expiry, single-use)
-  createDeviceTransferCode(userId, username, code, ttlMinutes = 15) {
+  // SEC-03: Hardened Device Transfer Codes (HMAC-SHA256 + timingSafeEqual + 5-attempt lockout + 10m TTL)
+  createDeviceTransferCode(userId, username, rawCode, ttlMinutes = 10) {
     const data = readDb();
     const now = Date.now();
-    const cleanUser = (username || '').trim();
+    const cleanUser = String(username || '').trim();
+    const cleanLower = cleanUser.toLowerCase();
     data.device_transfers = (data.device_transfers || []).filter(
       t =>
         t &&
         new Date(t.expires_at).getTime() > now &&
-        t.username &&
-        t.username.toLowerCase() !== cleanUser.toLowerCase()
+        t.user_id !== userId &&
+        (t.username || '').toLowerCase() !== cleanLower
     );
     const entry = {
       user_id: userId,
       username: cleanUser,
-      code: String(code).trim(),
+      code_hmac: hmacScopedCode('transfer', cleanLower, rawCode),
+      attempts: 0,
       expires_at: new Date(now + ttlMinutes * 60 * 1000).toISOString(),
       created_at: new Date(now).toISOString()
     };
@@ -1574,36 +1944,191 @@ export const db = {
     return entry;
   },
 
-  consumeDeviceTransferCode(username, code) {
+  consumeDeviceTransferCode(username, rawCode) {
     const data = readDb();
     const now = Date.now();
-    const cleanUser = (username || '').trim().toLowerCase();
-    const cleanCode = String(code || '').replace(/\s+/g, '').trim();
-    if (!cleanUser || !cleanCode) return null;
+    const cleanLower = String(username || '').trim().toLowerCase();
+    if (!cleanLower || !rawCode) return { user: null, locked: false };
 
     const transfers = data.device_transfers || [];
-    const matchIdx = transfers.findIndex(
-      t =>
-        t &&
-        t.username &&
-        t.username.toLowerCase() === cleanUser &&
-        String(t.code) === cleanCode &&
-        new Date(t.expires_at).getTime() > now
+    const idx = transfers.findIndex(
+      t => t && (t.username || '').toLowerCase() === cleanLower
     );
-    if (matchIdx === -1) return null;
+    if (idx === -1) return { user: null, locked: false };
 
-    const match = transfers[matchIdx];
-    data.device_transfers = transfers.filter((_, idx) => idx !== matchIdx);
+    const rec = transfers[idx];
+    if (new Date(rec.expires_at).getTime() <= now) {
+      transfers.splice(idx, 1);
+      writeDb(data);
+      return { user: null, expired: true };
+    }
+
+    const expectedHmac = hmacScopedCode('transfer', cleanLower, rawCode);
+    if (timingSafeHexEqual(rec.code_hmac, expectedHmac)) {
+      transfers.splice(idx, 1);
+      writeDb(data);
+      const user = data.users.find(u => u.id === rec.user_id) || null;
+      return { user, locked: false };
+    }
+
+    rec.attempts = (Number(rec.attempts) || 0) + 1;
+    const locked = rec.attempts >= MAX_TRANSFER_ATTEMPTS;
+    if (locked) {
+      transfers.splice(idx, 1);
+    }
     writeDb(data);
+    return { user: null, locked };
+  },
 
-    return (
-      data.users.find(u => u.username && u.username.toLowerCase() === match.username.toLowerCase()) ||
-      data.users.find(u => u.id === match.user_id) ||
-      null
+  // SEC-19: Optional idempotent seeding for App Store / Play Store demo reviewer accounts
+  async ensureReviewerDemoAccounts() {
+    if (process.env.SEED_REVIEWER_ACCOUNTS !== 'true') return;
+    const demoPass = (process.env.REVIEWER_DEMO_PASSWORD || '').trim();
+    if (!demoPass || Buffer.byteLength(demoPass, 'utf8') < 10) return;
+    const data = readDb();
+    let changed = false;
+
+    const ensure = async (username, contact, xp, streak) => {
+      let u = data.users.find(x => x.username.toLowerCase() === username.toLowerCase());
+      if (!u) {
+        const hash = await bcrypt.hash(demoPass, 12);
+        u = {
+          id: data.users.length > 0 ? Math.max(...data.users.map(x => x.id)) + 1 : 1,
+          username,
+          contact,
+          password_hash: hash,
+          token_version: 1,
+          streak,
+          longest_streak: streak,
+          last_active_date: getEffectiveDate(),
+          streak_freezes: 1,
+          lost_streak: 0,
+          lost_streak_date: null,
+          coins: 160,
+          gems: 160,
+          xp,
+          total_time_seconds: 920,
+          levels_passed: 3,
+          accuracy_sum: 285,
+          accuracy_count: 3,
+          duel_wins: 1,
+          created_at: new Date().toISOString()
+        };
+        data.users.push(u);
+        changed = true;
+      }
+      return u;
+    };
+
+    const demo = await ensure('reviewer_demo', 'reviewer_demo@hidin.app', 180, 4);
+    const friend = await ensure('reviewer_friend', 'reviewer_friend@hidin.app', 145, 3);
+
+    const alreadyFriends = data.friends.some(
+      f =>
+        (f.user_id === demo.id && f.friend_id === friend.id) ||
+        (f.user_id === friend.id && f.friend_id === demo.id)
     );
+    if (!alreadyFriends) {
+      data.friends.push({
+        id: data.friends.length > 0 ? Math.max(...data.friends.map(f => f.id)) + 1 : 1,
+        user_id: demo.id,
+        friend_id: friend.id,
+        created_at: new Date().toISOString()
+      });
+      changed = true;
+    }
+
+    const alreadyHasChallenge = data.challenges.some(
+      c =>
+        (c.challenger_id === friend.id && c.opponent_id === demo.id) ||
+        (c.challenger_id === demo.id && c.opponent_id === friend.id)
+    );
+    if (!alreadyHasChallenge && ALL_VERSES.length >= 2) {
+      data.challenges.push({
+        id: data.challenges.length > 0 ? Math.max(...data.challenges.map(c => c.id || 0)) + 1 : 1,
+        challenger_id: friend.id,
+        opponent_id: demo.id,
+        challenger_username: friend.username,
+        opponent_username: demo.username,
+        category_title: 'Soul Winning',
+        challenger_score: null,
+        challenger_time: null,
+        opponent_score: null,
+        opponent_time: null,
+        winner_username: null,
+        status: 'pending_acceptance',
+        verses_json: JSON.stringify(ALL_VERSES.slice(0, 2)),
+        created_at: new Date().toISOString()
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      writeDb(data);
+      await flushDatabase();
+    }
   }
 };
 
-function sectionFinalFlag(options) {
-  return !!(options.isSectionFinal || options.isUnitCompletion);
+function dispatch(methodName) {
+  return async (...args) => {
+    if (pgStore && typeof pgStore[methodName] === 'function') {
+      return pgStore[methodName](...args);
+    }
+    return memoryDb[methodName](...args);
+  };
 }
+
+export const db = {
+  init: initDatabase,
+  close: closeDatabase,
+  flush: flushDatabase,
+  getStorageInfo,
+  getEffectiveDate,
+  computeUserStats: dispatch('computeUserStats'),
+  computePublicUserStats: dispatch('computePublicUserStats'),
+  findUserByUsername: dispatch('findUserByUsername'),
+  findUserById: dispatch('findUserById'),
+  findUserByContact: dispatch('findUserByContact'),
+  createUser: dispatch('createUser'),
+  bumpTokenVersion: dispatch('bumpTokenVersion'),
+  storeRefreshToken: dispatch('storeRefreshToken'),
+  consumeAndRotateRefreshToken: dispatch('consumeAndRotateRefreshToken'),
+  revokeAllRefreshTokensForUser: dispatch('revokeAllRefreshTokensForUser'),
+  revokeRefreshTokenByRaw: dispatch('revokeRefreshTokenByRaw'),
+  deleteUserAccount: dispatch('deleteUserAccount'),
+  syncUserStreak: dispatch('syncUserStreak'),
+  repairUserStreak: dispatch('repairUserStreak'),
+  buyStreakFreeze: dispatch('buyStreakFreeze'),
+  dismissLostStreak: dispatch('dismissLostStreak'),
+  updateUser: dispatch('updateUser'),
+  syncClientStats: dispatch('syncClientStats'),
+  getUserCustomCourses: dispatch('getUserCustomCourses'),
+  searchUsers: dispatch('searchUsers'),
+  getUserProgress: dispatch('getUserProgress'),
+  recordVerseResult: dispatch('recordVerseResult'),
+  recordCompletedLesson: dispatch('recordCompletedLesson'),
+  passUnitExamByAttempts: dispatch('passUnitExamByAttempts'),
+  getUserCompletedLessons: dispatch('getUserCompletedLessons'),
+  isBlockedBetween: dispatch('isBlockedBetween'),
+  blockUser: dispatch('blockUser'),
+  unblockUser: dispatch('unblockUser'),
+  getBlockedUsers: dispatch('getBlockedUsers'),
+  addFriend: dispatch('addFriend'),
+  getFriends: dispatch('getFriends'),
+  getFriendsLeaderboard: dispatch('getFriendsLeaderboard'),
+  createChallenge: dispatch('createChallenge'),
+  getUserChallenges: dispatch('getUserChallenges'),
+  respondToChallenge: dispatch('respondToChallenge'),
+  updateChallengeScore: dispatch('updateChallengeScore'),
+  getSubmittedResponses: dispatch('getSubmittedResponses'),
+  submitResponse: dispatch('submitResponse'),
+  reportContent: dispatch('reportContent'),
+  adminGetModerationQueue: dispatch('adminGetModerationQueue'),
+  adminSetResponseStatus: dispatch('adminSetResponseStatus'),
+  createResetToken: dispatch('createResetToken'),
+  verifyAndConsumeResetToken: dispatch('verifyAndConsumeResetToken'),
+  createDeviceTransferCode: dispatch('createDeviceTransferCode'),
+  consumeDeviceTransferCode: dispatch('consumeDeviceTransferCode'),
+  ensureReviewerDemoAccounts: dispatch('ensureReviewerDemoAccounts')
+};

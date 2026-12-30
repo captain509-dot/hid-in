@@ -13,10 +13,13 @@ import {
   Award,
   BarChart3,
   Crown,
+  Flag,
+  Ban,
   Users
 } from 'lucide-react';
 import { api } from '../api';
 import { sound } from '../utils/sound';
+import { showToast } from '../utils/toast';
 import { formatStudyTime } from '../utils/rewards';
 
 const METRICS = [
@@ -109,10 +112,11 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
     try {
       await api.addFriend(username);
       setActionMsg(`Added ${username} as a friend!`);
+      showToast(`Added ${username} as a friend!`, 'success');
       await loadData();
       setTimeout(() => setActionMsg(null), 3000);
     } catch (err) {
-      alert(err.message || 'Unable to add friend');
+      showToast(err.message || 'Unable to add friend', 'error');
     }
   };
 
@@ -128,11 +132,12 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
     try {
       const res = await api.createChallenge(challengeTargetUser, selectedCategory);
       setActionMsg(res.message || `Challenge sent to ${challengeTargetUser}! Waiting for them to accept.`);
+      showToast(res.message || `Challenge sent to ${challengeTargetUser}!`, 'success');
       setChallengeTargetUser(null);
       loadData();
       setTimeout(() => setActionMsg(null), 5000);
     } catch (err) {
-      alert(err.message || 'Unable to send challenge');
+      showToast(err.message || 'Unable to send challenge', 'error');
     }
   };
 
@@ -148,7 +153,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
         }, c.id);
       }
     } catch (err) {
-      alert(err.message || 'Unable to accept challenge');
+      showToast(err.message || 'Unable to accept challenge', 'error');
     }
   };
 
@@ -158,6 +163,26 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
       loadData();
     } catch (err) {
       console.error(err);
+    }
+  };
+
+  const handleBlockUser = async (targetUsername) => {
+    try {
+      await api.blockUser(targetUsername);
+      setSearchResults((prev) => prev.filter((u) => u.username.toLowerCase() !== targetUsername.toLowerCase()));
+      showToast(`Blocked @${targetUsername}.`, 'info');
+      loadData();
+    } catch (err) {
+      showToast(err.message || 'Unable to block user.', 'error');
+    }
+  };
+
+  const handleReportUser = async (targetUsername) => {
+    try {
+      await api.reportContent('user', targetUsername, 'Inappropriate behavior in Friends / Duels');
+      showToast(`Reported @${targetUsername} for moderation review.`, 'success');
+    } catch (err) {
+      showToast(err.message || 'Unable to submit report.', 'error');
     }
   };
 
@@ -417,6 +442,22 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                       className="px-2.5 py-1.5 btn-brass font-black text-[11px] rounded-lg flex items-center gap-1"
                     >
                       <Swords className="w-3 h-3" /> Duel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleReportUser(result.username)}
+                      title={`Report @${result.username}`}
+                      className="p-1.5 bg-parchment-200 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
+                    >
+                      <Flag className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleBlockUser(result.username)}
+                      title={`Block @${result.username}`}
+                      className="p-1.5 bg-parchment-200 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>

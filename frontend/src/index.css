@@ -20,6 +20,14 @@
   }
 }
 
+/* iOS Notch / Dynamic Island & Android 16 Edge-to-Edge Safe Area Insets (SEC-16) */
+.safe-top {
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+}
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+}
+
 /* Heirloom Manuscript Cards & Refined Press Controls */
 .card-heirloom {
   background-color: #FFFDF8;
