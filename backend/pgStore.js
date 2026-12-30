@@ -2052,7 +2052,7 @@ export function createPgStore(pool, helpers) {
         coins: toNum(r.coins, 0),
         levels_passed: toNum(r.levels_passed, 0),
         duel_wins: toNum(r.duel_wins, 0),
-        last_active_date: pgDateStr(r.last_active_date),
+        last_active_date: pgDateToYmd(r.last_active_date),
         created_at: pgIso(r.created_at)
       }));
     },
@@ -2095,7 +2095,7 @@ export function createPgStore(pool, helpers) {
               coins: toNum(r.coins, 0),
               levels_passed: toNum(r.levels_passed, 0),
               duel_wins: toNum(r.duel_wins, 0),
-              last_active_date: pgDateStr(r.last_active_date),
+              last_active_date: pgDateToYmd(r.last_active_date),
               created_at: pgIso(r.created_at)
             }
           };
