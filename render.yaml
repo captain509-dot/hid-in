@@ -24,7 +24,7 @@ services:
       - key: PUBLIC_API_ORIGIN
         value: "https://api.hidin.app"
       - key: ALLOWED_ORIGINS
-        value: "https://hidin.app,https://www.hidin.app,https://hid-in-kjv.onrender.com"
+        value: "https://hidin.app,https://www.hidin.app,https://hid-in.onrender.com,https://hid-in-kjv.onrender.com"
       - key: RESEND_API_KEY
         sync: false
       - key: MAIL_FROM

@@ -161,12 +161,16 @@ jobs:
           unzip -l "$IPA_FILE" | grep -q "App.app/PrivacyInfo.xcprivacy"
 
       - name: Upload to TestFlight via App Store Connect API
-        if: steps.signing.outputs.signed == 'true' && secrets.IOS_ASC_API_KEY_ID != ''
+        if: steps.signing.outputs.signed == 'true'
         env:
           ASC_KEY_ID: ${{ secrets.IOS_ASC_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
           ASC_P8_B64: ${{ secrets.IOS_ASC_PRIVATE_KEY_P8_B64 }}
         run: |
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_P8_B64" ]; then
+            echo "App Store Connect API secrets not configured; skipping TestFlight upload."
+            exit 0
+          fi
           mkdir -p "$HOME/.appstoreconnect/private_keys"
           echo "$ASC_P8_B64" | base64 -d > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           IPA_FILE=$(ls "$RUNNER_TEMP/export"/*.ipa | head -n 1)

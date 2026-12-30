@@ -42,6 +42,7 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
   const [searchResults, setSearchResults] = useState([]);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
+  const [searchError, setSearchError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState(null);
   const [challengeTargetUser, setChallengeTargetUser] = useState(null);
@@ -95,14 +96,22 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
     e.preventDefault();
     const query = searchQuery.trim();
     if (!query) return;
+    if (query.length < 2) {
+      setHasSearched(false);
+      setSearchResults([]);
+      setSearchError('Type at least 2 characters to search for friends.');
+      return;
+    }
     setIsSearching(true);
     setHasSearched(true);
+    setSearchError(null);
     try {
       const results = await api.searchUsers(query);
       setSearchResults(results);
     } catch (err) {
       console.error(err);
       setSearchResults([]);
+      setSearchError(err?.message || 'Unable to search right now. Check your connection and try again.');
     } finally {
       setIsSearching(false);
     }
@@ -381,9 +390,12 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
             <Search className="w-4 h-4 absolute left-3 top-2.5 text-ink-400" />
             <input
               type="text"
-              placeholder="Search username..."
+              placeholder="Search username (2+ characters)..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (searchError) setSearchError(null);
+              }}
               className="w-full pl-9 pr-3 py-2 border border-parchment-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-sanctuary-600 focus:outline-none"
             />
           </div>
@@ -396,7 +408,13 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
           </button>
         </form>
 
-        {hasSearched && !isSearching && searchResults.length === 0 && (
+        {searchError && !isSearching && (
+          <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium rounded-xl text-center">
+            {searchError}
+          </div>
+        )}
+
+        {hasSearched && !isSearching && !searchError && searchResults.length === 0 && (
           <div className="p-3 bg-parchment-100 border border-parchment-200 text-ink-600 text-xs rounded-xl text-center">
             No believers found matching "{searchQuery}".
           </div>
@@ -409,55 +427,62 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                 f => f.id === result.id || f.username.toLowerCase() === result.username.toLowerCase()
               );
               return (
-                <div key={result.id} className="flex items-center justify-between gap-2 p-2.5 bg-parchment-100/70 rounded-xl">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="w-8 h-8 rounded-lg bg-sanctuary-700 text-brass-200 font-display font-bold flex items-center justify-center text-xs uppercase shrink-0">
-                      {result.username.charAt(0)}
+                <div key={result.id} className="p-3 bg-parchment-100/80 border border-parchment-200/80 rounded-xl space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <div className="w-9 h-9 rounded-xl bg-sanctuary-700 text-brass-200 font-display font-bold flex items-center justify-center text-sm uppercase shrink-0">
+                        {result.username.charAt(0)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <span className="text-sm font-extrabold text-ink-900 block truncate">
+                          {result.username}
+                        </span>
+                        <span className="text-[11px] text-ink-500 block">
+                          {(result.xp || 0).toLocaleString()} XP • {result.streak || 0}d streak
+                        </span>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <span className="text-xs font-extrabold text-ink-900 block truncate">{result.username}</span>
-                      <span className="text-[10px] text-ink-400 block">
-                        {(result.xp || 0).toLocaleString()} XP • {result.streak || 0}d streak
-                      </span>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleReportUser(result.username)}
+                        title={`Report @${result.username}`}
+                        className="p-1.5 bg-parchment-200/80 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
+                      >
+                        <Flag className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleBlockUser(result.username)}
+                        title={`Block @${result.username}`}
+                        className="p-1.5 bg-parchment-200/80 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex gap-1.5 shrink-0">
+                  <div className="flex items-center gap-2">
                     <button
                       onClick={() => setComparedFriend(result)}
-                      className="px-2.5 py-1.5 bg-parchment-200 hover:bg-parchment-300 text-ink-800 font-bold text-[11px] rounded-lg"
+                      className="flex-1 px-2.5 py-2 bg-parchment-200 hover:bg-parchment-300 text-ink-800 font-bold text-xs rounded-lg text-center"
                     >
                       Compare
                     </button>
                     {!isAlreadyFriend && (
                       <button
                         onClick={() => handleAddFriend(result.username)}
-                        className="px-2.5 py-1.5 btn-sanctuary font-bold text-[11px] rounded-lg"
+                        className="flex-1 px-2.5 py-2 btn-sanctuary font-bold text-xs rounded-lg text-center"
                       >
-                        Add
+                        Add Friend
                       </button>
                     )}
                     <button
                       onClick={() => handleOpenChallengeModal(result.username)}
-                      className="px-2.5 py-1.5 btn-brass font-black text-[11px] rounded-lg flex items-center gap-1"
+                      className="flex-1 px-2.5 py-2 btn-brass font-black text-xs rounded-lg flex items-center justify-center gap-1"
                     >
-                      <Swords className="w-3 h-3" /> Duel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleReportUser(result.username)}
-                      title={`Report @${result.username}`}
-                      className="p-1.5 bg-parchment-200 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
-                    >
-                      <Flag className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleBlockUser(result.username)}
-                      title={`Block @${result.username}`}
-                      className="p-1.5 bg-parchment-200 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
-                    >
-                      <Ban className="w-3.5 h-3.5" />
+                      <Swords className="w-3.5 h-3.5" /> Duel
                     </button>
                   </div>
                 </div>

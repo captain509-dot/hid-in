@@ -1378,7 +1378,7 @@ export function createPgStore(pool, helpers) {
 
     async searchUsers(query, excludeUserId) {
       const q = String(query || '').trim().toLowerCase();
-      if (q.length < 3) return [];
+      if (q.length < 2) return [];
       const uid = toNum(excludeUserId, 0);
       const escaped = q.replace(/[\\%_]/g, '\\$&');
       const res = await pool.query(
@@ -2016,6 +2016,96 @@ export function createPgStore(pool, helpers) {
         }
         return { recorded: true, autoHidden };
       });
+    },
+
+    async adminListUsers(query = '') {
+      const q = String(query || '').trim().toLowerCase();
+      let res;
+      if (q) {
+        const escaped = q.replace(/[\\%_]/g, '\\$&');
+        res = await pool.query(
+          `SELECT id, username, contact, xp, streak, longest_streak, coins, levels_passed,
+                  duel_wins, last_active_date, created_at
+           FROM users
+           WHERE LOWER(username) LIKE $1 ESCAPE '\\'
+              OR LOWER(COALESCE(contact, '')) LIKE $1 ESCAPE '\\'
+           ORDER BY xp DESC, id ASC
+           LIMIT 200`,
+          [`%${escaped}%`]
+        );
+      } else {
+        res = await pool.query(
+          `SELECT id, username, contact, xp, streak, longest_streak, coins, levels_passed,
+                  duel_wins, last_active_date, created_at
+           FROM users
+           ORDER BY xp DESC, id ASC
+           LIMIT 200`
+        );
+      }
+      return res.rows.map((r) => ({
+        id: toNum(r.id),
+        username: r.username,
+        contact: r.contact || '',
+        xp: toNum(r.xp, 0),
+        streak: toNum(r.streak, 0),
+        longest_streak: toNum(r.longest_streak, 0),
+        coins: toNum(r.coins, 0),
+        levels_passed: toNum(r.levels_passed, 0),
+        duel_wins: toNum(r.duel_wins, 0),
+        last_active_date: pgDateStr(r.last_active_date),
+        created_at: pgIso(r.created_at)
+      }));
+    },
+
+    async adminUpdateUserEmail(userId, rawEmail) {
+      const uid = toNum(userId);
+      const email = String(rawEmail || '').trim().toLowerCase();
+      const contactNorm = helpers.normalizeContact(email);
+      try {
+        return await withTransaction(pool, async (client) => {
+          const existing = await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [uid]);
+          if (!existing.rows[0]) return { notFound: true };
+
+          const dup = await client.query(
+            'SELECT id FROM users WHERE contact_normalized = $1 AND id <> $2 LIMIT 1',
+            [contactNorm, uid]
+          );
+          if (dup.rows[0]) {
+            return { conflict: true, error: 'That email address is already linked to another account.' };
+          }
+
+          const upd = await client.query(
+            `UPDATE users
+             SET contact = $2, contact_normalized = $3
+             WHERE id = $1
+             RETURNING id, username, contact, xp, streak, longest_streak, coins, levels_passed,
+                       duel_wins, last_active_date, created_at`,
+            [uid, email, contactNorm]
+          );
+          const r = upd.rows[0];
+          return {
+            ok: true,
+            user: {
+              id: toNum(r.id),
+              username: r.username,
+              contact: r.contact || '',
+              xp: toNum(r.xp, 0),
+              streak: toNum(r.streak, 0),
+              longest_streak: toNum(r.longest_streak, 0),
+              coins: toNum(r.coins, 0),
+              levels_passed: toNum(r.levels_passed, 0),
+              duel_wins: toNum(r.duel_wins, 0),
+              last_active_date: pgDateStr(r.last_active_date),
+              created_at: pgIso(r.created_at)
+            }
+          };
+        });
+      } catch (err) {
+        if (err?.code === '23505') {
+          return { conflict: true, error: 'That email address is already linked to another account.' };
+        }
+        throw err;
+      }
     },
 
     async adminGetModerationQueue() {

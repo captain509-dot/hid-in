@@ -26,7 +26,7 @@ const IS_CAPACITOR = isCapacitorNative();
 // SEC-21 & R2-21: Unified HTTPS API origin (overrideable via VITE_API_BASE_URL)
 const DEFAULT_CLOUD_API =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) ||
-  'https://api.hidin.app/api';
+  'https://hid-in.onrender.com/api';
 
 let inFlightRefreshPromise = null;
 
@@ -3040,17 +3040,28 @@ export const api = {
   async searchUsers(q) {
     const trimmed = (q || '').trim();
     if (!trimmed) return [];
+    if (trimmed.length < 2) {
+      throw new Error('Type at least 2 characters to search for friends.');
+    }
 
+    const curr = this.getUser();
     try {
       const res = await this.request(`/users/search?q=${encodeURIComponent(trimmed)}`);
-      if (res && Array.isArray(res) && res.length > 0) return res;
-    } catch {}
-
-    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    const curr = this.getUser();
-    return offlineUsers
-      .filter(u => (!curr || u.username.toLowerCase() !== curr.username.toLowerCase()) && u.username.toLowerCase().includes(trimmed.toLowerCase()))
-      .map(u => ({ id: u.id, username: u.username, streak: u.streak || 0, xp: u.xp || 0, gems: u.gems || 0 }));
+      if (res && Array.isArray(res)) {
+        return res.filter(
+          (u) => u && u.username && (!curr || u.username.toLowerCase() !== curr.username.toLowerCase())
+        );
+      }
+      return [];
+    } catch (err) {
+      if (err?.status === 401) {
+        throw new Error('Sign in to your account to search and add friends.');
+      }
+      if (err?.isServerError) {
+        throw err;
+      }
+      throw new Error('Unable to reach the cloud server right now. Check your connection and try again.');
+    }
   },
 
   // ---------------- FRIENDS & 1v1 CHALLENGES ----------------

@@ -268,9 +268,9 @@ test('QA-SEC-06, QA-SEC-07, QA-SEC-10, QA-SEC-13: Challenges authZ/BOLA, server-
   assert.equal((await req('/api/users/search?q=bob')).status, 401);
   assert.equal((await req('/api/users/profile/bob_kjv')).status, 401);
 
-  // Short search query (<3 chars) rejected
+  // Short search query (<2 chars) rejected
   assert.equal(
-    (await req('/api/users/search?q=ab', { headers: { Authorization: `Bearer ${aliceTok}` } })).status,
+    (await req('/api/users/search?q=a', { headers: { Authorization: `Bearer ${aliceTok}` } })).status,
     400
   );
 
@@ -583,5 +583,78 @@ test('QA-SEC-11..14 & Round 2 Static Bundle & Config Assertions', () => {
     assert.equal(content.includes('777888'), false, `Found hardcoded 777888 in ${file}`);
     assert.equal(content.includes('captain509'), false, `Found hardcoded captain509 in ${file}`);
     assert.equal(content.includes('hashLocalPassword'), false, `Found hashLocalPassword in ${file}`);
+  }
+});
+
+test('Admin User Management API: token auth, safe fields, email update & 15-min reset with session revocation', async () => {
+  const prevAdminToken = process.env.ADMIN_MODERATION_TOKEN;
+  const testAdminToken = 'test-admin-secret-token-2026-hidin-secure';
+  process.env.ADMIN_MODERATION_TOKEN = testAdminToken;
+  try {
+    // Missing or wrong admin token must return 403
+    assert.equal((await req('/api/admin/health')).status, 403);
+    assert.equal((await req('/api/admin/users', { headers: { 'X-Admin-Token': 'wrong-token' } })).status, 403);
+
+    // Valid admin token returns users list without password_hash
+    const listRes = await req('/api/admin/users', { headers: { 'X-Admin-Token': testAdminToken } });
+    assert.equal(listRes.status, 200);
+    assert.ok(Array.isArray(listRes.json.users) && listRes.json.users.length >= 2);
+    const alice = listRes.json.users.find((u) => u.username === 'alice_kjv');
+    const bob = listRes.json.users.find((u) => u.username === 'bob_kjv');
+    assert.ok(alice && bob);
+    assert.equal(alice.password_hash, undefined, 'Admin API must never expose password_hash');
+
+    // Duplicate email rejected with 409
+    const dupRes = await req(`/api/admin/users/${bob.id}/email`, {
+      method: 'PATCH',
+      headers: { 'X-Admin-Token': testAdminToken },
+      body: { email: alice.contact }
+    });
+    assert.equal(dupRes.status, 409);
+
+    // Valid email update succeeds
+    const updRes = await req(`/api/admin/users/${bob.id}/email`, {
+      method: 'PATCH',
+      headers: { 'X-Admin-Token': testAdminToken },
+      body: { email: 'bob.updated@example.com' }
+    });
+    assert.equal(updRes.status, 200);
+    assert.equal(updRes.json.user.contact, 'bob.updated@example.com');
+
+    // Sign Bob in, then trigger admin password reset (code mode) -> revokes Bob's active JWT & returns valid 6-digit code
+    const bobLogin = await req('/api/auth/login', {
+      method: 'POST',
+      headers: { 'X-Client-Platform': 'capacitor' },
+      body: { username: 'bob_kjv', password: 'BobPassword!2026' }
+    });
+    assert.equal(bobLogin.status, 200);
+    const bobOldTok = bobLogin.json.token;
+
+    const resetInit = await req(`/api/admin/users/${bob.id}/reset-password`, {
+      method: 'POST',
+      headers: { 'X-Admin-Token': testAdminToken },
+      body: { delivery: 'code' }
+    });
+    assert.equal(resetInit.status, 200);
+    assert.equal(resetInit.json.sessionsRevoked, true);
+    assert.match(String(resetInit.json.resetCode), /^\d{6}$/);
+
+    // Bob's old JWT must now be rejected (token_version bumped)
+    const afterRevoke = await req('/api/friends', { headers: { Authorization: `Bearer ${bobOldTok}` } });
+    assert.equal(afterRevoke.status, 401);
+
+    // Generated code works in /api/auth/reset-password
+    const completeReset = await req('/api/auth/reset-password', {
+      method: 'POST',
+      body: {
+        contact: 'bob.updated@example.com',
+        resetCode: resetInit.json.resetCode,
+        newPassword: 'BobNewPassword!2026'
+      }
+    });
+    assert.equal(completeReset.status, 200);
+  } finally {
+    if (prevAdminToken === undefined) delete process.env.ADMIN_MODERATION_TOKEN;
+    else process.env.ADMIN_MODERATION_TOKEN = prevAdminToken;
   }
 });

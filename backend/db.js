@@ -1272,11 +1272,11 @@ const memoryDb = {
     return data.custom_courses.filter(c => c.user_id === userId);
   },
 
-  // SEC-17: Min 3 chars, capped at 15 results, excludes blocked users, strips private fields
+  // SEC-17: Min 2 chars, capped at 15 results, excludes blocked users, strips private fields
   searchUsers(query, excludeUserId) {
     const data = readDb();
     const q = String(query || '').trim().toLowerCase();
-    if (q.length < 3) return [];
+    if (q.length < 2) return [];
     const blocked = getBlockedUserIdSet(data, excludeUserId);
     return data.users
       .filter(
@@ -1851,6 +1851,69 @@ const memoryDb = {
   },
 
   // R2-16: Admin moderation queue & status management
+  adminListUsers(query = '') {
+    const data = readDb();
+    const q = String(query || '').trim().toLowerCase();
+    const filtered = q
+      ? data.users.filter(
+          (u) =>
+            String(u.username || '').toLowerCase().includes(q) ||
+            String(u.contact || '').toLowerCase().includes(q)
+        )
+      : data.users;
+    return [...filtered]
+      .sort((a, b) => (Number(b.xp) || 0) - (Number(a.xp) || 0) || (Number(a.id) || 0) - (Number(b.id) || 0))
+      .slice(0, 200)
+      .map((u) => ({
+        id: Number(u.id),
+        username: u.username,
+        contact: u.contact || '',
+        xp: Number(u.xp) || 0,
+        streak: Number(u.streak) || 0,
+        longest_streak: Number(u.longest_streak) || 0,
+        coins: Number(u.coins ?? u.gems) || 0,
+        levels_passed: Number(u.levels_passed) || 0,
+        duel_wins: Number(u.duel_wins) || 0,
+        last_active_date: u.last_active_date || null,
+        created_at: u.created_at || null
+      }));
+  },
+
+  adminUpdateUserEmail(userId, rawEmail) {
+    const data = readDb();
+    const uid = Number(userId);
+    const email = String(rawEmail || '').trim().toLowerCase();
+    const contactNorm = normalizeContact(email);
+    const user = data.users.find((u) => Number(u.id) === uid);
+    if (!user) return { notFound: true };
+
+    const dup = data.users.find(
+      (u) => Number(u.id) !== uid && normalizeContact(u.contact) === contactNorm
+    );
+    if (dup) {
+      return { conflict: true, error: 'That email address is already linked to another account.' };
+    }
+
+    user.contact = email;
+    writeDb(data);
+    return {
+      ok: true,
+      user: {
+        id: Number(user.id),
+        username: user.username,
+        contact: user.contact || '',
+        xp: Number(user.xp) || 0,
+        streak: Number(user.streak) || 0,
+        longest_streak: Number(user.longest_streak) || 0,
+        coins: Number(user.coins ?? user.gems) || 0,
+        levels_passed: Number(user.levels_passed) || 0,
+        duel_wins: Number(user.duel_wins) || 0,
+        last_active_date: user.last_active_date || null,
+        created_at: user.created_at || null
+      }
+    };
+  },
+
   adminGetModerationQueue() {
     const data = readDb();
     return {
@@ -2124,6 +2187,8 @@ export const db = {
   getSubmittedResponses: dispatch('getSubmittedResponses'),
   submitResponse: dispatch('submitResponse'),
   reportContent: dispatch('reportContent'),
+  adminListUsers: dispatch('adminListUsers'),
+  adminUpdateUserEmail: dispatch('adminUpdateUserEmail'),
   adminGetModerationQueue: dispatch('adminGetModerationQueue'),
   adminSetResponseStatus: dispatch('adminSetResponseStatus'),
   createResetToken: dispatch('createResetToken'),

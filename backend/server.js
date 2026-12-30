@@ -161,6 +161,7 @@ function buildOriginSets() {
     ...configured,
     'https://hidin.app',
     'https://www.hidin.app',
+    'https://hid-in.onrender.com',
     'https://hid-in-kjv.onrender.com'
   ]);
   if (!IS_PROD) {
@@ -183,6 +184,7 @@ function buildOriginSets() {
     'hidin.app',
     'www.hidin.app',
     'api.hidin.app',
+    'hid-in.onrender.com',
     'hid-in-kjv.onrender.com'
   ]);
   for (const o of deleteFormOrigins) {
@@ -236,6 +238,7 @@ export function createApp({ disableRateLimits = false } = {}) {
           connectSrc: [
             "'self'",
             process.env.PUBLIC_API_ORIGIN || 'https://api.hidin.app',
+            'https://hid-in.onrender.com',
             'https://hid-in-kjv.onrender.com'
           ].filter(Boolean),
           frameAncestors: ["'none'"],
@@ -357,6 +360,13 @@ export function createApp({ disableRateLimits = false } = {}) {
     max: 25,
     keyGenerator: clientSubnet,
     message: { error: 'Too many submissions. Please slow down and try again shortly.' }
+  });
+
+  const adminLimiter = makeLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    keyGenerator: clientSubnet,
+    message: { error: 'Too many admin requests. Please wait before retrying.' }
   });
 
   app.use('/api', globalApiLimiter);
@@ -1042,11 +1052,11 @@ export function createApp({ disableRateLimits = false } = {}) {
 
   // ------------------- USER PROFILE, SEARCH, BLOCKING & REPORTS -------------------
 
-  // SEC-17: Authenticated search only, min 3 chars, max 15 results
+  // SEC-17: Authenticated search only, min 2 chars, max 15 results
   app.get('/api/users/search', authenticateToken, asyncRoute(async (req, res) => {
     const query = String(req.query.q || '').trim();
-    if (query.length < 3) {
-      return res.status(400).json({ error: 'Search query must be at least 3 characters.' });
+    if (query.length < 2) {
+      return res.status(400).json({ error: 'Search query must be at least 2 characters.' });
     }
     const results = await db.searchUsers(query, req.user.id);
     return res.json(results);
@@ -1162,7 +1172,9 @@ export function createApp({ disableRateLimits = false } = {}) {
     });
   }));
 
-  // R2-16: Admin Moderation Endpoints (gated by constant-time X-Admin-Token)
+  // R2-16: Admin Moderation & User Management Endpoints (gated by constant-time X-Admin-Token + adminLimiter)
+  const adminEmailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
   function authenticateAdmin(req, res, next) {
     const expected = (process.env.ADMIN_MODERATION_TOKEN || '').trim();
     const provided = String(req.headers['x-admin-token'] || '').trim();
@@ -1172,11 +1184,125 @@ export function createApp({ disableRateLimits = false } = {}) {
     return next();
   }
 
-  app.get('/api/admin/moderation/queue', authenticateAdmin, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/health', adminLimiter, authenticateAdmin, asyncRoute(async (_req, res) => {
+    const users = await db.adminListUsers('');
+    return res.json({
+      ok: true,
+      usersCount: users.length,
+      emailConfigured: Boolean((process.env.RESEND_API_KEY || '').trim()),
+      storage: db.getStorageInfo(),
+      serverTime: new Date().toISOString()
+    });
+  }));
+
+  app.get('/api/admin/users', adminLimiter, authenticateAdmin, asyncRoute(async (req, res) => {
+    const query = String(req.query.q || '').trim().slice(0, 100);
+    const users = await db.adminListUsers(query);
+    return res.json({
+      users,
+      total: users.length,
+      emailConfigured: Boolean((process.env.RESEND_API_KEY || '').trim())
+    });
+  }));
+
+  app.patch('/api/admin/users/:id/email', adminLimiter, authenticateAdmin, asyncRoute(async (req, res) => {
+    const userId = Number(req.params.id);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: 'Valid numeric user ID is required.' });
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email || email.length > 120 || !adminEmailRegex.test(email)) {
+      return res.status(400).json({ error: 'A valid email address is required.' });
+    }
+    const result = await db.adminUpdateUserEmail(userId, email);
+    if (result.notFound) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    if (result.conflict) {
+      return res.status(409).json({ error: result.error || 'That email address is already linked to another account.' });
+    }
+    await db.flush();
+    console.log(`[ADMIN AUDIT] Updated email for user #${userId} (${result.user.username})`);
+    return res.json({ ok: true, user: result.user });
+  }));
+
+  app.post('/api/admin/users/:id/reset-password', adminLimiter, authenticateAdmin, asyncRoute(async (req, res) => {
+    const userId = Number(req.params.id);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: 'Valid numeric user ID is required.' });
+    }
+    const delivery = String(req.body?.delivery || 'auto').trim().toLowerCase();
+    if (!['auto', 'email', 'code'].includes(delivery)) {
+      return res.status(400).json({ error: 'Delivery must be auto, email, or code.' });
+    }
+
+    let user = await db.findUserById(userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const optionalEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (optionalEmail) {
+      if (optionalEmail.length > 120 || !adminEmailRegex.test(optionalEmail)) {
+        return res.status(400).json({ error: 'A valid email address is required.' });
+      }
+      const updated = await db.adminUpdateUserEmail(userId, optionalEmail);
+      if (updated.conflict) {
+        return res.status(409).json({ error: updated.error || 'That email address is already linked to another account.' });
+      }
+      user = await db.findUserById(userId);
+    }
+
+    const targetContact = String(user?.contact || '').trim();
+    if (!targetContact || !adminEmailRegex.test(targetContact)) {
+      return res.status(400).json({
+        error: 'This account does not have a valid email address yet. Add an email address first.'
+      });
+    }
+
+    const resetCode = generateNumericOtp();
+    await db.createResetToken(user.id, targetContact, resetCode);
+    await db.bumpTokenVersion(user.id);
+    await db.revokeAllRefreshTokensForUser(user.id);
+    await db.flush();
+
+    let emailed = false;
+    const emailConfigured = Boolean((process.env.RESEND_API_KEY || '').trim());
+    if (delivery !== 'code' && emailConfigured) {
+      const dispatch = await dispatchPasswordResetCode({ contact: targetContact, resetCode });
+      emailed = Boolean(dispatch?.delivered);
+    }
+
+    console.log(`[ADMIN AUDIT] Password reset initiated for user #${user.id} (${user.username}) delivery=${delivery} emailed=${emailed}`);
+
+    if (delivery === 'email' && !emailed) {
+      return res.status(503).json({
+        error: emailConfigured
+          ? 'Resend email delivery failed. Try "One-Time Code" instead.'
+          : 'RESEND_API_KEY is not configured on Render yet. Use "One-Time Code" instead.'
+      });
+    }
+
+    return res.json({
+      ok: true,
+      userId: user.id,
+      username: user.username,
+      contact: targetContact,
+      emailed,
+      sessionsRevoked: true,
+      expiresInMinutes: 15,
+      ...(delivery === 'code' || !emailed ? { resetCode } : {}),
+      message: emailed
+        ? `Reset email sent to ${targetContact} (valid 15 min) and old sessions signed out.`
+        : 'Generated a 15-minute one-time reset code and signed out old sessions.'
+    });
+  }));
+
+  app.get('/api/admin/moderation/queue', adminLimiter, authenticateAdmin, asyncRoute(async (_req, res) => {
     return res.json(await db.adminGetModerationQueue());
   }));
 
-  app.patch('/api/admin/moderation/responses/:id', authenticateAdmin, asyncRoute(async (req, res) => {
+  app.patch('/api/admin/moderation/responses/:id', adminLimiter, authenticateAdmin, asyncRoute(async (req, res) => {
     const status = String(req.body?.status || '').trim();
     if (!['approved', 'rejected', 'hidden'].includes(status)) {
       return res.status(400).json({ error: 'Status must be approved, rejected, or hidden.' });
