@@ -179,6 +179,9 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
     try {
       await api.blockUser(targetUsername);
       setSearchResults((prev) => prev.filter((u) => u.username.toLowerCase() !== targetUsername.toLowerCase()));
+      setComparedFriend((prev) =>
+        prev && prev.username?.toLowerCase() === targetUsername.toLowerCase() ? null : prev
+      );
       showToast(`Blocked @${targetUsername}.`, 'info');
       loadData();
     } catch (err) {
@@ -186,9 +189,9 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
     }
   };
 
-  const handleReportUser = async (targetUsername) => {
+  const handleReportUser = async (targetUsername, reason = 'Inappropriate behavior in Friends / Duels') => {
     try {
-      await api.reportContent('user', targetUsername, 'Inappropriate behavior in Friends / Duels');
+      await api.reportContent('user', targetUsername, reason);
       showToast(`Reported @${targetUsername} for moderation review.`, 'success');
     } catch (err) {
       showToast(err.message || 'Unable to submit report.', 'error');
@@ -354,14 +357,44 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                     </div>
                   </div>
 
-                  <div className="text-right shrink-0">
-                    <span className="text-sm font-black text-sanctuary-800 tabular-nums block">
-                      {activeMetricObj.format(entry)}
-                    </span>
-                    {!isMe && (
-                      <span className="text-[9px] font-bold text-brass-700 uppercase">
-                        Compare &rarr;
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="text-right">
+                      <span className="text-sm font-black text-sanctuary-800 tabular-nums block">
+                        {activeMetricObj.format(entry)}
                       </span>
+                      {!isMe && (
+                        <span className="text-[9px] font-bold text-brass-700 uppercase">
+                          Compare &rarr;
+                        </span>
+                      )}
+                    </div>
+                    {!isMe && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleReportUser(entry.username, 'Inappropriate behavior on Friends leaderboard');
+                          }}
+                          title={`Report @${entry.username}`}
+                          aria-label={`Report @${entry.username}`}
+                          className="p-1.5 bg-parchment-200/80 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
+                        >
+                          <Flag className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleBlockUser(entry.username);
+                          }}
+                          title={`Block @${entry.username}`}
+                          aria-label={`Block @${entry.username}`}
+                          className="p-1.5 bg-parchment-200/80 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -599,9 +632,9 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
               return (
                 <div key={c.id} className="p-4 card-heirloom rounded-2xl text-xs space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
                       <Swords className="w-4 h-4 text-sanctuary-700 shrink-0" />
-                      <span className="font-display font-bold text-ink-900 text-sm">
+                      <span className="font-display font-bold text-ink-900 text-sm truncate">
                         vs {opponentName}
                       </span>
                       {c.category_title && (
@@ -610,9 +643,33 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                         </span>
                       )}
                     </div>
-                    <span className={`px-2 py-0.5 rounded-md font-bold uppercase text-[9px] ${badgeColor}`}>
-                      {statusLabel || c.status}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`px-2 py-0.5 rounded-md font-bold uppercase text-[9px] ${badgeColor}`}>
+                        {statusLabel || c.status}
+                      </span>
+                      {opponentName && opponentName.toLowerCase() !== myName && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleReportUser(opponentName, `Inappropriate conduct in 1v1 duel #${c.id}`)}
+                            title={`Report @${opponentName}`}
+                            aria-label={`Report @${opponentName}`}
+                            className="p-1.5 bg-parchment-100 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg border border-parchment-200"
+                          >
+                            <Flag className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleBlockUser(opponentName)}
+                            title={`Block @${opponentName}`}
+                            aria-label={`Block @${opponentName}`}
+                            className="p-1.5 bg-parchment-100 hover:bg-wax-50 text-ink-500 hover:text-wax-700 rounded-lg border border-parchment-200"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   {isCompleted && (
@@ -644,22 +701,40 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
                   )}
 
                   {isNeedsMyResponse && (
-                    <div className="p-2.5 bg-brass-50 rounded-xl border border-brass-200 flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-ink-900 font-bold">
-                        {c.challenger_username} challenged you!
-                      </span>
-                      <div className="flex gap-1.5">
+                    <div className="p-2.5 bg-brass-50 rounded-xl border border-brass-200 space-y-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[11px] text-ink-900 font-bold">
+                          {c.challenger_username} challenged you!
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => handleAcceptChallenge(c)}
+                            className="px-3 py-1 btn-sanctuary font-bold text-xs rounded-lg"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            onClick={() => handleDeclineChallenge(c.id)}
+                            className="px-2 py-1 bg-parchment-200 text-ink-600 font-bold text-xs rounded-lg"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-1.5 border-t border-brass-200/70">
                         <button
-                          onClick={() => handleAcceptChallenge(c)}
-                          className="px-3 py-1 btn-sanctuary font-bold text-xs rounded-lg"
+                          type="button"
+                          onClick={() => handleReportUser(c.challenger_username, `Unwanted or abusive duel invite #${c.id}`)}
+                          className="px-2 py-1 bg-white/80 hover:bg-wax-50 text-ink-600 hover:text-wax-700 border border-parchment-300 rounded-lg text-[10px] font-bold flex items-center gap-1"
                         >
-                          Accept
+                          <Flag className="w-3 h-3" /> Report Invite
                         </button>
                         <button
-                          onClick={() => handleDeclineChallenge(c.id)}
-                          className="px-2 py-1 bg-parchment-200 text-ink-600 font-bold text-xs rounded-lg"
+                          type="button"
+                          onClick={() => handleBlockUser(c.challenger_username)}
+                          className="px-2 py-1 bg-wax-50 hover:bg-wax-100 text-wax-700 border border-wax-500/30 rounded-lg text-[10px] font-bold flex items-center gap-1"
                         >
-                          Decline
+                          <Ban className="w-3 h-3" /> Block User
                         </button>
                       </div>
                     </div>
@@ -764,23 +839,44 @@ export default function HeadToHeadView({ user, onOpenAuth, onStartDuelLesson, du
               })}
             </div>
 
-            <div className="flex gap-2 pt-1">
-              <button
-                onClick={() => {
-                  const target = comparedFriend.username;
-                  setComparedFriend(null);
-                  handleOpenChallengeModal(target);
-                }}
-                className="flex-1 py-3 btn-sanctuary rounded-xl font-black text-xs flex items-center justify-center gap-1.5"
-              >
-                <Swords className="w-4 h-4 text-brass-200" /> Challenge to 1v1 Duel
-              </button>
-              <button
-                onClick={() => setComparedFriend(null)}
-                className="px-4 py-3 bg-parchment-200 text-ink-800 rounded-xl font-bold text-xs"
-              >
-                Close
-              </button>
+            <div className="space-y-2 pt-1">
+              <div className="flex gap-2">
+                <button
+                  onClick={() => {
+                    const target = comparedFriend.username;
+                    setComparedFriend(null);
+                    handleOpenChallengeModal(target);
+                  }}
+                  className="flex-1 py-3 btn-sanctuary rounded-xl font-black text-xs flex items-center justify-center gap-1.5"
+                >
+                  <Swords className="w-4 h-4 text-brass-200" /> Challenge to 1v1 Duel
+                </button>
+                <button
+                  onClick={() => setComparedFriend(null)}
+                  className="px-4 py-3 bg-parchment-200 text-ink-800 rounded-xl font-bold text-xs"
+                >
+                  Close
+                </button>
+              </div>
+              {comparedFriend.username &&
+                comparedFriend.username.toLowerCase() !== (user?.username || '').toLowerCase() && (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleReportUser(comparedFriend.username, 'Reported from Head-to-Head Compare modal')}
+                      className="flex-1 py-2 bg-parchment-100 hover:bg-parchment-200 text-ink-600 rounded-xl font-bold text-[11px] flex items-center justify-center gap-1.5"
+                    >
+                      <Flag className="w-3.5 h-3.5" /> Report User
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleBlockUser(comparedFriend.username)}
+                      className="flex-1 py-2 bg-wax-50 hover:bg-wax-100 text-wax-700 border border-wax-500/30 rounded-xl font-bold text-[11px] flex items-center justify-center gap-1.5"
+                    >
+                      <Ban className="w-3.5 h-3.5" /> Block User
+                    </button>
+                  </div>
+                )}
             </div>
           </div>
         </div>

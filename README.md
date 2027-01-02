@@ -1,109 +1,82 @@
-# Sword of the Spirit (KJV)
-### Fundamental Independent Baptist Scripture Memory & Soulwinning Training App
+# Hid In — KJV Scripture Memory
 
-A Duolingo-style, gamified Scripture memory and soulwinning preparation app built strictly on the **King James Version (KJV)** of the Holy Bible.
+> *"Thy word have I hid in mine heart, that I might not sin against thee."* — Psalm 119:11 (KJV)
+
+A structured, gamified Scripture memory and soulwinning training application built exclusively on the **King James Version (KJV)** of the Holy Bible for Web (PWA), Android (Google Play / Capacitor), and iOS (App Store / Capacitor).
 
 ---
 
 ## Key Features
 
-1. **Pathway of Salvation (Duolingo Style)**:
-   - **Unit 1: The Romans Road** (Romans 3:10, 3:23, 6:23, 5:8, 10:9, 10:10, 10:13)
-   - **Unit 2: Grace vs Works** (Ephesians 2:8-9, Titus 3:5, Galatians 2:16)
-   - **Unit 3: The Deity of Jesus Christ** (John 1:1, 1:14, 14:6, 1 Timothy 3:16, Acts 4:12)
-   - **Unit 4: Eternal Security (Once Saved, Always Saved)** (1 John 5:13, John 10:28-29, John 5:24)
-   - **Unit 5: The Judgment & Lake of Fire** (Revelation 20:12, 20:15, Hebrews 9:27)
-   - **Unit 6: The Soulwinner's Mandate** (Proverbs 11:30, Daniel 12:3, Matthew 28:19-20)
+1. **Structured KJV Learning Journeys & Custom Courses**:
+   - **Soulwinning & Salvation Pathways**: Romans Road, Grace vs. Works, Deity of Jesus Christ, Eternal Security, The Judgment & Lake of Fire, and The Soulwinner's Mandate.
+   - **Chapter-by-Chapter Tracks & Optional Chapter Recaps**: Progressive 8-lesson units with built-in recaps of previously learned verses and same-chapter sequence drills.
+   - **Custom Course Builder**: Search any passage in the full KJV Bible (`kjv-bible.json`), build custom courses, and weave in previously learned or hard review verses.
 
-2. **Gamification & Mechanics**:
-   - **Daily Challenge & Streaks**: Continuous flame counter (🔥) rewarding daily fidelity.
-   - **Talents (Gems 💎) & XP (⚡)**: Earned through faithful practice and scripture defense.
-   - **No Punitive Heart Loss**: No hearts system! Users never lose points or get locked out for mistakes. Incorrect answers loop back to the end of the lesson so they master the scripture before finishing.
-   - **Replayability**: Any completed challenge or lesson can be repeated anytime.
+2. **Interactive Scripture Drill Modes**:
+   - **Reference Match & Reverse Reference**: Match KJV scripture texts to exact citations from the same chapter.
+   - **Fill in the Blank & Phrase Completion**: Strengthen phrase-by-phrase recall.
+   - **Word Bank Assembly (Smart Word Freeze)**: Reconstruct phrases and full verses while retaining correctly ordered runs on retries.
+   - **Biblical Verse Ordering & First-Letter Recitation**: Build sequential chapter fluency and full-verse recall.
+   - **"What's Your Response?" (Evangelism Roleplay)**: Answer real-world gospel questions with KJV scripture and submit moderated community KJV verses.
 
-3. **5 Scripture Challenge Game Modes**:
-   - **Reference Match ("Where is this verse?")**: Given the passage text, choose the correct KJV citation.
-   - **Fill in the Blank**: Tap the missing key theological words.
-   - **Word Bank / Scramble**: Reconstruct the exact King James verse phrase by phrase.
-   - **Repeat Entire Verse (Full Recitation)**: Unlocks only after learning a verse for at least 2 days; uses first-letter rapid recall (capped at 1 per session).
-   - **"What's Your Response?" (Evangelism Roleplay)**: Real-life objections asked by unbelievers answered solely with multiple choice KJV scripture passages.
+3. **Encouraging Gamification (100% Free — Zero IAP)**:
+   - **Cumulative XP, Coins & Daily Streaks**: Earn XP for friend rankings and free Coins for Streak Freezes and Streak Restores.
+   - **No Punitive Hearts**: Incorrect answers loop back for mastery without locking you out.
+   - **Weak Verses Review Deck & Pocket Witness**: Automatically tracks verses needing review alongside a quick-reference evangelism drawer.
 
-4. **Community Verse Submissions**:
-   - Users can suggest additional KJV verses to answer specific questions in "What's Your Response?" to enrich the soulwinning defense pool.
+4. **Friends Leaderboard, 1v1 Duels & Community Safety**:
+   - Search believers by username, compare lifetime metrics (XP, Study Time, Levels Passed, Accuracy, Streak, Verses, Duel Wins), and compete in 1v1 Scripture Duels.
+   - Built-in **Report & Block** controls across friend search, incoming duel invites, duel cards, leaderboard rows, comparison modals, profiles, and community responses.
 
-5. **Soulwinner's Pocket Witness Tool**:
-   - A quick-reference lookup drawer organized by soulwinning topic with large font and 1-tap copy, designed for door-to-door or street evangelism.
-
-6. **Custom Review Deck ("Weak Verses")**:
-   - Verses where mistakes were made are automatically collected in a dedicated practice deck until mastered.
-
-7. **Friends & 1v1 Verse Memory Duels**:
-   - Search other believers by unique username.
-   - View their Duolingo-style public profile (Streak, Gems, XP, Verses Memorized, Badges).
-   - Challenge friends to a 5-verse head-to-head memory duel.
-
-8. **Frictionless Authentication**:
-   - Register with a unique username, password, and SMS phone number or email.
-   - Persistent login: users stay logged in across sessions (stored in local storage).
-   - Password reset via 6-digit confirmation code.
+5. **Security, Privacy & Cross-Device Cloud Sync**:
+   - **Normalized 13-Table PostgreSQL Backend (Neon)**: ACID-transactional persistence across `users`, `refresh_tokens`, `completed_lessons`, `lesson_failed_attempts`, `user_progress`, `daily_study_time`, `custom_courses`, `friends`, `challenges`, `submitted_responses`, `user_blocks`, `content_reports`, and `device_transfer_codes` with `ON DELETE CASCADE`.
+   - **Hardened Auth**: `HttpOnly; Secure; SameSite=Lax` cookies on Web; hardware-backed iOS Keychain / Android Keystore tokens on native Capacitor apps; 8-character single-use cross-device transfer codes; out-of-band email password resets via Resend.
+   - **Full Account Deletion**: Available both in-app (Profile &rarr; Delete Account) and via the public `/delete-account` web portal.
 
 ---
 
-## Platform Deployment: Android APK & iOS Web App
+## Local Development
 
-### Option A: Progressive Web App (PWA) — Zero Installation Warnings
-1. Open the app in Safari on iOS: Tap **Share** &rarr; **Add to Home Screen**.
-2. Open in Google Chrome on Android: Tap the **Install App** banner.
-3. **No security warnings, no sideload flags, works completely offline.**
-
-### Option B: Native Android APK
-The project includes a Capacitor-configured Android project under `frontend/android`.
-To build the `.apk`:
-```powershell
-$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-$env:ANDROID_HOME = "C:\Users\andre\AppData\Local\Android\Sdk"
-cd frontend/android
-./gradlew assembleDebug
-```
-Output APK is located at:
-`frontend/android/app/build/outputs/apk/debug/app-debug.apk`
-
----
-
-## How to Get Google Play Approved & Avoid Installation Warnings
-
-When self-distributing raw `.apk` files outside the Google Play Store, Android displays a *"Blocked by Play Protect"* or *"File might be harmful"* warning because the APK lacks Google Play developer verification.
-
-To bypass or eliminate this warning:
-
-### 1. Release Keystore Signing (Crucial)
-Debug APKs always trigger warnings. Build a release APK signed with your own private cryptographic keystore:
-```powershell
-keytool -genkey -v -keystore sword-release-key.jks -keyalg RSA -keysize 2048 -validity 10000 -alias sword-key
-```
-
-### 2. Submit to Google Play Protect for Whitelisting (Free)
-If you wish to distribute the APK directly from your church or ministry website:
-- Visit Google's [Play Protect Whitelisting Portal](https://support.google.com/googleplay/android-developer/contact/protectappeals).
-- Submit your signed APK download link. Google scans the file, confirms it is clean of malware, and removes the Play Protect warning flag for all Android users.
-
-### 3. Google Play Store Submission
-To publish officially on Google Play:
-1. Register a Google Play Developer Account at `play.google.com/console` ($25 one-time fee).
-2. Generate an Android App Bundle (`.aab`):
+1. **Install dependencies**:
    ```powershell
-   ./gradlew bundleRelease
+   npm --prefix frontend install
+   npm --prefix backend install
    ```
-3. Create your store listing with screenshots and privacy policy.
-4. Upload to **Internal Testing** or **Production Track** for automated Google Play approval.
-
----
-
-## Running the Application Locally
-
-1. **Start the API & Web App**:
+2. **Start the backend API** (uses PostgreSQL when `DATABASE_URL` is configured, or local fallback for dev):
    ```powershell
    cd backend
    node server.js
    ```
-2. Open `http://localhost:4000/` in any browser or mobile browser on your local network.
+3. **Start the Vite dev server**:
+   ```powershell
+   npm --prefix frontend run dev
+   ```
+4. **Run automated test suites & security checks**:
+   ```powershell
+   npm run test:security
+   npx --prefix frontend vitest run
+   npm --prefix frontend run build
+   ```
+
+---
+
+## Platform Deployment: Web, Android & iOS
+
+### Web (Render Starter + Neon PostgreSQL)
+See [FREE_HOSTING_GUIDE.md](FREE_HOSTING_GUIDE.md) for the full Render + Neon PostgreSQL deployment and custom domain (`hidin.app` / `api.hidin.app`) setup guide.
+
+### Android (Capacitor — API 36 / Google Play)
+Release builds require signing credentials (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` or `frontend/android/keystore.properties`). Gradle fails fast if release signing is missing.
+
+- **Signed Release AAB + APK** (default mode, verified via `apksigner verify --verbose` and deployed to `C:\Users\andre\OneDrive\Documents\APKs\`):
+  ```powershell
+  .\build-apk.ps1 -Mode Release
+  ```
+- **Local Debug APK**:
+  ```powershell
+  .\build-apk.ps1 -Mode Debug
+  ```
+
+### iOS (Capacitor — Xcode 26 / iOS 26 SDK via GitHub Actions)
+Native iOS archives (`.ipa`) and automated TestFlight uploads run on GitHub Actions `macos-26` via `.github/workflows/mobile-release.yml` with `PrivacyInfo.xcprivacy` verification and App Store Connect API key upload.

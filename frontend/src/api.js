@@ -66,8 +66,64 @@ function generateClientEventId() {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
       return crypto.randomUUID();
     }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
   } catch {}
-  return `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function sanitizeUserForStorage(user) {
+  if (!user || typeof user !== 'object') return user;
+  const {
+    contact: _c,
+    email: _e,
+    phone: _ph,
+    password_hash: _p,
+    local_pw_hash: _lp,
+    ...safeUser
+  } = user;
+  return safeUser;
+}
+
+function scrubLegacyLocalStoragePii() {
+  try {
+    const rawUser = getLocalData(STORAGE_KEYS.USER, null);
+    if (rawUser && typeof rawUser === 'object') {
+      setLocalData(STORAGE_KEYS.USER, sanitizeUserForStorage(rawUser));
+    }
+    const rawOfflineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, null);
+    if (Array.isArray(rawOfflineUsers)) {
+      setLocalData(
+        STORAGE_KEYS.OFFLINE_USERS,
+        rawOfflineUsers.map((u) => sanitizeUserForStorage(u))
+      );
+    }
+    const rawSavedAccounts = getLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, null);
+    if (Array.isArray(rawSavedAccounts)) {
+      setLocalData(
+        STORAGE_KEYS.SAVED_ACCOUNTS,
+        rawSavedAccounts
+          .filter((a) => a && a.username)
+          .map((a) => {
+            const clean = sanitizeUserForStorage(a);
+            return {
+              username: clean.username,
+              ...(clean.lastUsedAt ? { lastUsedAt: clean.lastUsedAt } : {})
+            };
+          })
+      );
+    }
+  } catch {}
 }
 
 function enqueuePendingCompletion(ownerKey, entry) {
@@ -149,7 +205,9 @@ function saveRecentAccount(username) {
     localStorage.setItem(STORAGE_KEYS.LAST_USERNAME, cleanUser);
   } catch {}
   const list = getLocalData(STORAGE_KEYS.SAVED_ACCOUNTS, []);
-  const filtered = list.filter(a => a?.username && a.username.toLowerCase() !== cleanUser.toLowerCase());
+  const filtered = list
+    .filter(a => a?.username && a.username.toLowerCase() !== cleanUser.toLowerCase())
+    .map(a => ({ username: a.username, ...(a.lastUsedAt ? { lastUsedAt: a.lastUsedAt } : {}) }));
   filtered.unshift({
     username: cleanUser,
     lastUsedAt: new Date().toISOString()
@@ -776,7 +834,7 @@ function syncUserToOfflineDb(user, extra = {}) {
   const idx = offlineUsers.findIndex(
     u => u.username && u.username.toLowerCase() === user.username.toLowerCase()
   );
-  const existing = idx >= 0 ? offlineUsers[idx] : {};
+  const existing = idx >= 0 ? sanitizeUserForStorage(offlineUsers[idx]) : {};
   const knownIdsSet = new Set(
     [
       ...(Array.isArray(existing.known_ids) ? existing.known_ids : []),
@@ -787,14 +845,12 @@ function syncUserToOfflineDb(user, extra = {}) {
       .filter(v => v !== undefined && v !== null)
       .map(v => String(v))
   );
-  const mergedRecord = {
+  const mergedRecord = sanitizeUserForStorage({
     ...existing,
     id: user.id ?? existing.id ?? Date.now(),
     known_ids: Array.from(knownIdsSet),
     username: user.username,
-    contact: extra.contact ?? user.contact ?? existing.contact ?? '',
     isGuest: user.isGuest ?? existing.isGuest ?? false,
-    local_pw_hash: extra.local_pw_hash ?? existing.local_pw_hash ?? null,
     synced_to_server: extra.synced_to_server ?? existing.synced_to_server ?? false,
     streak: user.streak ?? existing.streak ?? 0,
     longest_streak: Math.max(user.longest_streak || 0, existing.longest_streak || 0, user.streak || 0),
@@ -817,7 +873,7 @@ function syncUserToOfflineDb(user, extra = {}) {
     verses_mastered: Math.max(user.verses_mastered || 0, existing.verses_mastered || 0),
     duel_wins: Math.max(user.duel_wins || 0, existing.duel_wins || 0),
     created_at: user.created_at ?? existing.created_at ?? new Date().toISOString()
-  };
+  });
 
   if (idx >= 0) {
     offlineUsers[idx] = mergedRecord;
@@ -902,13 +958,14 @@ function evaluateAndSaveStreak(user, isActivity = false, todayStr = getLocalDate
     last_active_date: finalLastActive
   });
 
-  setLocalData(STORAGE_KEYS.USER, updatedUser);
+  api.setUser(updatedUser);
   syncUserToOfflineDb(updatedUser);
-  return updatedUser;
+  return sanitizeUserForStorage(updatedUser);
 }
 
 export const api = {
   async initSession() {
+    scrubLegacyLocalStoragePii();
     await hydrateNativeTokens();
   },
 
@@ -944,8 +1001,7 @@ export const api = {
   setUser(user) {
     if (user) {
       // Never persist sensitive contact PII or password hashes into localStorage
-      const { contact: _c, password_hash: _p, local_pw_hash: _lp, ...safeUser } = user;
-      setLocalData(STORAGE_KEYS.USER, safeUser);
+      setLocalData(STORAGE_KEYS.USER, sanitizeUserForStorage(user));
     } else {
       localStorage.removeItem(STORAGE_KEYS.USER);
     }
@@ -1033,7 +1089,7 @@ export const api = {
       const key = acc.username.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      merged.push({ username: acc.username, contact: acc.contact || '' });
+      merged.push({ username: acc.username });
     }
     return merged.slice(0, 6);
   },
@@ -1215,6 +1271,17 @@ export const api = {
     const ownerKey = getUserActivityKey(user);
     const localDate = getLocalDateString();
 
+    let serverRes = null;
+    try {
+      serverRes = await this.request('/lessons/pass-by-attempts', {
+        method: 'POST',
+        body: JSON.stringify({ lessonId, score, localDate })
+      });
+    } catch (err) {
+      if (err?.isServerError) throw err;
+      console.warn('Syncing pass-by-attempts to cloud deferred:', err);
+    }
+
     const completed = getLocalData(STORAGE_KEYS.OFFLINE_COMPLETED, []);
     const existingIdx = completed.findIndex(
       c => c.lesson_id === lessonId && recordBelongsToUser(c, user)
@@ -1243,20 +1310,14 @@ export const api = {
     this.clearUnitExamFailedAttempts(lessonId);
 
     if (user) {
-      user = enrichUserWithLocalStats(user);
-      setLocalData(STORAGE_KEYS.USER, user);
+      user = sanitizeUserForStorage(enrichUserWithLocalStats(user));
+      this.setUser(user);
       syncUserToOfflineDb(user);
-      markPendingCloudSync(user);
-    }
-
-    try {
-      const res = await this.request('/lessons/pass-by-attempts', {
-        method: 'POST',
-        body: JSON.stringify({ lessonId, score, localDate })
-      });
-      if (res && user) clearPendingCloudSync(user);
-    } catch (e) {
-      console.warn('Syncing pass-by-attempts to cloud deferred:', e);
+      if (serverRes) {
+        clearPendingCloudSync(user);
+      } else {
+        markPendingCloudSync(user);
+      }
     }
 
     return { passed: true, passedByAttempts: true, user };
@@ -1388,43 +1449,51 @@ export const api = {
     const restoredStreak = activeToday ? lostStreak + 1 : lostStreak;
     const restoredLastActive = activeToday ? localDate : addCalendarDays(localDate, -1);
 
+    let res = null;
+    try {
+      res = await this.request('/streak/repair', {
+        method: 'POST',
+        body: JSON.stringify({ localDate })
+      });
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
+
     const dates = getHarvestedDatesForUser(user);
     for (let i = 0; i < restoredStreak; i++) {
       dates.push(addCalendarDays(restoredLastActive, -i));
     }
     saveActivityDatesForUser(user, dates);
 
+    if (res?.user) {
+      const synced = sanitizeUserForStorage(
+        enrichUserWithLocalStats({ ...user, ...res.user, coins_updated_at: Date.now() })
+      );
+      this.setUser(synced);
+      syncUserToOfflineDb(synced);
+      clearPendingCloudSync(synced);
+      return { message: res.message, user: synced };
+    }
+
     const nextCoins = currentCoins - STREAK_KEEP_COST;
     const nowTs = Date.now();
-    user = enrichUserWithLocalStats({
-      ...user,
-      coins: nextCoins,
-      gems: nextCoins,
-      streak: restoredStreak,
-      longest_streak: Math.max(user.longest_streak || 0, restoredStreak),
-      last_active_date: restoredLastActive,
-      lost_streak: 0,
-      lost_streak_date: null,
-      coins_updated_at: nowTs,
-      gems_updated_at: nowTs
-    });
-    setLocalData(STORAGE_KEYS.USER, user);
+    user = sanitizeUserForStorage(
+      enrichUserWithLocalStats({
+        ...user,
+        coins: nextCoins,
+        gems: nextCoins,
+        streak: restoredStreak,
+        longest_streak: Math.max(user.longest_streak || 0, restoredStreak),
+        last_active_date: restoredLastActive,
+        lost_streak: 0,
+        lost_streak_date: null,
+        coins_updated_at: nowTs,
+        gems_updated_at: nowTs
+      })
+    );
+    this.setUser(user);
     syncUserToOfflineDb(user);
     markPendingCloudSync(user);
-
-    try {
-      const res = await this.request('/streak/repair', {
-        method: 'POST',
-        body: JSON.stringify({ localDate })
-      });
-      if (res?.user) {
-        const synced = enrichUserWithLocalStats({ ...user, ...res.user, coins_updated_at: Date.now() });
-        setLocalData(STORAGE_KEYS.USER, synced);
-        syncUserToOfflineDb(synced);
-        clearPendingCloudSync(synced);
-        return { message: res.message, user: synced };
-      }
-    } catch {}
 
     return { message: `Your ${user.streak}-day streak has been restored!`, user };
   },
@@ -1438,33 +1507,41 @@ export const api = {
       throw new Error(`You need ${STREAK_KEEP_COST} coins to get a Streak Freeze.`);
     }
 
-    const nextCoins = currentCoins - STREAK_KEEP_COST;
-    const nowTs = Date.now();
-    user = enrichUserWithLocalStats({
-      ...user,
-      coins: nextCoins,
-      gems: nextCoins,
-      streak_freezes: (user.streak_freezes || 0) + 1,
-      coins_updated_at: nowTs,
-      gems_updated_at: nowTs
-    });
-    setLocalData(STORAGE_KEYS.USER, user);
-    syncUserToOfflineDb(user);
-    markPendingCloudSync(user);
-
+    let res = null;
     try {
-      const res = await this.request('/streak/buy-freeze', {
+      res = await this.request('/streak/buy-freeze', {
         method: 'POST',
         body: JSON.stringify({})
       });
-      if (res?.user) {
-        const synced = enrichUserWithLocalStats({ ...user, ...res.user, coins_updated_at: Date.now() });
-        setLocalData(STORAGE_KEYS.USER, synced);
-        syncUserToOfflineDb(synced);
-        clearPendingCloudSync(synced);
-        return { message: res.message, user: synced };
-      }
-    } catch {}
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
+
+    if (res?.user) {
+      const synced = sanitizeUserForStorage(
+        enrichUserWithLocalStats({ ...user, ...res.user, coins_updated_at: Date.now() })
+      );
+      this.setUser(synced);
+      syncUserToOfflineDb(synced);
+      clearPendingCloudSync(synced);
+      return { message: res.message, user: synced };
+    }
+
+    const nextCoins = currentCoins - STREAK_KEEP_COST;
+    const nowTs = Date.now();
+    user = sanitizeUserForStorage(
+      enrichUserWithLocalStats({
+        ...user,
+        coins: nextCoins,
+        gems: nextCoins,
+        streak_freezes: (user.streak_freezes || 0) + 1,
+        coins_updated_at: nowTs,
+        gems_updated_at: nowTs
+      })
+    );
+    this.setUser(user);
+    syncUserToOfflineDb(user);
+    markPendingCloudSync(user);
 
     return { message: 'Streak Freeze equipped! Your streak is protected if you miss a day.', user };
   },
@@ -1472,8 +1549,8 @@ export const api = {
   async dismissLostStreak() {
     let user = this.getUser();
     if (!user) return null;
-    user = { ...user, lost_streak: 0, lost_streak_date: null };
-    setLocalData(STORAGE_KEYS.USER, user);
+    user = sanitizeUserForStorage({ ...user, lost_streak: 0, lost_streak_date: null });
+    this.setUser(user);
     syncUserToOfflineDb(user);
     try {
       await this.request('/streak/dismiss-lost', { method: 'POST', body: JSON.stringify({}) });
@@ -2030,7 +2107,7 @@ export const api = {
       if (!serverUser || !serverUser.username) {
         updateStoredSyncMeta({
           status: 'offline',
-          lastError: 'Cloud server is waking up or unreachable. Your progress is safely saved locally and will retry.'
+          lastError: 'Unable to reach the cloud server right now. Your progress is safely saved locally and will retry.'
         });
         return { ok: false, offline: true, user: activeLocal, pulledUpdates: false, pushedUpdates: false };
       }
@@ -2721,8 +2798,8 @@ export const api = {
       }
       setLocalData(STORAGE_KEYS.OFFLINE_PROGRESS, progress);
       if (user) {
-        user = enrichUserWithLocalStats(user);
-        setLocalData(STORAGE_KEYS.USER, user);
+        user = sanitizeUserForStorage(enrichUserWithLocalStats(user));
+        this.setUser(user);
         syncUserToOfflineDb(user);
       }
     }
@@ -3010,30 +3087,7 @@ export const api = {
       };
     }
 
-    const offlineUsers = getLocalData(STORAGE_KEYS.OFFLINE_USERS, []);
-    const match = offlineUsers.find(u => u.username && u.username.toLowerCase() === trimmed.toLowerCase());
-    if (match) {
-      const coins = getCoinsValue(match);
-      return {
-        id: match.id,
-        username: match.username,
-        streak: match.streak || 0,
-        longest_streak: match.longest_streak || match.streak || 0,
-        xp: match.xp || 0,
-        coins,
-        gems: coins,
-        total_time_seconds: match.total_time_seconds || 0,
-        levels_passed: match.levels_passed || 0,
-        avg_accuracy: match.avg_accuracy || 0,
-        verses_practiced: match.verses_practiced || 0,
-        verses_mastered: match.verses_mastered || 0,
-        duel_wins: match.duel_wins || 0,
-        totalVersesPracticed: match.verses_practiced || 0,
-        masteredVerses: match.verses_mastered || 0,
-        badges: []
-      };
-    }
-
+    // R3-06: Never expose other local accounts from OFFLINE_USERS on shared devices
     throw new Error('User not found');
   },
 
@@ -3182,6 +3236,17 @@ export const api = {
       throw new Error('You cannot add yourself as a friend.');
     }
 
+    // R3-06: Call server BEFORE committing local state; always propagate server rejections
+    let serverRes = null;
+    try {
+      serverRes = await this.request('/friends/add', {
+        method: 'POST',
+        body: JSON.stringify({ friendUsername: trimmed })
+      });
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
+
     const friends = getLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, []);
     let existing = friends.find(
       f =>
@@ -3208,23 +3273,19 @@ export const api = {
         duel_wins: 0
       };
       friends.push(existing);
-      setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
     }
 
-    try {
-      const res = await this.request('/friends/add', {
-        method: 'POST',
-        body: JSON.stringify({ friendUsername: trimmed })
+    if (serverRes && serverRes.friend) {
+      Object.assign(existing, sanitizeUserForStorage(serverRes.friend), {
+        owner_username: ownerKey,
+        coins: getCoinsValue(serverRes.friend)
       });
-      if (res && res.friend) {
-        Object.assign(existing, res.friend, { owner_username: ownerKey, coins: getCoinsValue(res.friend) });
-        setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
-        return res;
-      }
-    } catch (err) {
-      console.log('Server friend add error, local friend preserved:', err);
+      setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
+      return serverRes;
     }
 
+    setLocalData(STORAGE_KEYS.OFFLINE_FRIENDS, friends);
+    if (serverRes) return serverRes;
     return { message: `Added ${trimmed} as a friend!`, friend: existing };
   },
 
@@ -3316,58 +3377,92 @@ export const api = {
   async completeChallenge(challengeId, score, timeSeconds = 30) {
     const localDate = getLocalDateString();
     const safeTime = typeof timeSeconds === 'number' && timeSeconds > 0 ? Math.round(timeSeconds) : 30;
-    const studyResult = this.recordDailyStudyTime(safeTime, localDate);
-    const dailyBonusXp = studyResult.hitTenMinBonus ? DAILY_STUDY_GOAL_BONUS_XP : 0;
+    const preUser = this.getUser();
+    const username = preUser ? preUser.username : '';
+    const studyPreview = this.previewDailyMilestones(safeTime, { includeLesson: false, dateOverride: localDate });
 
-    let user = this.recordDailyActivity(localDate) || this.getUser();
-    if (user) {
-      const nextAccCount = (user.accuracy_count || 0) + 1;
-      const nextAccSum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
-      const nextCoins = getCoinsValue(user) + DUEL_REWARDS.PARTICIPATION_COINS;
-      const nowTs = Date.now();
-      user = enrichUserWithLocalStats({
-        ...user,
-        xp: (user.xp || 0) + DUEL_REWARDS.PARTICIPATION_XP + dailyBonusXp,
-        coins: nextCoins,
-        gems: nextCoins,
-        coins_updated_at: nowTs,
-        gems_updated_at: nowTs,
-        total_time_seconds: (user.total_time_seconds || 0) + safeTime,
-        accuracy_sum: nextAccSum,
-        accuracy_count: nextAccCount,
-        avg_accuracy: Math.round(nextAccSum / nextAccCount)
-      });
-      setLocalData(STORAGE_KEYS.USER, user);
-      syncUserToOfflineDb(user);
-      markPendingCloudSync(user);
-    }
-    const username = user ? user.username : '';
+    // R3-06: Call server BEFORE mutating local state; always propagate server rejections
+    let res = null;
     try {
-      const res = await this.request(`/challenges/${challengeId}/complete`, {
+      res = await this.request(`/challenges/${challengeId}/complete`, {
         method: 'POST',
         body: JSON.stringify({
           score,
           timeSeconds: safeTime,
           username,
           localDate,
-          hitDailyTenMinBonus: studyResult.hitTenMinBonus
+          hitDailyTenMinBonus: studyPreview.hitDailyTenMinBonus
         })
       });
-      if (res) {
-        if (res.user && user && (!res.user.username || res.user.username.toLowerCase() === user.username.toLowerCase())) {
-          const reconciled = this.reconcileServerUser(res.user);
-          if ((res.user.xp || 0) < (user.xp || 0)) {
-            this.pushLocalStatsToServer(reconciled || user, { retries: 1 }).catch(() => {});
-          } else {
-            clearPendingCloudSync(reconciled || user);
-          }
+    } catch (err) {
+      if (err?.isServerError) throw err;
+    }
+
+    const studyResult = this.recordDailyStudyTime(safeTime, localDate);
+    const dailyBonusXp = studyResult.hitTenMinBonus ? DAILY_STUDY_GOAL_BONUS_XP : 0;
+
+    if (res) {
+      let user = this.recordDailyActivity(localDate) || this.getUser();
+      if (res.user && user && (!res.user.username || res.user.username.toLowerCase() === user.username.toLowerCase())) {
+        const reconciled = this.reconcileServerUser(res.user);
+        if ((res.user.xp || 0) < (user.xp || 0)) {
+          this.pushLocalStatsToServer(reconciled || user, { retries: 1 }).catch(() => {});
+        } else {
+          clearPendingCloudSync(reconciled || user);
         }
-        return {
-          ...res,
-          hitDailyTenMinBonus: studyResult.hitTenMinBonus
-        };
+      } else if (user) {
+        const nextAccCount = (user.accuracy_count || 0) + 1;
+        const nextAccSum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
+        const nextCoins = getCoinsValue(user) + DUEL_REWARDS.PARTICIPATION_COINS;
+        const nowTs = Date.now();
+        user = sanitizeUserForStorage(
+          enrichUserWithLocalStats({
+            ...user,
+            xp: (user.xp || 0) + DUEL_REWARDS.PARTICIPATION_XP + dailyBonusXp,
+            coins: nextCoins,
+            gems: nextCoins,
+            coins_updated_at: nowTs,
+            gems_updated_at: nowTs,
+            total_time_seconds: (user.total_time_seconds || 0) + safeTime,
+            accuracy_sum: nextAccSum,
+            accuracy_count: nextAccCount,
+            avg_accuracy: Math.round(nextAccSum / nextAccCount)
+          })
+        );
+        this.setUser(user);
+        syncUserToOfflineDb(user);
       }
-    } catch {}
+      return {
+        ...res,
+        hitDailyTenMinBonus: studyResult.hitTenMinBonus
+      };
+    }
+
+    // Offline fallback only when server is unreachable (res === null)
+    let user = this.recordDailyActivity(localDate) || this.getUser();
+    if (user) {
+      const nextAccCount = (user.accuracy_count || 0) + 1;
+      const nextAccSum = (user.accuracy_sum || 0) + (typeof score === 'number' ? score : 0);
+      const nextCoins = getCoinsValue(user) + DUEL_REWARDS.PARTICIPATION_COINS;
+      const nowTs = Date.now();
+      user = sanitizeUserForStorage(
+        enrichUserWithLocalStats({
+          ...user,
+          xp: (user.xp || 0) + DUEL_REWARDS.PARTICIPATION_XP + dailyBonusXp,
+          coins: nextCoins,
+          gems: nextCoins,
+          coins_updated_at: nowTs,
+          gems_updated_at: nowTs,
+          total_time_seconds: (user.total_time_seconds || 0) + safeTime,
+          accuracy_sum: nextAccSum,
+          accuracy_count: nextAccCount,
+          avg_accuracy: Math.round(nextAccSum / nextAccCount)
+        })
+      );
+      this.setUser(user);
+      syncUserToOfflineDb(user);
+      markPendingCloudSync(user);
+    }
 
     const challenges = getLocalData(STORAGE_KEYS.OFFLINE_CHALLENGES, []);
     const ch = challenges.find(c => c.id === challengeId);
@@ -3419,16 +3514,18 @@ export const api = {
           }
           const updatedCoins = getCoinsValue(user) + bonusCoins;
           const nowTs = Date.now();
-          user = enrichUserWithLocalStats({
-            ...user,
-            xp: (user.xp || 0) + bonusXp,
-            coins: updatedCoins,
-            gems: updatedCoins,
-            coins_updated_at: nowTs,
-            gems_updated_at: nowTs,
-            duel_wins: (user.duel_wins || 0) + (won ? 1 : 0)
-          });
-          setLocalData(STORAGE_KEYS.USER, user);
+          user = sanitizeUserForStorage(
+            enrichUserWithLocalStats({
+              ...user,
+              xp: (user.xp || 0) + bonusXp,
+              coins: updatedCoins,
+              gems: updatedCoins,
+              coins_updated_at: nowTs,
+              gems_updated_at: nowTs,
+              duel_wins: (user.duel_wins || 0) + (won ? 1 : 0)
+            })
+          );
+          this.setUser(user);
           syncUserToOfflineDb(user);
         }
       }

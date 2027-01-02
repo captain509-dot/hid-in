@@ -9,7 +9,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import { db } from './db.js';
+import { db, E164_PHONE_REGEX, RFC_EMAIL_REGEX } from './db.js';
 import {
   ALL_VERSES,
   ALL_JOURNEYS,
@@ -68,11 +68,35 @@ const usernameSchema = z
   .max(30, 'Username must be 30 characters or fewer.')
   .regex(/^[A-Za-z0-9_.-]+$/, 'Username may contain only letters, numbers, dots, underscores, and hyphens.');
 
+function isTwilioConfigured() {
+  return Boolean(
+    (process.env.TWILIO_ACCOUNT_SID || '').trim() &&
+    (process.env.TWILIO_AUTH_TOKEN || '').trim() &&
+    (process.env.TWILIO_FROM_NUMBER || '').trim()
+  );
+}
+
+// R3-07: Strict RFC email always; strict E.164 phone ONLY when Twilio SMS credentials are configured
 const contactSchema = z
   .string()
   .trim()
-  .min(5, 'Please enter a valid email address or phone number.')
-  .max(120, 'Contact value is too long.');
+  .min(5, 'Please enter a valid email address.')
+  .max(120, 'Contact value is too long.')
+  .superRefine((val, ctx) => {
+    if (RFC_EMAIL_REGEX.test(val)) return;
+    if (isTwilioConfigured() && E164_PHONE_REGEX.test(val)) return;
+    if (E164_PHONE_REGEX.test(val) || /^[+\d\s\-().]{7,20}$/.test(val)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Please enter a valid email address (SMS phone registration is currently unavailable).'
+      });
+      return;
+    }
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Please enter a valid email address.'
+    });
+  });
 
 const registerSchema = z.object({
   username: usernameSchema,
@@ -141,7 +165,7 @@ const lessonCompleteSchema = z.object({
   isPassed: z.boolean().optional(),
   passedByAttempts: z.boolean().optional(),
   isReviewLesson: z.boolean().optional(),
-  clientEventId: z.string().trim().max(80).optional()
+  clientEventId: z.string().trim().uuid('A valid UUID clientEventId is required.')
 });
 
 const reportSchema = z.object({
@@ -615,6 +639,14 @@ export function createApp({ disableRateLimits = false } = {}) {
         customCourses: []
       });
     } catch (err) {
+      // R3-07: Map PostgreSQL unique constraint violation (race condition on username/contact) to 409 Conflict
+      if (err?.code === '23505') {
+        const constraint = String(err?.constraint || err?.detail || '').toLowerCase();
+        if (constraint.includes('username')) {
+          return res.status(409).json({ error: 'That username is already taken. Please choose another.' });
+        }
+        return res.status(409).json({ error: 'An account with that email or phone number already exists.' });
+      }
       console.error('Registration error:', err);
       return res.status(500).json({ error: 'Unable to complete registration right now.' });
     }
@@ -1553,23 +1585,21 @@ export function createApp({ disableRateLimits = false } = {}) {
       verseResults,
       localDate,
       elapsedSeconds,
-      isUnitCompletion,
-      isSectionFinal,
       isPassed,
-      passedByAttempts,
-      isReviewLesson,
       clientEventId
     } = parsed.data;
 
+    // R3-05: Ignore client-asserted isSectionFinal / isUnitCompletion / passedByAttempts;
+    // server derives section final & review status strictly from curriculum/custom_courses.
     const result = await db.recordCompletedLesson(req.user.id, lessonId, score, localDate, {
       elapsedSeconds,
-      isUnitCompletion: !!isUnitCompletion,
-      isSectionFinal: !!(isSectionFinal || isUnitCompletion),
       isPassed: isPassed !== false,
-      passedByAttempts: !!passedByAttempts,
-      isReviewLesson: !!isReviewLesson,
       clientEventId
     });
+
+    if (result?.invalidLesson) {
+      return res.status(400).json({ error: result.error || 'Invalid or unauthorized lesson ID.' });
+    }
 
     if (!result.duplicate && Array.isArray(verseResults)) {
       for (const vr of verseResults) {
@@ -1599,9 +1629,12 @@ export function createApp({ disableRateLimits = false } = {}) {
     if (!lessonId) {
       return res.status(400).json({ error: 'Lesson ID is required.' });
     }
-    const user = await db.passUnitExamByAttempts(req.user.id, lessonId, score, localDate);
+    const result = await db.passUnitExamByAttempts(req.user.id, lessonId, score, localDate);
+    if (result?.forbidden) {
+      return res.status(403).json({ error: result.error || 'Unit exam cannot be passed by attempts yet.' });
+    }
     await db.flush();
-    return res.json({ message: 'Unit exam marked as passed so you can advance.', user });
+    return res.json({ message: 'Unit exam marked as passed so you can advance.', user: result?.user || null });
   }));
 
   app.post('/api/progress/verse-result', authenticateToken, asyncRoute(async (req, res) => {
@@ -1610,6 +1643,9 @@ export function createApp({ disableRateLimits = false } = {}) {
       return res.status(400).json({ error: 'Verse ID is required.' });
     }
     const record = await db.recordVerseResult(req.user.id, verseId, !!req.body?.isCorrect, req.body?.localDate);
+    if (record?.invalidVerse || record?.limitReached) {
+      return res.status(400).json({ error: record.error || 'Invalid verse progress update.' });
+    }
     await db.flush();
     return res.json({ message: 'Verse progress updated', record });
   }));
@@ -1691,11 +1727,10 @@ export function createApp({ disableRateLimits = false } = {}) {
     await db.flush();
 
     return res.status(201).json({
-      message: rewarded
-        ? 'Scripture submitted for community review! +30 XP & +10 Coins awarded!'
-        : 'Scripture submitted for community review! (Daily submission reward cap reached.)',
+      message:
+        'Scripture submitted for community review! You will receive +30 XP & +10 Coins once approved by a moderator.',
       submission,
-      rewarded
+      rewarded: false
     });
   }));
 

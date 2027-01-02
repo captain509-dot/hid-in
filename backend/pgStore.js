@@ -12,9 +12,16 @@ import {
 } from './utils/moderation.js';
 import { ALL_VERSES } from './seedData.js';
 
-const MAX_USER_PROGRESS_ROWS = 2000;
+const DEFAULT_MAX_USER_PROGRESS_ROWS = 2000;
+const DEFAULT_MAX_DAILY_LESSON_XP = 600;
+const DEFAULT_MAX_DAILY_LESSON_COINS = 120;
+const DEFAULT_MIN_DUEL_DURATION_MS = 3000;
+const DEFAULT_UNIT_EXAM_REQUIRED_FAILS = 2;
+const DEFAULT_MAX_SYNC_PROGRESS_DELTA = 25;
 const MAX_CUSTOM_COURSES_TOTAL = 20;
 const MAX_CUSTOM_COURSE_BYTES = 64 * 1024;
+const UUID_RFC4122_FALLBACK_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const KJV_VERSE_ID_FALLBACK_REGEX = /^kjv-[a-z0-9]+-\d{1,3}-\d{1,3}$/i;
 
 function pgDateToYmd(val) {
   if (!val) return null;
@@ -176,8 +183,26 @@ async function withTransaction(pool, fn) {
   }
 }
 
-export async function applyMigrationsAndCutover(pool, migrationFiles, helpers) {
-  for (const mf of migrationFiles) {
+export async function applyMigrationsAndCutover(pool, migrationFiles, helpers, postCutoverFiles = []) {
+  // Partition any 004+/005+ files if passed inside migrationFiles so 003_migrated_app_state_v1
+  // ALWAYS completes BEFORE 004_drop_legacy_app_state.sql runs.
+  const preFiles = [];
+  const postFiles = [];
+  for (const mf of migrationFiles || []) {
+    if (!mf) continue;
+    if (/004_drop_legacy_app_state|005_submission_reward_deferral/i.test(mf)) {
+      postFiles.push(mf);
+    } else {
+      preFiles.push(mf);
+    }
+  }
+  for (const pf of postCutoverFiles || []) {
+    if (pf && !postFiles.includes(pf)) {
+      postFiles.push(pf);
+    }
+  }
+
+  for (const mf of preFiles) {
     if (mf && fs.existsSync(mf)) {
       const ddl = fs.readFileSync(mf, 'utf-8');
       await pool.query(ddl);
@@ -187,6 +212,13 @@ export async function applyMigrationsAndCutover(pool, migrationFiles, helpers) {
   const MIGRATION_KEY = '003_migrated_app_state_v1';
   const already = await pool.query('SELECT 1 FROM schema_migrations WHERE name = $1', [MIGRATION_KEY]);
   if (already.rows.length > 0) {
+    // Still run idempotent post-cutover migrations (004 drop app_state, 005 reward_granted)
+    for (const pf of postFiles) {
+      if (pf && fs.existsSync(pf)) {
+        const ddl = fs.readFileSync(pf, 'utf-8');
+        await pool.query(ddl);
+      }
+    }
     const cnt = await pool.query('SELECT COUNT(*)::int AS cnt FROM users');
     return { migrated: false, userCount: cnt.rows[0]?.cnt || 0 };
   }
@@ -545,6 +577,14 @@ export async function applyMigrationsAndCutover(pool, migrationFiles, helpers) {
     );
   });
 
+  // R3-08 & R3-09: Execute post-cutover migrations AFTER 003_migrated_app_state_v1 is committed
+  for (const pf of postFiles) {
+    if (pf && fs.existsSync(pf)) {
+      const ddl = fs.readFileSync(pf, 'utf-8');
+      await pool.query(ddl);
+    }
+  }
+
   const finalCnt = await pool.query('SELECT COUNT(*)::int AS cnt FROM users');
   return {
     migrated: migratedCounts.users > 0,
@@ -553,7 +593,58 @@ export async function applyMigrationsAndCutover(pool, migrationFiles, helpers) {
   };
 }
 
-export function createPgStore(pool, helpers) {
+export function createPgStore(pool, helpers = {}) {
+  const MAX_USER_PROGRESS_ROWS = helpers.MAX_USER_PROGRESS_ROWS || DEFAULT_MAX_USER_PROGRESS_ROWS;
+  const MAX_DAILY_LESSON_XP = helpers.MAX_DAILY_LESSON_XP || DEFAULT_MAX_DAILY_LESSON_XP;
+  const MAX_DAILY_LESSON_COINS = helpers.MAX_DAILY_LESSON_COINS || DEFAULT_MAX_DAILY_LESSON_COINS;
+  const MIN_DUEL_DURATION_MS = helpers.MIN_DUEL_DURATION_MS || DEFAULT_MIN_DUEL_DURATION_MS;
+  const UNIT_EXAM_REQUIRED_FAILS = helpers.UNIT_EXAM_REQUIRED_FAILS || DEFAULT_UNIT_EXAM_REQUIRED_FAILS;
+  const MAX_SYNC_PROGRESS_DELTA = helpers.MAX_SYNC_PROGRESS_DELTA || DEFAULT_MAX_SYNC_PROGRESS_DELTA;
+
+  const checkValidUuid = (val) =>
+    typeof helpers.isValidUuid === 'function'
+      ? helpers.isValidUuid(val)
+      : typeof val === 'string' && UUID_RFC4122_FALLBACK_REGEX.test(val.trim());
+
+  async function loadActiveCustomCourses(clientOrPool, uid) {
+    const res = await clientOrPool.query(
+      'SELECT id, payload, deleted_at FROM custom_courses WHERE user_id = $1 AND deleted_at IS NULL',
+      [uid]
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      payload: r.payload && typeof r.payload === 'object' ? r.payload : {},
+      deleted_at: r.deleted_at
+    }));
+  }
+
+  async function resolveAuthorizedLesson(clientOrPool, uid, cleanLessonId) {
+    if (!cleanLessonId) return { valid: false, isSectionFinal: false, isReviewLesson: false };
+    if (helpers.KNOWN_LESSON_IDS && helpers.KNOWN_LESSON_IDS.has(cleanLessonId)) {
+      return {
+        valid: true,
+        isSectionFinal: Boolean(helpers.SECTION_FINAL_LESSON_IDS && helpers.SECTION_FINAL_LESSON_IDS.has(cleanLessonId)),
+        isReviewLesson: cleanLessonId === 'review-session'
+      };
+    }
+    const activeCourses = await loadActiveCustomCourses(clientOrPool, uid);
+    if (typeof helpers.resolveAuthorizedLessonFromCourses === 'function') {
+      return helpers.resolveAuthorizedLessonFromCourses(activeCourses, cleanLessonId);
+    }
+    return { valid: false, isSectionFinal: false, isReviewLesson: false };
+  }
+
+  async function isAuthorizedVerse(clientOrPool, uid, cleanVerseId, cachedCourses = null) {
+    if (!cleanVerseId) return false;
+    if (helpers.KNOWN_VERSE_IDS && helpers.KNOWN_VERSE_IDS.has(cleanVerseId)) return true;
+    if (KJV_VERSE_ID_FALLBACK_REGEX.test(cleanVerseId)) return true;
+    const activeCourses = cachedCourses || (await loadActiveCustomCourses(clientOrPool, uid));
+    if (typeof helpers.isAuthorizedVerseFromCourses === 'function') {
+      return helpers.isAuthorizedVerseFromCourses(activeCourses, cleanVerseId);
+    }
+    return false;
+  }
+
   async function loadDailyStudyMap(clientOrPool, userId) {
     const res = await clientOrPool.query(
       'SELECT study_date, seconds, ten_min_bonus_claimed FROM daily_study_log WHERE user_id = $1',
@@ -715,14 +806,26 @@ export function createPgStore(pool, helpers) {
     const uid = toNum(userId);
     const today = helpers.getEffectiveDate(localDate);
     const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
-    const isPassed = options.isPassed !== false;
-    const passedByAttempts = !!options.passedByAttempts;
-    const isReviewLesson = !!(options.isReviewLesson || lessonId === 'review-session');
     const cleanLessonId = String(lessonId || '').trim().slice(0, 120);
     const clientEventId =
       typeof options.clientEventId === 'string' && options.clientEventId.trim()
         ? options.clientEventId.trim().slice(0, 80)
         : null;
+
+    // R3-05: Validate lessonId against KNOWN_LESSON_IDS or caller's active custom_courses
+    const authLesson = await resolveAuthorizedLesson(client, uid, cleanLessonId);
+    if (!authLesson.valid) {
+      return {
+        invalidLesson: true,
+        error: 'Invalid or unauthorized lesson ID.'
+      };
+    }
+
+    // Derive section final & review status strictly server-side (ignore client-asserted flags)
+    const isSectionFinal = authLesson.isSectionFinal;
+    const isReviewLesson = authLesson.isReviewLesson;
+    const isPassed = options.isPassed === false ? false : (isSectionFinal ? safeScore >= 80 : true);
+    const passedByAttempts = false;
 
     // Lock user row for ACID XP/coin/streak/idempotency update
     const uRes = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [uid]);
@@ -759,26 +862,26 @@ export function createPgStore(pool, helpers) {
            LIMIT 1`,
           [uid, cleanLessonId]
         );
-    const todayCountRes = await client.query(
-      `SELECT COUNT(*)::int AS cnt FROM completed_lessons
+    const todayAggRes = await client.query(
+      `SELECT
+         COUNT(*)::int AS cnt,
+         COALESCE(SUM(GREATEST(xp_earned, 0)), 0)::int AS xp_today,
+         COALESCE(SUM(GREATEST(coins_earned, 0)), 0)::int AS coins_today
+       FROM completed_lessons
        WHERE user_id = $1 AND COALESCE(local_date, (completed_at AT TIME ZONE 'UTC')::date) = $2::date`,
       [uid, today]
     );
 
     const wasAlreadyCompleted = alreadyRes.rows.length > 0;
-    const completedTodayCount = toNum(todayCountRes.rows[0]?.cnt, 0);
+    const completedTodayCount = toNum(todayAggRes.rows[0]?.cnt, 0);
+    const xpEarnedToday = toNum(todayAggRes.rows[0]?.xp_today, 0);
+    const coinsEarnedToday = toNum(todayAggRes.rows[0]?.coins_today, 0);
     const nowMs = Date.now();
     const COOLDOWN_18H_MS = 18 * 60 * 60 * 1000;
 
     const lastDailyBonusMs = user.last_daily_bonus_utc ? Date.parse(user.last_daily_bonus_utc) : 0;
     const isFirstLessonOfDay =
       completedTodayCount === 0 && (!lastDailyBonusMs || nowMs - lastDailyBonusMs >= COOLDOWN_18H_MS);
-
-    const isCustomSectionFinal =
-      !helpers.KNOWN_LESSON_IDS.has(cleanLessonId) &&
-      /^custom-/i.test(cleanLessonId) &&
-      (/-l7$/i.test(cleanLessonId) || !!(options.isSectionFinal || options.isUnitCompletion));
-    const isSectionFinal = helpers.SECTION_FINAL_LESSON_IDS.has(cleanLessonId) || isCustomSectionFinal;
 
     const elapsedSec = Math.max(0, Math.min(1200, Math.round(Number(options.elapsedSeconds) || 0)));
 
@@ -824,6 +927,15 @@ export function createPgStore(pool, helpers) {
       lessonsTodayCount
     });
 
+    // R3-05: Enforce daily XP (600) and Coin (120) caps per (user_id, local_date)
+    const remainingXp = Math.max(0, MAX_DAILY_LESSON_XP - xpEarnedToday);
+    const remainingCoins = Math.max(0, MAX_DAILY_LESSON_COINS - coinsEarnedToday);
+    const grantedXp = Math.min(reward.totalXp, remainingXp);
+    const grantedCoins = Math.min(reward.totalCoins, remainingCoins);
+    reward.dailyCapApplied = grantedXp < reward.totalXp || grantedCoins < reward.totalCoins;
+    reward.totalXp = grantedXp;
+    reward.totalCoins = grantedCoins;
+
     const insRes = await client.query(
       `INSERT INTO completed_lessons (
          user_id, lesson_id, client_event_id, score, passed, passed_by_attempts,
@@ -858,6 +970,17 @@ export function createPgStore(pool, helpers) {
         coinsBefore: user.coins,
         coinsAfter: user.coins
       };
+    }
+
+    // R3-05: Track failed attempts for server-enforced passUnitExamByAttempts gate
+    if (!isPassed) {
+      await client.query(
+        `INSERT INTO lesson_failed_attempts (user_id, lesson_id, failed_count, updated_at)
+         VALUES ($1, $2, 1, NOW())
+         ON CONFLICT (user_id, lesson_id)
+         DO UPDATE SET failed_count = lesson_failed_attempts.failed_count + 1, updated_at = NOW()`,
+        [uid, cleanLessonId]
+      );
     }
 
     const entry = normalizeCompletedLessonRow(insRes.rows[0]);
@@ -1199,109 +1322,8 @@ export function createPgStore(pool, helpers) {
         const localDate = helpers.getEffectiveDate(payload.localDate);
         let changed = false;
 
-        // 1. Bounded offline pendingCompletions
-        if (Array.isArray(payload.pendingCompletions) && payload.pendingCompletions.length > 0) {
-          for (const item of payload.pendingCompletions.slice(0, 50)) {
-            if (!item || !item.lessonId) continue;
-            const res = await recordCompletedLessonTx(
-              client,
-              uid,
-              item.lessonId,
-              item.score,
-              item.localDate || localDate,
-              {
-                elapsedSeconds: item.elapsedSeconds,
-                isUnitCompletion: !!item.isUnitCompletion,
-                isSectionFinal: !!(item.isSectionFinal || item.isUnitCompletion),
-                isPassed: item.isPassed !== false,
-                passedByAttempts: !!item.passedByAttempts,
-                isReviewLesson: !!item.isReviewLesson,
-                clientEventId: item.clientEventId
-              }
-            );
-            if (!res.duplicate) changed = true;
-          }
-        }
-
-        // 2. Bounded verseProgress (capped at MAX_USER_PROGRESS_ROWS total per user)
-        if (Array.isArray(payload.verseProgress) && payload.verseProgress.length > 0) {
-          const cntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM user_progress WHERE user_id = $1', [uid]);
-          let currentCount = toNum(cntRes.rows[0]?.cnt, 0);
-
-          for (const vp of payload.verseProgress.slice(0, 500)) {
-            if (!vp || typeof vp.verse_id !== 'string' || !vp.verse_id.trim()) continue;
-            const vid = vp.verse_id.trim().slice(0, 80);
-            const tc = Math.max(0, Math.min(1000, Math.round(Number(vp.times_correct) || 0)));
-            const ti = Math.max(0, Math.min(1000, Math.round(Number(vp.times_incorrect) || 0)));
-            const exRes = await client.query(
-              'SELECT * FROM user_progress WHERE user_id = $1 AND verse_id = $2',
-              [uid, vid]
-            );
-            if (exRes.rows.length === 0) {
-              if (currentCount >= MAX_USER_PROGRESS_ROWS) continue;
-              await client.query(
-                `INSERT INTO user_progress (
-                   user_id, verse_id, first_learned_date, last_reviewed_date,
-                   times_correct, times_incorrect, needs_review, days_learned
-                 ) VALUES ($1, $2, $3, $3, $4, $5, $6, 1)
-                 ON CONFLICT (user_id, verse_id) DO NOTHING`,
-                [uid, vid, localDate, Math.max(1, tc), ti, Boolean(vp.needs_review)]
-              );
-              currentCount += 1;
-              changed = true;
-            } else {
-              const ex = exRes.rows[0];
-              const nextTc = Math.max(toNum(ex.times_correct, 0), tc);
-              const nextTi = Math.max(toNum(ex.times_incorrect, 0), ti);
-              const nextNeedsReview =
-                vp.needs_review === false && ex.needs_review && nextTc >= 3 ? false : ex.needs_review;
-              if (nextTc !== ex.times_correct || nextTi !== ex.times_incorrect || nextNeedsReview !== ex.needs_review) {
-                await client.query(
-                  `UPDATE user_progress
-                   SET times_correct = $3, times_incorrect = $4, needs_review = $5, last_reviewed_date = $6
-                   WHERE user_id = $1 AND verse_id = $2`,
-                  [uid, vid, nextTc, nextTi, nextNeedsReview, localDate]
-                );
-                changed = true;
-              }
-            }
-          }
-        }
-
-        // 3. Friendships (excluding blocked users, capped at 50)
-        if (Array.isArray(payload.friendUsernames) && payload.friendUsernames.length > 0) {
-          for (const fname of payload.friendUsernames.slice(0, 50)) {
-            if (!fname || typeof fname !== 'string' || !fname.trim()) continue;
-            const tRes = await client.query(
-              'SELECT id FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1',
-              [fname.trim()]
-            );
-            const targetId = toNum(tRes.rows[0]?.id, 0);
-            if (!targetId || targetId === uid) continue;
-            const blk = await client.query(
-              `SELECT 1 FROM user_blocks
-               WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1)
-               LIMIT 1`,
-              [uid, targetId]
-            );
-            if (blk.rows.length > 0) continue;
-            const exF = await client.query(
-              `SELECT 1 FROM friends
-               WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)
-               LIMIT 1`,
-              [uid, targetId]
-            );
-            if (exF.rows.length === 0) {
-              await client.query(
-                'INSERT INTO friends (user_id, friend_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
-                [uid, targetId]
-              );
-              changed = true;
-            }
-          }
-        }
-
-        // 4. Custom courses (capped at MAX_CUSTOM_COURSES_TOTAL including tombstones & <=64KB payload)
+        // 1. Custom courses FIRST (capped at MAX_CUSTOM_COURSES_TOTAL including tombstones & <=64KB payload)
+        // so pendingCompletions and verseProgress can authorize newly synced custom courses.
         if (Array.isArray(payload.customCourses) && payload.customCourses.length > 0) {
           const totalRes = await client.query(
             'SELECT COUNT(*)::int AS cnt FROM custom_courses WHERE user_id = $1',
@@ -1353,6 +1375,110 @@ export function createPgStore(pool, helpers) {
                 );
                 changed = true;
               }
+            }
+          }
+        }
+
+        // 2. Bounded offline pendingCompletions (R3-05: skip non-UUID clientEventId & unauthorized lessonId)
+        if (Array.isArray(payload.pendingCompletions) && payload.pendingCompletions.length > 0) {
+          for (const item of payload.pendingCompletions.slice(0, 50)) {
+            if (!item || !item.lessonId || !checkValidUuid(item.clientEventId)) continue;
+            const res = await recordCompletedLessonTx(
+              client,
+              uid,
+              item.lessonId,
+              item.score,
+              item.localDate || localDate,
+              {
+                elapsedSeconds: item.elapsedSeconds,
+                isPassed: item.isPassed !== false,
+                clientEventId: item.clientEventId.trim()
+              }
+            );
+            if (!res.duplicate && !res.invalidLesson) changed = true;
+          }
+        }
+
+        // 3. Bounded verseProgress (validated verseId, capped at MAX_USER_PROGRESS_ROWS, <= +25 delta/sync)
+        if (Array.isArray(payload.verseProgress) && payload.verseProgress.length > 0) {
+          const activeCourses = await loadActiveCustomCourses(client, uid);
+          const cntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM user_progress WHERE user_id = $1', [uid]);
+          let currentCount = toNum(cntRes.rows[0]?.cnt, 0);
+
+          for (const vp of payload.verseProgress.slice(0, 500)) {
+            if (!vp || typeof vp.verse_id !== 'string' || !vp.verse_id.trim()) continue;
+            const vid = vp.verse_id.trim().slice(0, 80);
+            if (!(await isAuthorizedVerse(client, uid, vid, activeCourses))) continue;
+            const tc = Math.max(0, Math.min(1000, Math.round(Number(vp.times_correct) || 0)));
+            const ti = Math.max(0, Math.min(1000, Math.round(Number(vp.times_incorrect) || 0)));
+            const exRes = await client.query(
+              'SELECT * FROM user_progress WHERE user_id = $1 AND verse_id = $2',
+              [uid, vid]
+            );
+            if (exRes.rows.length === 0) {
+              if (currentCount >= MAX_USER_PROGRESS_ROWS) continue;
+              const clampedTc = Math.min(MAX_SYNC_PROGRESS_DELTA, Math.max(ti === 0 ? 1 : 0, tc));
+              const clampedTi = Math.min(MAX_SYNC_PROGRESS_DELTA, ti);
+              await client.query(
+                `INSERT INTO user_progress (
+                   user_id, verse_id, first_learned_date, last_reviewed_date,
+                   times_correct, times_incorrect, needs_review, days_learned
+                 ) VALUES ($1, $2, $3, $3, $4, $5, $6, 1)
+                 ON CONFLICT (user_id, verse_id) DO NOTHING`,
+                [uid, vid, localDate, clampedTc, clampedTi, Boolean(vp.needs_review)]
+              );
+              currentCount += 1;
+              changed = true;
+            } else {
+              const ex = exRes.rows[0];
+              const prevTc = toNum(ex.times_correct, 0);
+              const prevTi = toNum(ex.times_incorrect, 0);
+              const nextTc = Math.min(prevTc + MAX_SYNC_PROGRESS_DELTA, Math.max(prevTc, tc));
+              const nextTi = Math.min(prevTi + MAX_SYNC_PROGRESS_DELTA, Math.max(prevTi, ti));
+              const nextNeedsReview =
+                vp.needs_review === false && ex.needs_review && nextTc >= 3 ? false : ex.needs_review;
+              if (nextTc !== prevTc || nextTi !== prevTi || nextNeedsReview !== ex.needs_review) {
+                await client.query(
+                  `UPDATE user_progress
+                   SET times_correct = $3, times_incorrect = $4, needs_review = $5, last_reviewed_date = $6
+                   WHERE user_id = $1 AND verse_id = $2`,
+                  [uid, vid, nextTc, nextTi, nextNeedsReview, localDate]
+                );
+                changed = true;
+              }
+            }
+          }
+        }
+
+        // 4. Friendships (excluding blocked users, capped at 50)
+        if (Array.isArray(payload.friendUsernames) && payload.friendUsernames.length > 0) {
+          for (const fname of payload.friendUsernames.slice(0, 50)) {
+            if (!fname || typeof fname !== 'string' || !fname.trim()) continue;
+            const tRes = await client.query(
+              'SELECT id FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1',
+              [fname.trim()]
+            );
+            const targetId = toNum(tRes.rows[0]?.id, 0);
+            if (!targetId || targetId === uid) continue;
+            const blk = await client.query(
+              `SELECT 1 FROM user_blocks
+               WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1)
+               LIMIT 1`,
+              [uid, targetId]
+            );
+            if (blk.rows.length > 0) continue;
+            const exF = await client.query(
+              `SELECT 1 FROM friends
+               WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)
+               LIMIT 1`,
+              [uid, targetId]
+            );
+            if (exF.rows.length === 0) {
+              await client.query(
+                'INSERT INTO friends (user_id, friend_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+                [uid, targetId]
+              );
+              changed = true;
             }
           }
         }
@@ -1416,11 +1542,23 @@ export function createPgStore(pool, helpers) {
       const vid = String(verseId || '').trim().slice(0, 80);
 
       return withTransaction(pool, async (client) => {
+        // R3-05: Validate verseId against KNOWN_VERSE_IDS, kjv-* pattern, or caller's custom_courses
+        if (!(await isAuthorizedVerse(client, uid, vid))) {
+          return { invalidVerse: true, error: 'Invalid or unrecognized verse ID.' };
+        }
+
         const exRes = await client.query(
           'SELECT * FROM user_progress WHERE user_id = $1 AND verse_id = $2 FOR UPDATE',
           [uid, vid]
         );
         if (exRes.rows.length === 0) {
+          const cntRes = await client.query(
+            'SELECT COUNT(*)::int AS cnt FROM user_progress WHERE user_id = $1',
+            [uid]
+          );
+          if (toNum(cntRes.rows[0]?.cnt, 0) >= MAX_USER_PROGRESS_ROWS) {
+            return { limitReached: true, error: 'Maximum verse progress limit reached.' };
+          }
           const ins = await client.query(
             `INSERT INTO user_progress (
                user_id, verse_id, first_learned_date, last_reviewed_date,
@@ -1469,6 +1607,27 @@ export function createPgStore(pool, helpers) {
       const cleanLessonId = String(lessonId || '').trim().slice(0, 120);
 
       return withTransaction(pool, async (client) => {
+        // R3-05: Require valid unit/section final exam AND failed_count >= 2 in lesson_failed_attempts
+        const authLesson = await resolveAuthorizedLesson(client, uid, cleanLessonId);
+        if (!authLesson.valid || !authLesson.isSectionFinal) {
+          return {
+            forbidden: true,
+            error: 'Only valid unit or section final exams can be passed by attempts.'
+          };
+        }
+
+        const failRes = await client.query(
+          'SELECT failed_count FROM lesson_failed_attempts WHERE user_id = $1 AND lesson_id = $2 FOR UPDATE',
+          [uid, cleanLessonId]
+        );
+        const failedCount = toNum(failRes.rows[0]?.failed_count, 0);
+        if (failedCount < UNIT_EXAM_REQUIRED_FAILS) {
+          return {
+            forbidden: true,
+            error: `You must fail this unit exam at least ${UNIT_EXAM_REQUIRED_FAILS} times before advancing by attempts.`
+          };
+        }
+
         const ex = await client.query(
           'SELECT id, score FROM completed_lessons WHERE user_id = $1 AND lesson_id = $2 ORDER BY id DESC LIMIT 1 FOR UPDATE',
           [uid, cleanLessonId]
@@ -1501,9 +1660,9 @@ export function createPgStore(pool, helpers) {
            WHERE id = $1 RETURNING *`,
           [uid, toNum(uniqRes.rows[0]?.cnt, 0)]
         );
-        if (!uRes.rows[0]) return null;
+        if (!uRes.rows[0]) return { ok: true, user: null };
         const dailyMap = await loadDailyStudyMap(client, uid);
-        return computeUserStatsWithClient(client, normalizeUserRow(uRes.rows[0], dailyMap));
+        return { ok: true, user: await computeUserStatsWithClient(client, normalizeUserRow(uRes.rows[0], dailyMap)) };
       });
     },
 
@@ -1743,6 +1902,17 @@ export function createPgStore(pool, helpers) {
           return { status: 409, error: 'You have already submitted your score for this challenge.' };
         }
 
+        // R3-05: Minimum duel elapsed duration check (>= 3000ms after accepted_at / created_at)
+        const startAnchorIso = ch.accepted_at || ch.created_at;
+        const startAnchorMs = startAnchorIso ? Date.parse(startAnchorIso) : 0;
+        if (startAnchorMs && Date.now() - startAnchorMs < MIN_DUEL_DURATION_MS) {
+          return {
+            status: 400,
+            tooFast: true,
+            error: 'Duel score submitted too quickly. Please complete the duel before submitting.'
+          };
+        }
+
         const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
         const safeTime = Math.max(1, Math.min(3600, Math.round(Number(timeSeconds) || 30)));
         const today = helpers.getEffectiveDate(localDate);
@@ -1765,7 +1935,15 @@ export function createPgStore(pool, helpers) {
           helpers.applyDailyActivity(player, today);
           const prevDay = player.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
           const nextSeconds = Math.min(86400, (prevDay.seconds || 0) + safeTime);
-          const hitTenMinBonus = !prevDay.tenMinBonusClaimed && nextSeconds >= helpers.DAILY_STUDY_GOAL_SECONDS;
+          const nowMs = Date.now();
+          const COOLDOWN_18H_MS = 18 * 60 * 60 * 1000;
+          const lastStudyBonusMs = player.last_study_bonus_utc ? Date.parse(player.last_study_bonus_utc) : 0;
+          const studyCooldownOk = !lastStudyBonusMs || nowMs - lastStudyBonusMs >= COOLDOWN_18H_MS;
+          const hitTenMinBonus =
+            studyCooldownOk && !prevDay.tenMinBonusClaimed && nextSeconds >= helpers.DAILY_STUDY_GOAL_SECONDS;
+          if (hitTenMinBonus) {
+            player.last_study_bonus_utc = new Date(nowMs).toISOString();
+          }
           const nextClaimed = !!(prevDay.tenMinBonusClaimed || hitTenMinBonus);
           await client.query(
             `INSERT INTO daily_study_log (user_id, study_date, seconds, ten_min_bonus_claimed)
@@ -1915,7 +2093,6 @@ export function createPgStore(pool, helpers) {
 
     async submitResponse(userId, questionId, verseReference, verseText, explanation) {
       const uid = toNum(userId);
-      const today = helpers.getEffectiveDate();
       return withTransaction(pool, async (client) => {
         const pendingRes = await client.query(
           `SELECT COUNT(*)::int AS cnt FROM submitted_responses
@@ -1928,31 +2105,14 @@ export function createPgStore(pool, helpers) {
           };
         }
 
-        const todayRes = await client.query(
-          `SELECT COUNT(*)::int AS cnt FROM submitted_responses
-           WHERE user_id = $1 AND (created_at AT TIME ZONE 'UTC')::date = $2::date`,
-          [uid, today]
-        );
-        const todayCount = toNum(todayRes.rows[0]?.cnt, 0);
-
+        // R3-09: Defer XP/Coin grant until moderator approves (reward_granted = FALSE, 0 XP/Coins now)
         const ins = await client.query(
           `INSERT INTO submitted_responses (
-             user_id, question_id, verse_reference, verse_text, explanation, status, votes
-           ) VALUES ($1, $2, $3, $4, $5, 'pending_review', 1)
+             user_id, question_id, verse_reference, verse_text, explanation, status, reward_granted, votes
+           ) VALUES ($1, $2, $3, $4, $5, 'pending_review', FALSE, 1)
            RETURNING *`,
           [uid, String(questionId).slice(0, 80), verseReference, verseText, explanation || '']
         );
-
-        let rewarded = false;
-        if (todayCount < MAX_DAILY_REWARDED_SUBMISSIONS) {
-          await client.query(
-            `UPDATE users
-             SET xp = xp + $2, coins = coins + $3, coins_updated_at = $4, updated_at = NOW()
-             WHERE id = $1`,
-            [uid, helpers.RESPONSE_SUBMISSION_XP, helpers.RESPONSE_SUBMISSION_COINS, Date.now()]
-          );
-          rewarded = true;
-        }
 
         const r = ins.rows[0];
         return {
@@ -1964,10 +2124,11 @@ export function createPgStore(pool, helpers) {
             verse_text: r.verse_text,
             explanation: r.explanation || '',
             status: r.status,
+            reward_granted: Boolean(r.reward_granted),
             votes: toNum(r.votes, 1),
             created_at: pgIso(r.created_at)
           },
-          rewarded
+          rewarded: false
         };
       });
     },
@@ -2142,28 +2303,70 @@ export function createPgStore(pool, helpers) {
     },
 
     async adminSetResponseStatus(responseId, status) {
-      const res = await pool.query(
-        'UPDATE submitted_responses SET status = $2 WHERE id::text = $1 RETURNING *',
-        [String(responseId), status]
-      );
-      if (!res.rows[0]) return null;
-      const r = res.rows[0];
-      return {
-        id: toNum(r.id),
-        user_id: toNum(r.user_id),
-        question_id: r.question_id,
-        verse_reference: r.verse_reference,
-        verse_text: r.verse_text,
-        explanation: r.explanation || '',
-        status: r.status,
-        votes: toNum(r.votes, 1),
-        created_at: pgIso(r.created_at)
-      };
+      return withTransaction(pool, async (client) => {
+        const sel = await client.query(
+          'SELECT * FROM submitted_responses WHERE id::text = $1 FOR UPDATE',
+          [String(responseId)]
+        );
+        const existing = sel.rows[0];
+        if (!existing) return null;
+
+        let shouldGrantReward = false;
+        if (status === 'approved' && !existing.reward_granted) {
+          const subDate = pgDateToYmd(existing.created_at) || helpers.getEffectiveDate();
+          const capRes = await client.query(
+            `SELECT COUNT(*)::int AS cnt FROM submitted_responses
+             WHERE user_id = $1 AND reward_granted = TRUE
+               AND (created_at AT TIME ZONE 'UTC')::date = $2::date`,
+            [toNum(existing.user_id), subDate]
+          );
+          if (toNum(capRes.rows[0]?.cnt, 0) < MAX_DAILY_REWARDED_SUBMISSIONS) {
+            shouldGrantReward = true;
+          }
+        }
+
+        const upd = await client.query(
+          `UPDATE submitted_responses
+           SET status = $2, reward_granted = CASE WHEN $3 THEN TRUE ELSE reward_granted END
+           WHERE id = $1
+           RETURNING *`,
+          [toNum(existing.id), status, shouldGrantReward]
+        );
+
+        if (shouldGrantReward) {
+          await client.query(
+            `UPDATE users
+             SET xp = xp + $2, coins = coins + $3, coins_updated_at = $4, updated_at = NOW()
+             WHERE id = $1`,
+            [
+              toNum(existing.user_id),
+              helpers.RESPONSE_SUBMISSION_XP || 30,
+              helpers.RESPONSE_SUBMISSION_COINS || 10,
+              Date.now()
+            ]
+          );
+        }
+
+        const r = upd.rows[0];
+        return {
+          id: toNum(r.id),
+          user_id: toNum(r.user_id),
+          question_id: r.question_id,
+          verse_reference: r.verse_reference,
+          verse_text: r.verse_text,
+          explanation: r.explanation || '',
+          status: r.status,
+          reward_granted: Boolean(r.reward_granted),
+          votes: toNum(r.votes, 1),
+          created_at: pgIso(r.created_at)
+        };
+      });
     },
 
     async createResetToken(userId, contact, rawCode) {
       const uid = toNum(userId);
       const contactNorm = helpers.normalizeContact(contact);
+      if (!contactNorm) return false;
       await withTransaction(pool, async (client) => {
         await client.query('DELETE FROM reset_tokens WHERE user_id = $1', [uid]);
         await client.query(
@@ -2172,10 +2375,12 @@ export function createPgStore(pool, helpers) {
           [uid, contactNorm, hmacScopedCode('reset', contactNorm, rawCode)]
         );
       });
+      return true;
     },
 
     async verifyAndConsumeResetToken(contact, rawCode) {
       const contactNorm = helpers.normalizeContact(contact);
+      if (!contactNorm) return { ok: false, locked: false };
       return withTransaction(pool, async (client) => {
         const res = await client.query(
           'SELECT * FROM reset_tokens WHERE contact_lower = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE',

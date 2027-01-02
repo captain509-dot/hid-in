@@ -12,6 +12,20 @@ def releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: keystoreProps.getPro
 def releaseKeyPass = System.getenv("ANDROID_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword")
 def hasReleaseSigning = releaseStorePath && releaseStorePass && releaseKeyAlias && releaseKeyPass && file(releaseStorePath).exists()
 
+gradle.taskGraph.whenReady { taskGraph ->
+    def requiresReleaseSigning = taskGraph.allTasks.any { t ->
+        def name = t.name
+        name.endsWith("Release") && (name.startsWith("assemble") || name.startsWith("bundle") || name.startsWith("package"))
+    }
+    if (requiresReleaseSigning && !hasReleaseSigning) {
+        throw new GradleException(
+            "Release signing credentials are required for Release builds. " +
+            "Provide ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD " +
+            "or configure frontend/android/keystore.properties."
+        )
+    }
+}
+
 android {
     namespace = "com.hidin.scripture"
     compileSdk = rootProject.ext.compileSdkVersion

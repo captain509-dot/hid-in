@@ -26,7 +26,8 @@ frontend/ios/App/build/
 *.mobileprovision
 
 # Backend runtime local data (NEVER commit user records or hashes)
-backend/data/
+backend/data/*
+!backend/data/kjv-bible.json
 
 # Editor / OS
 .DS_Store

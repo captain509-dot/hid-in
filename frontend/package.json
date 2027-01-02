@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "vitest run",
     "capacitor:sync:after": "node scripts/harden-cap-config-xml.mjs"
   },
   "dependencies": {
@@ -38,6 +39,8 @@
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "tar": "^8.1.7"
+    "tar": "^8.2.3",
+    "glob": "^15.0.20",
+    "minimatch": "^11.0.31"
   }
 }

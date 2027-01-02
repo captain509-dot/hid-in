@@ -154,7 +154,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
     try {
       const res = await api.forgotPassword(contact);
       setSuccessMsg(
-        res.message || 'If an account matches that email or phone number, a 6-digit reset code has been sent.'
+        res.message || 'If an account matches that email address, a verification reset code has been sent.'
       );
       setResetRequested(true);
     } catch (err) {
@@ -207,8 +207,8 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
           <p className="text-xs text-sanctuary-200 mt-1">
             {mode === 'login' && 'Sign in to restore your streaks, XP & progress'}
             {mode === 'register' && 'Create your unique Hid In profile'}
-            {mode === 'forgot' && 'Enter your registered email or SMS number'}
-            {mode === 'transfer' && 'Enter the 6-digit code from Profile on your phone'}
+            {mode === 'forgot' && 'Enter your registered email address'}
+            {mode === 'transfer' && 'Enter the 8-Character Transfer Code from Profile on your signed-in device'}
           </p>
 
           {/* Clear Mode Switcher (Sign In / Create Account) */}
@@ -252,7 +252,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                   className="w-full py-2 px-3 rounded-lg bg-sanctuary-700 text-parchment-50 font-extrabold text-xs flex items-center justify-center gap-1.5 hover:bg-sanctuary-800 transition"
                 >
                   <Smartphone className="w-3.5 h-3.5" />
-                  <span>Use 6-Digit Code from Phone &rarr;</span>
+                  <span>Use 8-Character Transfer Code &rarr;</span>
                 </button>
               )}
             </div>
@@ -266,7 +266,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
 
           {slowNotice && loading && (
             <div className="mb-4 p-3 bg-brass-50 border border-brass-400/50 text-ink-800 text-xs rounded-xl font-medium">
-              Waking up the cloud server — this can take a few seconds on first connection...
+              Connecting to server...
             </div>
           )}
 
@@ -378,7 +378,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                 className="w-full py-2.5 px-3 rounded-xl bg-parchment-100 hover:bg-parchment-200 border border-parchment-300 text-sanctuary-800 font-bold text-xs flex items-center justify-center gap-1.5 transition"
               >
                 <Smartphone className="w-3.5 h-3.5 text-sanctuary-700" />
-                <span>Sign in with Transfer Code from Another Device</span>
+                <span>Sign in with 8-Character Transfer Code</span>
               </button>
 
               <div className="text-center pt-1">
@@ -393,11 +393,11 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
             </form>
           )}
 
-          {/* CROSS-DEVICE 6-DIGIT CODE SIGN-IN FORM */}
+          {/* CROSS-DEVICE 8-CHARACTER TRANSFER CODE SIGN-IN FORM */}
           {mode === 'transfer' && (
             <form onSubmit={handleClaimTransfer} className="space-y-3.5">
               <div className="p-3 bg-brass-50 border border-brass-300/70 rounded-xl text-[11px] text-ink-800 leading-relaxed">
-                On your signed-in device, open <strong>Profile</strong> &rarr; tap <strong>Sign In on Another Device</strong> to sync your progress and generate a single-use transfer code.
+                On your signed-in device, open <strong>Profile</strong> &rarr; tap <strong>Sign In on Another Device</strong> to sync your progress and generate an <strong>8-Character Transfer Code</strong>.
               </div>
 
               <div>
@@ -424,7 +424,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
 
               <div>
                 <label htmlFor="hidin-transfer-code" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                  Transfer Code from Signed-In Device
+                  8-Character Transfer Code
                 </label>
                 <input
                   id="hidin-transfer-code"
@@ -491,21 +491,21 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
 
               <div>
                 <label htmlFor="hidin-reg-contact" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                  Email or SMS Phone #
+                  Email Address
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 absolute left-3 top-3 text-ink-400" />
                   <input
                     id="hidin-reg-contact"
                     name="email"
-                    type="text"
+                    type="email"
                     required
                     autoComplete="email"
                     autoCapitalize="none"
                     autoCorrect="off"
                     value={contact}
                     onChange={(e) => setContact(e.target.value)}
-                    placeholder="name@email.com or 555-123-4567"
+                    placeholder="name@email.com"
                     className="w-full pl-9 pr-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
                   />
                 </div>
@@ -587,17 +587,19 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                 <form onSubmit={handleForgotPassword} className="space-y-3">
                   <div>
                     <label htmlFor="hidin-forgot-contact" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                      Enter your Registered Email or SMS
+                      Email Address
                     </label>
                     <input
                       id="hidin-forgot-contact"
                       name="email"
-                      type="text"
+                      type="email"
                       required
                       autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
                       value={contact}
                       onChange={(e) => setContact(e.target.value)}
-                      placeholder="Email or phone number"
+                      placeholder="name@email.com"
                       className="w-full px-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none"
                     />
                   </div>
@@ -612,15 +614,31 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
               ) : (
                 <form onSubmit={handleResetPassword} className="space-y-3">
                   <div className="p-3 bg-brass-50 rounded-xl border border-brass-400/50 text-xs text-ink-900">
-                    <p className="font-bold">Check your email or SMS inbox</p>
+                    <p className="font-bold">Check your email inbox</p>
                     <p className="text-[11px] text-ink-700 mt-0.5">
-                      Enter the 6-digit verification code sent to your registered contact below.
+                      Enter the verification code sent to your registered email address below.
                     </p>
                   </div>
 
                   <div>
+                    <label htmlFor="hidin-reset-email" className="block text-xs font-bold text-ink-800 uppercase mb-1">
+                      Email Address
+                    </label>
+                    <input
+                      id="hidin-reset-email"
+                      name="email"
+                      type="email"
+                      required
+                      autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      value={contact}
+                      onChange={(e) => setContact(e.target.value)}
+                      placeholder="name@email.com"
+                      className="w-full px-3 py-2 bg-white text-ink-900 font-bold border-2 border-parchment-300 rounded-xl text-sm placeholder:text-ink-400 placeholder:font-normal focus:bg-white focus:border-sanctuary-600 focus:outline-none mb-3"
+                    />
                     <label htmlFor="hidin-reset-code" className="block text-xs font-bold text-ink-800 uppercase mb-1">
-                      6-Digit Code
+                      Verification Code
                     </label>
                     <input
                       id="hidin-reset-code"
@@ -630,7 +648,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                       autoComplete="one-time-code"
                       value={resetCode}
                       onChange={(e) => setResetCode(e.target.value)}
-                      placeholder="123456"
+                      placeholder="Enter verification code"
                       className="w-full px-3 py-2 bg-white text-ink-900 font-mono font-bold text-center tracking-widest border-2 border-parchment-300 rounded-xl text-sm focus:border-sanctuary-600 focus:outline-none"
                     />
                   </div>

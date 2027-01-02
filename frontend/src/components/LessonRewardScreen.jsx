@@ -367,7 +367,7 @@ export default function LessonRewardScreen({
   // ---------------- SCREEN 1: ANIMATED XP & COINS COUNT-UP ----------------
   if (screen === 'animating') {
     return (
-      <div className="fixed inset-0 z-50 bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0B1B14] text-parchment-50 flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
+      <div className="fixed inset-0 z-50 safe-top safe-bottom bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0B1B14] text-parchment-50 flex flex-col justify-between p-5 pt-4 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
         {/* Top Row: Live Rolling XP + Rolling Coin Purse + Skip */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -550,7 +550,7 @@ export default function LessonRewardScreen({
 
   // ---------------- SCREEN 2: FINAL LESSON SUMMARY ----------------
   return (
-    <div className="fixed inset-0 z-50 bg-[#F6F1E6] flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95 overflow-y-auto">
+    <div className="fixed inset-0 z-50 safe-top safe-bottom bg-[#F6F1E6] flex flex-col justify-between p-5 pt-4 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95 overflow-y-auto">
       <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4 py-2">
         <div
           className={`w-16 h-16 rounded-2xl flex items-center justify-center shadow-md text-3xl border-2 ${

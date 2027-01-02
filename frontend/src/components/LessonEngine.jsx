@@ -1442,7 +1442,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   // ---------------- STAGE 1: SCRIPTURE PREVIEW / STUDY FIRST ----------------
   if (stage === 'preview') {
     return (
-      <div className="fixed inset-0 z-50 bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0C1D16] text-parchment-50 flex flex-col justify-between p-5 pt-11 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
+      <div className="fixed inset-0 z-50 safe-top safe-bottom bg-gradient-to-b from-sanctuary-900 via-sanctuary-800 to-[#0C1D16] text-parchment-50 flex flex-col justify-between p-5 pt-4 sm:pt-6 max-w-xl mx-auto overflow-hidden animate-in fade-in">
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
           <div className="flex items-center gap-2.5">
@@ -1521,7 +1521,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
       const totalQ = finalDuelStats?.totalQuestions ?? questions.length;
 
       return (
-        <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 pt-11 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95">
+        <div className="fixed inset-0 z-50 safe-top safe-bottom bg-white flex flex-col justify-between p-6 pt-4 sm:pt-6 max-w-xl mx-auto animate-in zoom-in-95">
           <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4">
             <div className="w-24 h-24 rounded-full bg-blue-100 border-4 border-blue-500 flex items-center justify-center shadow-lg text-4xl animate-bounce">
               ⚔️
@@ -1626,7 +1626,7 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   // ---------------- STAGE 2: INTERACTIVE EXERCISE ENGINE ----------------
   if (questions.length === 0) {
     return (
-      <div className="fixed inset-0 z-50 bg-white flex items-center justify-center">
+      <div className="fixed inset-0 z-50 safe-top safe-bottom bg-white flex items-center justify-center">
         <div className="animate-spin text-blue-700">✝</div>
       </div>
     );
@@ -1656,9 +1656,9 @@ export default function LessonEngine({ lesson, mode = 'lesson', onFinish, onClos
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between max-w-xl mx-auto">
-      {/* Top Bar with Progress (padded down for status bar / notch) */}
-      <div className="px-4 pt-10 pb-3 sm:pt-4 flex items-center gap-4 border-b border-slate-100">
+    <div className="fixed inset-0 z-50 safe-top safe-bottom bg-white flex flex-col justify-between max-w-xl mx-auto">
+      {/* Top Bar with Progress (clears notch / Dynamic Island via safe-top) */}
+      <div className="px-4 pt-3 pb-3 sm:pt-4 flex items-center gap-4 border-b border-slate-100">
         <button onClick={onClose} className="text-slate-400 hover:text-slate-600">
           <X className="w-6 h-6" />
         </button>

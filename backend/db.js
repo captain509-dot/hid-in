@@ -25,31 +25,139 @@ const DB_FILE = path.join(DATA_DIR, 'database.json');
 const MIGRATION_FILE = path.join(__dirname, 'migrations', '001_normalized_schema.sql');
 const MIGRATION_FILE_2 = path.join(__dirname, 'migrations', '002_round2_hardening.sql');
 const MIGRATION_FILE_3 = path.join(__dirname, 'migrations', '003_cutover_columns.sql');
+const MIGRATION_FILE_4 = path.join(__dirname, 'migrations', '004_drop_legacy_app_state.sql');
+const MIGRATION_FILE_5 = path.join(__dirname, 'migrations', '005_submission_reward_deferral.sql');
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Server-authoritative section-final lesson set (R2-12)
+// R3-05: Economy & DB Bloat Integrity Constants
+export const MAX_DAILY_LESSON_XP = 600;
+export const MAX_DAILY_LESSON_COINS = 120;
+export const MIN_DUEL_DURATION_MS = 3000;
+export const UNIT_EXAM_REQUIRED_FAILS = 2;
+export const MAX_SYNC_PROGRESS_DELTA = 25;
+export const MAX_USER_PROGRESS_ROWS = 2000;
+
+export const RFC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+export const E164_PHONE_REGEX = /^\+[1-9]\d{7,14}$/;
+export const UUID_RFC4122_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const KJV_VERSE_ID_REGEX = /^kjv-[a-z0-9]+-\d{1,3}-\d{1,3}$/i;
+
+// Server-authoritative curriculum lesson & verse sets (R2-12, R3-05)
 const SECTION_FINAL_LESSON_IDS = new Set();
 const KNOWN_LESSON_IDS = new Set(['review-session']);
-for (const j of ALL_JOURNEYS) {
+const KNOWN_VERSE_IDS = new Set();
+
+for (const v of ALL_VERSES || []) {
+  if (v?.id) KNOWN_VERSE_IDS.add(String(v.id));
+}
+for (const j of ALL_JOURNEYS || []) {
   for (const u of j.units || []) {
+    if (u?.chapter !== undefined && u?.chapter !== null && j?.id) {
+      KNOWN_LESSON_IDS.add(`chapter-recap-${j.id}-ch${u.chapter}-1`);
+      KNOWN_LESSON_IDS.add(`chapter-recap-${j.id}-ch${u.chapter}-2`);
+      KNOWN_LESSON_IDS.add(`chapter-recap-${j.id}-ch${u.chapter}-3`);
+    }
     const lessons = u.lessons || [];
     for (let idx = 0; idx < lessons.length; idx++) {
       const l = lessons[idx];
       if (!l?.id) continue;
       KNOWN_LESSON_IDS.add(l.id);
-      if (idx === lessons.length - 1 || /final|exam/i.test(l.id) || /final|exam/i.test(l.title || '')) {
+      if (
+        l.isUnitReview ||
+        l.isExam ||
+        idx === lessons.length - 1 ||
+        /final|exam/i.test(l.id) ||
+        /final|exam/i.test(l.title || '')
+      ) {
         SECTION_FINAL_LESSON_IDS.add(l.id);
+      }
+      for (const v of l.verses || []) {
+        if (v?.id) KNOWN_VERSE_IDS.add(String(v.id));
       }
     }
   }
 }
 
+function countCustomCourseSections(verseCount, target = 3, minSize = 2, maxSize = 4) {
+  const total = Math.max(0, Number(verseCount) || 0);
+  if (total === 0) return 0;
+  if (total <= maxSize) return 1;
+  let numUnits = Math.round(total / target);
+  if (numUnits < 2) numUnits = 2;
+  while (total / numUnits > maxSize) numUnits += 1;
+  while (numUnits > 1 && Math.floor(total / numUnits) < minSize) numUnits -= 1;
+  return numUnits;
+}
+
+export function isValidUuid(val) {
+  return typeof val === 'string' && UUID_RFC4122_REGEX.test(val.trim());
+}
+
+export function resolveAuthorizedLessonFromCourses(activeCourses, cleanLessonId) {
+  if (!cleanLessonId || typeof cleanLessonId !== 'string') {
+    return { valid: false, isSectionFinal: false, isReviewLesson: false };
+  }
+  if (KNOWN_LESSON_IDS.has(cleanLessonId)) {
+    return {
+      valid: true,
+      isSectionFinal: SECTION_FINAL_LESSON_IDS.has(cleanLessonId),
+      isReviewLesson: cleanLessonId === 'review-session'
+    };
+  }
+  for (const course of activeCourses || []) {
+    if (!course || !course.id || course.deletedAt || course.deleted_at) continue;
+    const cid = String(course.id);
+    if (!cleanLessonId.startsWith(`${cid}-u`)) continue;
+    const suffix = cleanLessonId.slice(cid.length);
+    const m = suffix.match(/^-u(\d+)-(l[1-7]|review)$/);
+    if (!m) continue;
+    const unitNum = Number.parseInt(m[1], 10);
+    const slot = m[2];
+    const selectedVerses = Array.isArray(course.selectedVerses)
+      ? course.selectedVerses
+      : Array.isArray(course.payload?.selectedVerses)
+        ? course.payload.selectedVerses
+        : [];
+    const numUnits = countCustomCourseSections(selectedVerses.length);
+    if (unitNum >= 1 && unitNum <= numUnits) {
+      return {
+        valid: true,
+        isSectionFinal: slot === 'review',
+        isReviewLesson: false
+      };
+    }
+  }
+  return { valid: false, isSectionFinal: false, isReviewLesson: false };
+}
+
+export function isAuthorizedVerseFromCourses(activeCourses, cleanVerseId) {
+  if (!cleanVerseId || typeof cleanVerseId !== 'string') return false;
+  if (KNOWN_VERSE_IDS.has(cleanVerseId)) return true;
+  if (KJV_VERSE_ID_REGEX.test(cleanVerseId)) return true;
+  for (const course of activeCourses || []) {
+    if (!course || course.deletedAt || course.deleted_at) continue;
+    const pools = [
+      course.selectedVerses || course.payload?.selectedVerses,
+      course.learnedVerses || course.payload?.learnedVerses,
+      course.hardVerses || course.payload?.hardVerses
+    ];
+    for (const pool of pools) {
+      if (!Array.isArray(pool)) continue;
+      if (pool.some((v) => v && String(v.id || '').trim() === cleanVerseId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// R3-07: Accept only valid RFC email or strict E.164 phone; return '' otherwise
 export function normalizeContact(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
-  if (s.includes('@')) return s.toLowerCase();
-  const digits = s.replace(/[^\d+]/g, '');
-  return digits.toLowerCase();
+  if (RFC_EMAIL_REGEX.test(s)) return s.toLowerCase();
+  if (E164_PHONE_REGEX.test(s)) return s;
+  return '';
 }
 
 const MAX_OTP_ATTEMPTS = 5;
@@ -59,6 +167,7 @@ const defaultData = {
   users: [],
   user_progress: [],
   completed_lessons: [],
+  lesson_failed_attempts: [],
   friends: [],
   challenges: [],
   submitted_responses: [],
@@ -77,6 +186,7 @@ function normalizeDbData(parsed) {
     users: Array.isArray(base.users) ? base.users : [],
     user_progress: Array.isArray(base.user_progress) ? base.user_progress : [],
     completed_lessons: Array.isArray(base.completed_lessons) ? base.completed_lessons : [],
+    lesson_failed_attempts: Array.isArray(base.lesson_failed_attempts) ? base.lesson_failed_attempts : [],
     friends: Array.isArray(base.friends) ? base.friends : [],
     challenges: Array.isArray(base.challenges) ? base.challenges : [],
     submitted_responses: Array.isArray(base.submitted_responses) ? base.submitted_responses : [],
@@ -222,6 +332,16 @@ async function initDatabase({ memoryOnly = false, connectionString = null } = {}
       applyDailyActivity,
       SECTION_FINAL_LESSON_IDS,
       KNOWN_LESSON_IDS,
+      KNOWN_VERSE_IDS,
+      isValidUuid,
+      resolveAuthorizedLessonFromCourses,
+      isAuthorizedVerseFromCourses,
+      MAX_DAILY_LESSON_XP,
+      MAX_DAILY_LESSON_COINS,
+      MIN_DUEL_DURATION_MS,
+      UNIT_EXAM_REQUIRED_FAILS,
+      MAX_SYNC_PROGRESS_DELTA,
+      MAX_USER_PROGRESS_ROWS,
       STREAK_KEEP_COST,
       DAILY_STUDY_GOAL_SECONDS,
       DAILY_STUDY_GOAL_BONUS_XP,
@@ -233,11 +353,13 @@ async function initDatabase({ memoryOnly = false, connectionString = null } = {}
       MAX_TRANSFER_ATTEMPTS
     };
 
-    // R2-01: Apply normalized schema migrations & idempotent one-time app_state -> 13-table cutover
+    // R2-01, R3-08, R3-09: Apply pre-cutover schema migrations (001-003), run idempotent
+    // app_state -> 13-table cutover (003_migrated_app_state_v1), then post-cutover (004-005).
     const cutoverInfo = await applyMigrationsAndCutover(
       pgPool,
       [MIGRATION_FILE, MIGRATION_FILE_2, MIGRATION_FILE_3],
-      helpers
+      helpers,
+      [MIGRATION_FILE_4, MIGRATION_FILE_5]
     );
 
     pgStore = createPgStore(pgPool, helpers);
@@ -681,14 +803,32 @@ function getBlockedUserIdSet(data, userId) {
 function recordCompletedLessonInternal(data, userId, lessonId, score, localDate, options = {}) {
   const today = getEffectiveDate(localDate);
   const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
-  const isPassed = options.isPassed !== false;
-  const passedByAttempts = !!options.passedByAttempts;
-  const isReviewLesson = !!(options.isReviewLesson || lessonId === 'review-session');
-  const clientEventId = typeof options.clientEventId === 'string' && options.clientEventId.trim()
-    ? options.clientEventId.trim().slice(0, 80)
-    : null;
+  const cleanLessonId = String(lessonId || '').trim().slice(0, 120);
+  const clientEventId =
+    typeof options.clientEventId === 'string' && options.clientEventId.trim()
+      ? options.clientEventId.trim().slice(0, 80)
+      : null;
 
-  // Idempotency guard (SEC-10): prevent duplicate reward farming on offline replay
+  // R3-05: Validate lessonId against server curriculum or caller's active custom_courses
+  const activeCourses = (data.custom_courses || []).filter(
+    (c) => c.user_id === userId && !c.deletedAt
+  );
+  const authLesson = resolveAuthorizedLessonFromCourses(activeCourses, cleanLessonId);
+  if (!authLesson.valid) {
+    return {
+      invalidLesson: true,
+      error: 'Invalid or unauthorized lesson ID.'
+    };
+  }
+
+  // Derive section final & review status strictly from server metadata (ignore client flags)
+  const isSectionFinal = authLesson.isSectionFinal;
+  const isReviewLesson = authLesson.isReviewLesson;
+  const isPassed = options.isPassed === false ? false : (isSectionFinal ? safeScore >= 80 : true);
+  // Never allow /lessons/complete to set passed_by_attempts directly (must go through passUnitExamByAttempts)
+  const passedByAttempts = false;
+
+  // Idempotency guard (SEC-10, R3-05): prevent duplicate reward farming on offline replay
   if (clientEventId) {
     const existingEvent = data.completed_lessons.find(
       c => c.user_id === userId && c.client_event_id === clientEventId
@@ -708,15 +848,19 @@ function recordCompletedLessonInternal(data, userId, lessonId, score, localDate,
     }
   }
 
-  // Strictly server-authoritative bonus calculations (R2-12, R2-23)
+  // Strictly server-authoritative bonus calculations (R2-12, R2-23, R3-05)
   const userCompleted = data.completed_lessons.filter(c => c.user_id === userId);
   const wasAlreadyCompleted = isReviewLesson
     ? false
-    : userCompleted.some(c => c.lesson_id === lessonId && c.passed !== false);
+    : userCompleted.some(c => c.lesson_id === cleanLessonId && c.passed !== false);
 
-  const completedTodayCount = userCompleted.filter(
+  const completedTodayRows = userCompleted.filter(
     c => (c.local_date || normalizeIsoToDate(c.completed_at)) === today
-  ).length;
+  );
+  const completedTodayCount = completedTodayRows.length;
+  const xpEarnedToday = completedTodayRows.reduce((acc, c) => acc + Math.max(0, Number(c.xp_earned) || 0), 0);
+  const coinsEarnedToday = completedTodayRows.reduce((acc, c) => acc + Math.max(0, Number(c.coins_earned) || 0), 0);
+
   const nowMs = Date.now();
   const COOLDOWN_18H_MS = 18 * 60 * 60 * 1000;
   const user = data.users.find(u => u.id === userId);
@@ -724,11 +868,6 @@ function recordCompletedLessonInternal(data, userId, lessonId, score, localDate,
   const lastDailyBonusMs = user?.last_daily_bonus_utc ? Date.parse(user.last_daily_bonus_utc) : 0;
   const isFirstLessonOfDay =
     completedTodayCount === 0 && (!lastDailyBonusMs || nowMs - lastDailyBonusMs >= COOLDOWN_18H_MS);
-
-  // Derive section final strictly from server curriculum (never trust client flag blindly)
-  const isSectionFinal =
-    SECTION_FINAL_LESSON_IDS.has(lessonId) ||
-    (!KNOWN_LESSON_IDS.has(lessonId) && /custom/i.test(String(lessonId)) && !!(options.isSectionFinal || options.isUnitCompletion));
 
   const elapsedSec = Math.max(0, Math.min(1200, Math.round(Number(options.elapsedSeconds) || 0)));
 
@@ -772,10 +911,40 @@ function recordCompletedLessonInternal(data, userId, lessonId, score, localDate,
     lessonsTodayCount
   });
 
+  // R3-05: Enforce daily XP (600) and Coin (120) earning caps per (user_id, local_date)
+  const remainingXp = Math.max(0, MAX_DAILY_LESSON_XP - xpEarnedToday);
+  const remainingCoins = Math.max(0, MAX_DAILY_LESSON_COINS - coinsEarnedToday);
+  const grantedXp = Math.min(reward.totalXp, remainingXp);
+  const grantedCoins = Math.min(reward.totalCoins, remainingCoins);
+  reward.dailyCapApplied = grantedXp < reward.totalXp || grantedCoins < reward.totalCoins;
+  reward.totalXp = grantedXp;
+  reward.totalCoins = grantedCoins;
+
+  // R3-05: Record failed attempts in lesson_failed_attempts when isPassed === false
+  if (!Array.isArray(data.lesson_failed_attempts)) {
+    data.lesson_failed_attempts = [];
+  }
+  if (!isPassed) {
+    const failRow = data.lesson_failed_attempts.find(
+      (f) => f.user_id === userId && f.lesson_id === cleanLessonId
+    );
+    if (failRow) {
+      failRow.failed_count = (Number(failRow.failed_count) || 0) + 1;
+      failRow.updated_at = new Date().toISOString();
+    } else {
+      data.lesson_failed_attempts.push({
+        user_id: userId,
+        lesson_id: cleanLessonId,
+        failed_count: 1,
+        updated_at: new Date().toISOString()
+      });
+    }
+  }
+
   const entry = {
     id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id || 0)) + 1 : 1,
     user_id: userId,
-    lesson_id: String(lessonId).slice(0, 120),
+    lesson_id: cleanLessonId,
     client_event_id: clientEventId,
     score: safeScore,
     passed: isPassed,
@@ -1006,6 +1175,7 @@ const memoryDb = {
     data.users = data.users.filter(u => u.id !== userId);
     data.user_progress = data.user_progress.filter(p => p.user_id !== userId);
     data.completed_lessons = data.completed_lessons.filter(c => c.user_id !== userId);
+    data.lesson_failed_attempts = (data.lesson_failed_attempts || []).filter(f => f.user_id !== userId);
     data.friends = data.friends.filter(f => f.user_id !== userId && f.friend_id !== userId);
     data.challenges = data.challenges.filter(
       c =>
@@ -1129,98 +1299,8 @@ const memoryDb = {
     const localDate = getEffectiveDate(payload.localDate);
     let changed = false;
 
-    // 1. Apply bounded offline pendingCompletions through server-authoritative reward engine
-    if (Array.isArray(payload.pendingCompletions) && payload.pendingCompletions.length > 0) {
-      const capped = payload.pendingCompletions.slice(0, 50);
-      for (const item of capped) {
-        if (!item || !item.lessonId) continue;
-        const res = recordCompletedLessonInternal(
-          data,
-          userId,
-          item.lessonId,
-          item.score,
-          item.localDate || localDate,
-          {
-            elapsedSeconds: item.elapsedSeconds,
-            isUnitCompletion: !!item.isUnitCompletion,
-            isSectionFinal: !!(item.isSectionFinal || item.isUnitCompletion),
-            isPassed: item.isPassed !== false,
-            passedByAttempts: !!item.passedByAttempts,
-            isReviewLesson: !!item.isReviewLesson,
-            clientEventId: item.clientEventId
-          }
-        );
-        if (!res.duplicate) changed = true;
-      }
-    }
-
-    // 2. Merge bounded verse progress (capped at 500 entries)
-    if (Array.isArray(payload.verseProgress) && payload.verseProgress.length > 0) {
-      let nextProgId = data.user_progress.length > 0
-        ? Math.max(...data.user_progress.map(p => p.id || 0)) + 1
-        : 1;
-      for (const vp of payload.verseProgress.slice(0, 500)) {
-        if (!vp || typeof vp.verse_id !== 'string' || !vp.verse_id.trim()) continue;
-        const vid = vp.verse_id.trim().slice(0, 80);
-        const tc = Math.max(0, Math.min(1000, Math.round(Number(vp.times_correct) || 0)));
-        const ti = Math.max(0, Math.min(1000, Math.round(Number(vp.times_incorrect) || 0)));
-        const existing = data.user_progress.find(
-          p => p.user_id === userId && p.verse_id === vid
-        );
-        if (!existing) {
-          data.user_progress.push({
-            id: nextProgId++,
-            user_id: userId,
-            verse_id: vid,
-            first_learned_date: localDate,
-            last_reviewed_date: localDate,
-            times_correct: Math.max(1, tc),
-            times_incorrect: ti,
-            needs_review: vp.needs_review ? 1 : 0,
-            days_learned: 1
-          });
-          changed = true;
-        } else {
-          if (tc > (existing.times_correct || 0)) {
-            existing.times_correct = tc;
-            changed = true;
-          }
-          if (ti > (existing.times_incorrect || 0)) {
-            existing.times_incorrect = ti;
-            changed = true;
-          }
-          if (vp.needs_review === false && existing.needs_review === 1 && (existing.times_correct || 0) >= 3) {
-            existing.needs_review = 0;
-            changed = true;
-          }
-        }
-      }
-    }
-
-    // 3. Restore friendships (excluding blocked users, capped at 50)
-    if (Array.isArray(payload.friendUsernames) && payload.friendUsernames.length > 0) {
-      let nextFriendId = data.friends.length > 0 ? Math.max(...data.friends.map(f => f.id || 0)) + 1 : 1;
-      for (const fname of payload.friendUsernames.slice(0, 50)) {
-        if (!fname || typeof fname !== 'string') continue;
-        const target = data.users.find(u => u.username && u.username.toLowerCase() === fname.trim().toLowerCase());
-        if (!target || target.id === userId) continue;
-        if (isBlockedBetweenData(data, userId, target.id)) continue;
-        const exists = data.friends.some(
-          f => (f.user_id === userId && f.friend_id === target.id) || (f.user_id === target.id && f.friend_id === userId)
-        );
-        if (!exists) {
-          data.friends.push({
-            id: nextFriendId++,
-            user_id: userId,
-            friend_id: target.id,
-            created_at: new Date().toISOString()
-          });
-          changed = true;
-        }
-      }
-    }
-
-    // 4. Merge bounded custom courses (max 20 per user, max 50 verses per course)
+    // 1. Merge bounded custom courses FIRST (max 20 per user, max 50 verses per course)
+    // so pendingCompletions & verseProgress can authorize newly synced custom course IDs.
     if (Array.isArray(payload.customCourses) && payload.customCourses.length > 0) {
       if (!Array.isArray(data.custom_courses)) data.custom_courses = [];
       const userExistingCourses = data.custom_courses.filter(c => c.user_id === userId && !c.deletedAt);
@@ -1255,6 +1335,105 @@ const memoryDb = {
             data.custom_courses[existingIdx] = normalizedCourse;
             changed = true;
           }
+        }
+      }
+    }
+
+    // 2. Apply bounded offline pendingCompletions through server-authoritative reward engine
+    // R3-05: Skip entries missing a valid RFC 4122 UUID clientEventId or unauthorized lessonId
+    if (Array.isArray(payload.pendingCompletions) && payload.pendingCompletions.length > 0) {
+      const capped = payload.pendingCompletions.slice(0, 50);
+      for (const item of capped) {
+        if (!item || !item.lessonId || !isValidUuid(item.clientEventId)) continue;
+        const res = recordCompletedLessonInternal(
+          data,
+          userId,
+          item.lessonId,
+          item.score,
+          item.localDate || localDate,
+          {
+            elapsedSeconds: item.elapsedSeconds,
+            isPassed: item.isPassed !== false,
+            clientEventId: item.clientEventId.trim()
+          }
+        );
+        if (!res.duplicate && !res.invalidLesson) changed = true;
+      }
+    }
+
+    // 3. Merge bounded verse progress (validated verseId, 2000-row cap, <= +25 delta per sync)
+    if (Array.isArray(payload.verseProgress) && payload.verseProgress.length > 0) {
+      const activeCourses = (data.custom_courses || []).filter(c => c.user_id === userId && !c.deletedAt);
+      let currentUserProgCount = data.user_progress.filter(p => p.user_id === userId).length;
+      let nextProgId = data.user_progress.length > 0
+        ? Math.max(...data.user_progress.map(p => p.id || 0)) + 1
+        : 1;
+      for (const vp of payload.verseProgress.slice(0, 500)) {
+        if (!vp || typeof vp.verse_id !== 'string' || !vp.verse_id.trim()) continue;
+        const vid = vp.verse_id.trim().slice(0, 80);
+        if (!isAuthorizedVerseFromCourses(activeCourses, vid)) continue;
+        const tc = Math.max(0, Math.min(1000, Math.round(Number(vp.times_correct) || 0)));
+        const ti = Math.max(0, Math.min(1000, Math.round(Number(vp.times_incorrect) || 0)));
+        const existing = data.user_progress.find(
+          p => p.user_id === userId && p.verse_id === vid
+        );
+        if (!existing) {
+          if (currentUserProgCount >= MAX_USER_PROGRESS_ROWS) continue;
+          const clampedTc = Math.min(MAX_SYNC_PROGRESS_DELTA, Math.max(ti === 0 ? 1 : 0, tc));
+          const clampedTi = Math.min(MAX_SYNC_PROGRESS_DELTA, ti);
+          data.user_progress.push({
+            id: nextProgId++,
+            user_id: userId,
+            verse_id: vid,
+            first_learned_date: localDate,
+            last_reviewed_date: localDate,
+            times_correct: clampedTc,
+            times_incorrect: clampedTi,
+            needs_review: vp.needs_review ? 1 : 0,
+            days_learned: 1
+          });
+          currentUserProgCount += 1;
+          changed = true;
+        } else {
+          const prevTc = existing.times_correct || 0;
+          const prevTi = existing.times_incorrect || 0;
+          const nextTc = Math.min(prevTc + MAX_SYNC_PROGRESS_DELTA, Math.max(prevTc, tc));
+          const nextTi = Math.min(prevTi + MAX_SYNC_PROGRESS_DELTA, Math.max(prevTi, ti));
+          if (nextTc > prevTc) {
+            existing.times_correct = nextTc;
+            changed = true;
+          }
+          if (nextTi > prevTi) {
+            existing.times_incorrect = nextTi;
+            changed = true;
+          }
+          if (vp.needs_review === false && existing.needs_review === 1 && (existing.times_correct || 0) >= 3) {
+            existing.needs_review = 0;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // 4. Restore friendships (excluding blocked users, capped at 50)
+    if (Array.isArray(payload.friendUsernames) && payload.friendUsernames.length > 0) {
+      let nextFriendId = data.friends.length > 0 ? Math.max(...data.friends.map(f => f.id || 0)) + 1 : 1;
+      for (const fname of payload.friendUsernames.slice(0, 50)) {
+        if (!fname || typeof fname !== 'string') continue;
+        const target = data.users.find(u => u.username && u.username.toLowerCase() === fname.trim().toLowerCase());
+        if (!target || target.id === userId) continue;
+        if (isBlockedBetweenData(data, userId, target.id)) continue;
+        const exists = data.friends.some(
+          f => (f.user_id === userId && f.friend_id === target.id) || (f.user_id === target.id && f.friend_id === userId)
+        );
+        if (!exists) {
+          data.friends.push({
+            id: nextFriendId++,
+            user_id: userId,
+            friend_id: target.id,
+            created_at: new Date().toISOString()
+          });
+          changed = true;
         }
       }
     }
@@ -1299,9 +1478,18 @@ const memoryDb = {
     const data = readDb();
     const today = getEffectiveDate(localDate);
     const vid = String(verseId || '').trim().slice(0, 80);
+    const activeCourses = (data.custom_courses || []).filter(c => c.user_id === userId && !c.deletedAt);
+    if (!isAuthorizedVerseFromCourses(activeCourses, vid)) {
+      return { invalidVerse: true, error: 'Invalid or unrecognized verse ID.' };
+    }
+
     let record = data.user_progress.find(p => p.user_id === userId && p.verse_id === vid);
 
     if (!record) {
+      const existingCount = data.user_progress.filter(p => p.user_id === userId).length;
+      if (existingCount >= MAX_USER_PROGRESS_ROWS) {
+        return { limitReached: true, error: 'Maximum verse progress limit reached.' };
+      }
       record = {
         id: data.user_progress.length > 0 ? Math.max(...data.user_progress.map(p => p.id)) + 1 : 1,
         user_id: userId,
@@ -1336,7 +1524,7 @@ const memoryDb = {
   recordCompletedLesson(userId, lessonId, score, localDate, options = {}) {
     const data = readDb();
     const result = recordCompletedLessonInternal(data, userId, lessonId, score, localDate, options);
-    if (!result.duplicate) {
+    if (!result.duplicate && !result.invalidLesson) {
       writeDb(data);
     }
     return result;
@@ -1346,8 +1534,27 @@ const memoryDb = {
     const data = readDb();
     const today = getEffectiveDate(localDate);
     const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
+    const cleanLessonId = String(lessonId || '').trim().slice(0, 120);
+
+    // R3-05: Require valid unit/section final exam AND >= 2 recorded failures
+    const activeCourses = (data.custom_courses || []).filter(c => c.user_id === userId && !c.deletedAt);
+    const authLesson = resolveAuthorizedLessonFromCourses(activeCourses, cleanLessonId);
+    if (!authLesson.valid || !authLesson.isSectionFinal) {
+      return { forbidden: true, error: 'Only valid unit or section final exams can be passed by attempts.' };
+    }
+
+    const failRec = (data.lesson_failed_attempts || []).find(
+      (f) => f.user_id === userId && f.lesson_id === cleanLessonId
+    );
+    if (!failRec || (Number(failRec.failed_count) || 0) < UNIT_EXAM_REQUIRED_FAILS) {
+      return {
+        forbidden: true,
+        error: `You must fail this unit exam at least ${UNIT_EXAM_REQUIRED_FAILS} times before advancing by attempts.`
+      };
+    }
+
     const existing = data.completed_lessons.find(
-      c => c.user_id === userId && c.lesson_id === lessonId
+      c => c.user_id === userId && c.lesson_id === cleanLessonId
     );
     if (existing) {
       existing.passed = true;
@@ -1358,7 +1565,7 @@ const memoryDb = {
       data.completed_lessons.push({
         id: data.completed_lessons.length > 0 ? Math.max(...data.completed_lessons.map(c => c.id)) + 1 : 1,
         user_id: userId,
-        lesson_id: String(lessonId).slice(0, 120),
+        lesson_id: cleanLessonId,
         score: safeScore,
         passed: true,
         passed_by_attempts: true,
@@ -1380,7 +1587,7 @@ const memoryDb = {
       user.levels_passed = Math.max(user.levels_passed || 0, uniqueIds.size);
     }
     writeDb(data);
-    return user ? computeUserStats(data, user) : null;
+    return { ok: true, user: user ? computeUserStats(data, user) : null };
   },
 
   getUserCompletedLessons(userId) {
@@ -1607,6 +1814,17 @@ const memoryDb = {
       return { status: 409, error: 'You have already submitted your score for this challenge.' };
     }
 
+    // R3-05: Minimum duel duration check (>= 3000ms after accepted_at / created_at)
+    const startAnchorIso = ch.accepted_at || ch.created_at;
+    const startAnchorMs = startAnchorIso ? Date.parse(startAnchorIso) : 0;
+    if (startAnchorMs && Date.now() - startAnchorMs < MIN_DUEL_DURATION_MS) {
+      return {
+        status: 400,
+        tooFast: true,
+        error: 'Duel score submitted too quickly. Please complete the duel before submitting.'
+      };
+    }
+
     const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
     const safeTime = Math.max(1, Math.min(3600, Math.round(Number(timeSeconds) || 30)));
     const today = getEffectiveDate(localDate);
@@ -1619,7 +1837,15 @@ const memoryDb = {
       }
       const prevDay = player.daily_study_time[today] || { seconds: 0, tenMinBonusClaimed: false };
       const nextSeconds = Math.min(86400, (prevDay.seconds || 0) + safeTime);
-      const hitTenMinBonus = !prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS;
+      const nowMs = Date.now();
+      const COOLDOWN_18H_MS = 18 * 60 * 60 * 1000;
+      const lastStudyBonusMs = player.last_study_bonus_utc ? Date.parse(player.last_study_bonus_utc) : 0;
+      const studyCooldownOk = !lastStudyBonusMs || nowMs - lastStudyBonusMs >= COOLDOWN_18H_MS;
+      const hitTenMinBonus =
+        studyCooldownOk && !prevDay.tenMinBonusClaimed && nextSeconds >= DAILY_STUDY_GOAL_SECONDS;
+      if (hitTenMinBonus) {
+        player.last_study_bonus_utc = new Date(nowMs).toISOString();
+      }
       player.daily_study_time[today] = {
         seconds: nextSeconds,
         tenMinBonusClaimed: !!(prevDay.tenMinBonusClaimed || hitTenMinBonus)
@@ -1759,11 +1985,7 @@ const memoryDb = {
       };
     }
 
-    const today = getEffectiveDate();
-    const todaySubsCount = data.submitted_responses.filter(
-      r => r.user_id === userId && normalizeIsoToDate(r.created_at) === today
-    ).length;
-
+    // R3-09: Defer XP/Coin reward until moderator approves (0 XP / 0 Coins on pending_review)
     const newEntry = {
       id: data.submitted_responses.length > 0 ? Math.max(...data.submitted_responses.map(r => r.id)) + 1 : 1,
       user_id: userId,
@@ -1772,26 +1994,14 @@ const memoryDb = {
       verse_text: verseText,
       explanation: explanation || '',
       status: 'pending_review',
+      reward_granted: false,
       votes: 1,
       created_at: new Date().toISOString()
     };
     data.submitted_responses.push(newEntry);
 
-    let rewarded = false;
-    if (todaySubsCount < MAX_DAILY_REWARDED_SUBMISSIONS) {
-      const user = data.users.find(u => u.id === userId);
-      if (user) {
-        user.xp = (user.xp || 0) + RESPONSE_SUBMISSION_XP;
-        user.coins = getUserCoins(user) + RESPONSE_SUBMISSION_COINS;
-        user.gems = user.coins;
-        user.coins_updated_at = Date.now();
-        user.gems_updated_at = user.coins_updated_at;
-        rewarded = true;
-      }
-    }
-
     writeDb(data);
-    return { submission: newEntry, rewarded };
+    return { submission: newEntry, rewarded: false };
   },
 
   // R2-16: Verify target existence before recording abuse report
@@ -1929,14 +2139,38 @@ const memoryDb = {
     const sub = data.submitted_responses.find(r => String(r.id) === String(responseId));
     if (!sub) return null;
     sub.status = status;
+
+    // R3-09: Grant deferred +30 XP / +10 Coins once upon first approval (respecting daily cap)
+    if (status === 'approved' && !sub.reward_granted) {
+      const subDate = normalizeIsoToDate(sub.created_at) || getEffectiveDate();
+      const rewardedSameDay = data.submitted_responses.filter(
+        r =>
+          r.user_id === sub.user_id &&
+          Boolean(r.reward_granted) &&
+          (normalizeIsoToDate(r.created_at) || getEffectiveDate()) === subDate
+      ).length;
+      if (rewardedSameDay < MAX_DAILY_REWARDED_SUBMISSIONS) {
+        const user = data.users.find(u => u.id === sub.user_id);
+        if (user) {
+          user.xp = (user.xp || 0) + RESPONSE_SUBMISSION_XP;
+          user.coins = getUserCoins(user) + RESPONSE_SUBMISSION_COINS;
+          user.gems = user.coins;
+          user.coins_updated_at = Date.now();
+          user.gems_updated_at = user.coins_updated_at;
+        }
+        sub.reward_granted = true;
+      }
+    }
+
     writeDb(data);
     return sub;
   },
 
-  // SEC-02 & R2-08: Scope reset tokens strictly by user_id & normalized contact
+  // SEC-02, R2-08, R3-07: Scope reset tokens strictly by user_id & non-empty normalized contact
   createResetToken(userId, contact, rawCode) {
-    const data = readDb();
     const contactNorm = normalizeContact(contact);
+    if (!contactNorm) return false;
+    const data = readDb();
     data.reset_tokens = data.reset_tokens.filter(t => t.user_id !== userId);
     data.reset_tokens.push({
       user_id: userId,
@@ -1947,11 +2181,13 @@ const memoryDb = {
       created_at: new Date().toISOString()
     });
     writeDb(data);
+    return true;
   },
 
   verifyAndConsumeResetToken(contact, rawCode) {
-    const data = readDb();
     const contactNorm = normalizeContact(contact);
+    if (!contactNorm) return { ok: false, locked: false };
+    const data = readDb();
     const now = Date.now();
     const idx = data.reset_tokens.findIndex(
       t => normalizeContact(t.contact) === contactNorm

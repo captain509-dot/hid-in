@@ -758,7 +758,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
         </div>
       )}
 
-      {/* Cross-Device Cloud Sync & 6-Digit Sign-In Code Modal */}
+      {/* Cross-Device Cloud Sync & 8-Character Transfer Code Modal */}
       {isSyncModalOpen && user && !user.isGuest && (
         <div className="fixed inset-0 z-50 bg-ink-900/65 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
           <div className="bg-[#FFFDF8] w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden border border-parchment-300 animate-in zoom-in-95">
@@ -791,7 +791,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
 
               {syncSlowNotice && syncLoading && (
                 <div className="p-3 bg-brass-50 border border-brass-400/50 text-ink-800 text-xs rounded-xl font-medium">
-                  Waking up the cloud server — this can take a few seconds...
+                  Connecting to server...
                 </div>
               )}
 
@@ -833,7 +833,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
 
                   <div className="p-4 bg-brass-50 border-2 border-brass-400 rounded-2xl text-center space-y-2">
                     <span className="block text-[10px] font-black uppercase tracking-widest text-ink-600">
-                      Single-Use Sign-In Code
+                      8-Character Transfer Code
                     </span>
                     <div className="text-2xl font-mono font-black tracking-[0.2em] text-ink-900 select-all">
                       {transferResult.code}
@@ -854,7 +854,7 @@ export default function ProfileView({ user, onLogout, onOpenAuth, onStartDuelLes
                   <div className="p-3 bg-parchment-100 rounded-xl text-[11px] text-ink-700 leading-relaxed space-y-1">
                     <p className="font-bold text-ink-900">On your other device:</p>
                     <p>1. Open Hid In &rarr; tap <strong>I Already Have An Account</strong></p>
-                    <p>2. Tap <strong>Sign in with 6-Digit Code from Phone</strong></p>
+                    <p>2. Tap <strong>Sign in with 8-Character Transfer Code</strong></p>
                     <p>3. Enter <strong>{user.username}</strong> and code <strong>{transferResult.code}</strong></p>
                   </div>
 
